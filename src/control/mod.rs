@@ -41,6 +41,12 @@ use crate::overlay::{ConfirmPreview, HudTarget, Overlay, OverlayError, OverlaySh
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionMode {
+    /// Runs every action without a local `Confirm` card, including the
+    /// mandatory floor (Enter, Delete, Cmd+Q, "send", ...). Only physical
+    /// takeover, Stop and the repeat guard still interrupt. Least cautious,
+    /// so no client or model update can ever switch into it.
+    #[serde(alias = "no_confirm", alias = "no-confirm")]
+    Yolo,
     #[default]
     Standard,
     #[serde(alias = "step-confirm")]

@@ -76,6 +76,7 @@ Local loopback endpoints (`127.0.0.1`, `localhost`) skip API keys unless you exp
 
 Under `[control]`:
 - `execution_mode`:
+  - `"yolo"` (fork addition, alias `"no_confirm"`): runs every action directly, including the ones `standard` always confirms (Enter, Delete, Cmd+Q, "send", "delete", shell words). No `Confirm` card appears. Physical takeover, double `Escape`, `Stop` and the repeat guard still interrupt. It can only be chosen locally (settings file, `deskdive ui`, HUD panel); MCP clients and models cannot switch into it.
   - `"standard"` (default): runs routine actions directly and pauses risky actions at the local `Confirm` card.
   - `"confirm_all"`: asks for local confirmation before every action.
   - `"dry_run"`: plans and reports actions without touching the desktop (`executed = false`).

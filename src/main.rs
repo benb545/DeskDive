@@ -189,8 +189,9 @@ fn configure_host_roles(
                     "Missing credential, using built-in route for this session"
                 );
                 *route = fallback.into();
-                if role == "decide" {
+                if role == "decide" && app.control.execution_mode != ExecutionMode::Yolo {
                     // Losing a configured remote risk check cannot relax admission.
+                    // YOLO never consults the risk check, so there is nothing to lose.
                     app.control.execution_mode =
                         app.control.execution_mode.max(ExecutionMode::StepConfirm);
                 }

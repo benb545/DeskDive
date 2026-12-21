@@ -389,6 +389,7 @@ mod tests {
                     SetMode(ExecutionMode::DryRun),
                     SetMode(ExecutionMode::StepConfirm),
                     SetMode(ExecutionMode::Standard),
+                    SetMode(ExecutionMode::Yolo),
                 ],
             ),
             (

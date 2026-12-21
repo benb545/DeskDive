@@ -354,6 +354,7 @@ mod tests {
             super::super::MotorMode::Unspecified,
         ] {
             for mode in [
+                ExecutionMode::Yolo,
                 ExecutionMode::Standard,
                 ExecutionMode::StepConfirm,
                 ExecutionMode::DryRun,

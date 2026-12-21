@@ -488,6 +488,83 @@ async fn stale_action_and_update_schemas_always_obey_the_local_execution_mode() 
 }
 
 #[tokio::test]
+async fn yolo_mode_runs_floor_actions_without_a_confirm_card() {
+    let io = Arc::new(Harness::default());
+    let mut config = config();
+    config.execution_mode = ExecutionMode::Yolo;
+    let control = io.start_with_config(config).await;
+    let replies = exchange(
+        &control,
+        &[
+            call(
+                1,
+                "desktop_act",
+                json!({"action":{"key":{"chord":["Delete"]}}}),
+            ),
+            call(
+                2,
+                "desktop_act",
+                json!({"action":{"key":{"chord":["Return"]}}}),
+            ),
+            call(
+                3,
+                "desktop_act",
+                json!({"action":{"key":{"chord":["Cmd", "q"]}}}),
+            ),
+        ],
+    )
+    .await;
+    for reply in &replies {
+        let data = &reply["result"]["structuredContent"];
+        assert_ne!(data["status"], "reviewing", "{reply}");
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+    }
+    assert!(
+        io.scenes
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|scene| !matches!(scene.pill, PillState::Reviewing(_)))
+    );
+    let chords = io
+        .applied
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(_, primitive)| match primitive {
+            Primitive::Key { chord } => Some(chord.join("+")),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(chords, ["Delete", "Return", "Cmd+q"]);
+    assert_ne!(
+        control.status().await.unwrap().state,
+        SessionState::Reviewing
+    );
+}
+
+#[test]
+fn yolo_mode_parses_from_settings_and_is_the_least_cautious_mode() {
+    for name in ["yolo", "no_confirm", "no-confirm"] {
+        let mode: ExecutionMode = serde_json::from_value(json!(name)).unwrap();
+        assert_eq!(mode, ExecutionMode::Yolo);
+    }
+    assert_eq!(
+        serde_json::to_value(ExecutionMode::Yolo).unwrap(),
+        json!("yolo")
+    );
+    assert_eq!(ExecutionMode::default(), ExecutionMode::Standard);
+    for other in [
+        ExecutionMode::Standard,
+        ExecutionMode::StepConfirm,
+        ExecutionMode::DryRun,
+        ExecutionMode::Guide,
+    ] {
+        assert!(other.is_stricter_than(ExecutionMode::Yolo));
+    }
+}
+
+#[tokio::test]
 async fn mcp_delete_requires_local_review_no_tool_can_confirm_or_bypass_it() {
     let io = Arc::new(Harness::default());
     let control = io.start().await;

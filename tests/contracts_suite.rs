@@ -851,7 +851,7 @@ async fn runtime_modes_guard_instant_model_and_submitted_actions() {
                     .await
                     .unwrap();
             }
-            ExecutionMode::Standard => unreachable!(),
+            ExecutionMode::Standard | ExecutionMode::Yolo => unreachable!(),
         }
         assert!(io.applied.lock().unwrap().is_empty());
         handle.stop().await.unwrap();

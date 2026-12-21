@@ -45,8 +45,9 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
-const MODES: [ExecutionMode; 4] = [
+const MODES: [ExecutionMode; 5] = [
     ExecutionMode::Standard,
+    ExecutionMode::Yolo,
     ExecutionMode::StepConfirm,
     ExecutionMode::DryRun,
     ExecutionMode::Guide,
@@ -59,6 +60,7 @@ const PACING: [ActionPacing; 3] = [
 fn mode_keys(m: ExecutionMode) -> (K, K) {
     match m {
         ExecutionMode::Standard => (K::ModeStandard, K::ModeStdDesc),
+        ExecutionMode::Yolo => (K::ModeYolo, K::ModeYoloDesc),
         ExecutionMode::Guide => (K::ModeGuide, K::ModeGuideDesc),
         ExecutionMode::DryRun => (K::ModeDryRun, K::ModeDryRunDesc),
         ExecutionMode::StepConfirm => (K::ModeStepConfirm, K::ModeStepDesc),

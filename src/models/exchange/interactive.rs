@@ -298,7 +298,10 @@ impl Live {
             && (self.routed
                 || self.motor == MotorMode::Direct
                 || ctx.command_origin.is_some()
-                || ctx.execution_mode != ExecutionMode::Standard
+                || !matches!(
+                    ctx.execution_mode,
+                    ExecutionMode::Standard | ExecutionMode::Yolo
+                )
                 || ctx.memory.enabled);
         let saved = self
             .prefixes

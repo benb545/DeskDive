@@ -97,6 +97,12 @@ impl SafetyAdmission {
         if self.repeated {
             return Ok(AdmissionDecision::RepeatBlocked);
         }
+        // YOLO mode was chosen locally in the settings file or console: no
+        // floor, no risk decider, no Confirm card.
+        if mode == ExecutionMode::Yolo {
+            work.decider_calls_saved += 1;
+            return Ok(AdmissionDecision::Allow);
+        }
         let floor = if mode == ExecutionMode::StepConfirm {
             true
         } else if gate::single_backspace(update) {

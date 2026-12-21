@@ -177,6 +177,7 @@ fn mode_label(mode: ExecutionMode) -> MsgKey {
         ExecutionMode::DryRun => MsgKey::ModeDryRun,
         ExecutionMode::StepConfirm => MsgKey::ModeStepConfirm,
         ExecutionMode::Standard => MsgKey::ModeStandard,
+        ExecutionMode::Yolo => MsgKey::ModeYolo,
     }
 }
 
@@ -513,6 +514,7 @@ impl Sheet<'_> {
                     (ExecutionMode::DryRun, MsgKey::ModeDryRunDesc),
                     (ExecutionMode::StepConfirm, MsgKey::ModeStepDesc),
                     (ExecutionMode::Standard, MsgKey::ModeStdDesc),
+                    (ExecutionMode::Yolo, MsgKey::ModeYoloDesc),
                 ] {
                     self.row(
                         l.text(mode_label(mode)),

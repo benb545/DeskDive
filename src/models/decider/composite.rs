@@ -101,7 +101,10 @@ impl Decider for CompositeDecider {
             if verdict == RiskEscalation::Review {
                 return Ok(verdict);
             }
-            if ctx.execution_mode == ExecutionMode::Standard {
+            if matches!(
+                ctx.execution_mode,
+                ExecutionMode::Standard | ExecutionMode::Yolo
+            ) {
                 let routine = match &input.update {
                     Update::Ready(Action::Move { .. } | Action::Scroll { .. }) => true,
                     Update::Ready(Action::Text(text)) => {
