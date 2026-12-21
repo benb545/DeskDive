@@ -638,7 +638,18 @@ pub(super) struct Microphone {
     stop: mpsc::Receiver<Result<SpeechEvent, ModelError>>,
     pub events: Output<SpeechEvent>,
     onset: SpeechOnset,
+    /// A wake word said on its own addresses the next utterance until then.
+    armed_until: Option<Instant>,
     _cancel: tokio_util::sync::DropGuard,
+}
+
+/// How long a lone wake word ("Claude." then a pause) waits for the command.
+const WAKE_ARM: Duration = Duration::from_secs(8);
+
+impl Microphone {
+    fn armed(&self) -> bool {
+        self.armed_until.is_some_and(|until| Instant::now() < until)
+    }
 }
 
 impl Microphone {
@@ -1501,6 +1512,7 @@ impl Owner {
             check: None,
             recent: SessionMemory::default(),
             onset: SpeechOnset::default(),
+            armed_until: None,
             stop,
             events: SPEECH_STOP.sync_scope(signal, || {
                 crate::models::speech::open_controlled(
@@ -1640,9 +1652,12 @@ impl Owner {
                 if *mic.started_in.get_or_insert(generation) != generation {
                     return;
                 }
-                let command = addressed(&self.config, &text)
-                    .unwrap_or_default()
-                    .to_owned();
+                let command = match addressed(&self.config, &text) {
+                    Some(command) => command,
+                    None if mic.armed() => text.trim(),
+                    None => "",
+                }
+                .to_owned();
                 self.partial(command);
                 return;
             }
@@ -1657,22 +1672,39 @@ impl Owner {
                     mic.check = None;
                     return;
                 }
-                let command = addressed(&self.config, &text)
-                    .unwrap_or_default()
-                    .to_owned();
+                let armed = mic
+                    .armed_until
+                    .take()
+                    .is_some_and(|until| Instant::now() < until);
+                let wake = addressed(&self.config, &text);
                 tracing::debug!(
-                    heard = %text,
-                    command = %command,
-                    wake_word_missing = command.is_empty() && !text.trim().is_empty(),
+                    heard = %text.trim(),
+                    wake_word = wake.is_some(),
+                    armed,
                     "Voice transcript"
                 );
+                let (check_text, command) = match wake {
+                    Some(rest) if self.config.wake_enabled && rest.trim().is_empty() => {
+                        // "Claude." alone: the command follows in the next utterance.
+                        mic.armed_until = Some(Instant::now() + WAKE_ARM);
+                        return;
+                    }
+                    Some(rest) => (text.clone(), rest.to_owned()),
+                    None if armed => {
+                        let command = text.trim().to_owned();
+                        // The decider looks for a wake word too; give it the one already heard.
+                        let wake = self.config.wake_words.first().cloned().unwrap_or_default();
+                        (format!("{wake} {command}"), command)
+                    }
+                    None => (text.clone(), String::new()),
+                };
                 if RememberIntent::parse(&command).is_some() || dictation(&command).is_some() {
                     mic.check = None;
                     self.record_heard_prefix();
                     self.command(CommandOrigin::CommittedSpeech, command, None)
                         .await;
                 } else {
-                    self.check_address(text, command);
+                    self.check_address(check_text, command);
                 }
                 return;
             }

@@ -6122,6 +6122,57 @@ async fn wake_words_with_local_decider_do_not_drop_stripped_command() {
 }
 
 #[tokio::test]
+async fn a_lone_wake_word_addresses_the_next_utterance() {
+    use deskdive::models::{LocalDecider, SpeechEvent::*};
+    let recorder = Recorder::listening(true);
+    let io = &recorder.io;
+    let control = start_control(
+        ControlConfig {
+            wake_enabled: true,
+            wake_words: vec!["claude".into()],
+            ..config()
+        },
+        io.clone(),
+        recorder.clone(),
+        Some(io.clone()),
+        ModelBundle {
+            decider: Arc::new(LocalDecider {
+                wake_words: vec!["claude".into()],
+            }),
+            speech: recorder.clone(),
+            brain: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+    // Speech without the wake word stays ignored.
+    recorder
+        .recognition
+        .push(Ok(Final(" open the settings window.".into())));
+    // The transcriber splits "Claude." and the command at the pause.
+    recorder.recognition.push(Ok(Final(" Claude.\n".into())));
+    recorder
+        .recognition
+        .push(Ok(Final(" open a new tab in Chrome.\n".into())));
+    until_inputs(io, 2).await;
+    let inputs = io.brain_inputs.lock().unwrap().clone();
+    let texts: Vec<_> = inputs
+        .iter()
+        .filter_map(|input| match input {
+            BrainInput::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, ["open a new tab in Chrome."]);
+    drop(inputs);
+    recorder.recognition.push(Ok(Final("cancel".into())));
+    until_state(&control, SessionState::Paused).await;
+}
+
+#[tokio::test]
 async fn hud_editing_remember_returns_to_active_state() {
     let io = Arc::new(Harness::default());
     let control = io.start().await;

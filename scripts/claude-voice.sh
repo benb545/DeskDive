@@ -9,7 +9,10 @@
 #   scripts/claude-voice.sh status
 #
 # Overrides: WHISPER_MODEL (ggml model path), WHISPER_PORT (default 8178, must
-# match the endpoint of the speech provider in deskdive.toml), DESKDIVE.
+# match the endpoint of the speech provider in deskdive.toml), WHISPER_PROMPT
+# (vocabulary hint; a glossary keeps the wake word "Claude" from being heard
+# as "cloud", while a bare "Claude" makes whisper drop it),
+# DESKDIVE.
 set -euo pipefail
 
 deskdive="${DESKDIVE:-$HOME/.local/bin/deskdive}"
@@ -29,6 +32,7 @@ case "${1:-start}" in
       [ -f "$model" ] || { echo "Whisper model not found at $model. Set WHISPER_MODEL." >&2; exit 1; }
       nohup "$server" -m "$model" --host 127.0.0.1 --port "$port" \
         --inference-path /v1/audio/transcriptions -l auto \
+        --prompt "${WHISPER_PROMPT:-Glossary: Claude, Chrome, Gmail, Slack.}" \
         >"$state/whisper-server.log" 2>&1 &
       echo $! >"$pidfile"
       for _ in $(seq 1 60); do whisper_up && break; sleep 0.5; done
