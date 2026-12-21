@@ -57,9 +57,31 @@ fn classify(event: &CGEvent, kind: Event, screens: &[Screen]) -> Option<InputEve
                 on_overlay,
             }
         }
-        ScrollWheel => InputKind::Scroll {
-            delta: event.get_integer_value_field(Field::SCROLL_WHEEL_EVENT_DELTA_AXIS_1) as i32,
-        },
+        ScrollWheel => {
+            let delta =
+                event.get_integer_value_field(Field::SCROLL_WHEEL_EVENT_DELTA_AXIS_1) as i32;
+            let target = event.get_integer_value_field(
+                Field::MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER_THAT_CAN_HANDLE_THIS_EVENT,
+            );
+            let over_hud = HUD
+                .lock()
+                .unwrap()
+                .visible
+                .is_some_and(|h| filter::on_overlay(h.ids, target, false));
+            let at = event.location();
+            // Only DeskDive's own scrolls: the user's wheel would flood the log.
+            if source == InputSource::Synthetic {
+                tracing::info!(
+                    ?source,
+                    delta,
+                    window = target,
+                    over_hud,
+                    at = %format!("{:.0},{:.0}", at.x, at.y),
+                    "Scroll event"
+                );
+            }
+            InputKind::Scroll { delta }
+        }
         KeyDown | KeyUp | FlagsChanged => {
             let code = event.get_integer_value_field(Field::KEYBOARD_EVENT_KEYCODE) as u16;
             if code == KeyCode::ESCAPE

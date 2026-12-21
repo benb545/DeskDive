@@ -690,6 +690,12 @@ impl Owner {
             || self.job.is_some() && self.pending.is_none()
             || (self.status.state == Listening
                 && self.takeover_until.is_some_and(|until| event.at <= until));
+        if let InputKind::Motion { dx, dy } = event.kind
+            && dx.hypot(dy) > self.config.deadband_px
+            && self.status.state == Running
+        {
+            tracing::info!(dx, dy, "Physical pointer motion while running");
+        }
         let input = match &event.kind {
             InputKind::Motion { .. } => "pointer motion",
             InputKind::Button { .. } => "mouse button",

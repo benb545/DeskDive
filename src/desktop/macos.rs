@@ -198,6 +198,31 @@ unsafe extern "C" {
     fn CFStringGetTypeID() -> usize;
     fn CFStringCreateWithCString(allocator: CFRef, bytes: *const c_char, encoding: u32) -> CFRef;
     fn CFStringGetCString(value: CFRef, buffer: *mut c_char, size: isize, encoding: u32) -> u8;
+    fn CFPreferencesGetAppBooleanValue(key: CFRef, app: CFRef, valid: *mut u8) -> u8;
+    fn CFPreferencesAppSynchronize(app: CFRef) -> u8;
+    static kCFPreferencesAnyApplication: CFRef;
+}
+
+/// Whether macOS "natural scrolling" is on. It reverses wheel events posted
+/// at the HID level just as it reverses a physical wheel. Absent means on,
+/// the macOS default.
+fn natural_scrolling() -> bool {
+    unsafe {
+        let key = CFStringCreateWithCString(
+            std::ptr::null(),
+            c"com.apple.swipescrolldirection".as_ptr(),
+            UTF8,
+        );
+        if key.is_null() {
+            return true;
+        }
+        let key = OwnedCF(key);
+        CFPreferencesAppSynchronize(kCFPreferencesAnyApplication);
+        let mut valid = 0;
+        let value =
+            CFPreferencesGetAppBooleanValue(key.0, kCFPreferencesAnyApplication, &mut valid);
+        valid == 0 || value != 0
+    }
 }
 
 struct OwnedCF(CFRef);
@@ -476,6 +501,9 @@ impl Driver for MacDesktop {
     fn wheel(&self, delta: i32) -> Result<(), DesktopError> {
         let p = cursor()?;
         check_access()?;
+        // Fork: positive means up on screen. Natural scrolling would turn the
+        // posted wheel around, so post the opposite and let macOS flip it back.
+        let delta = if natural_scrolling() { -delta } else { delta };
         // The create-rule event is released after posting, just as CGEvent::drop does.
         unsafe {
             let wheel = CGEventCreateScrollWheelEvent2(

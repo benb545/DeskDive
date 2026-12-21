@@ -44,7 +44,7 @@ case "${1:-start}" in
     else
       # Each transcript and whether it carried the wake word goes to the daemon
       # log (~/.config/deskdive/run/daemon.log). Override with DESKDIVE_LOG.
-      RUST_LOG="${DESKDIVE_LOG:-warn,deskdive::control::owner=info,deskdive::control::owner::dialogue=debug,deskdive::models::brain::claude_agent=info}" \
+      RUST_LOG="${DESKDIVE_LOG:-warn,deskdive::control::owner=info,deskdive::control::owner::dialogue=debug,deskdive::models::brain::claude_agent=info,deskdive::desktop::macos::monitor=info}" \
         "$deskdive" daemon start
     fi
     ;;
