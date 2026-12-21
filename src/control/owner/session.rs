@@ -128,6 +128,23 @@ impl Owner {
         self.interrupt(Editing).await
     }
 
+    /// A wake-word command heard while paused resumes the session for itself.
+    /// The pause already ended the task it interrupted; that task does not
+    /// continue, only the new command runs.
+    pub(super) async fn resume_by_voice(&mut self) -> bool {
+        if self.require_monitor().is_err() {
+            return false;
+        }
+        self.authority.reactivate();
+        self.progress = gate::ProgressGuard::default();
+        self.status.state = Listening;
+        tracing::info!("Session resumed by a wake-word command");
+        if let Err(error) = self.present().await {
+            self.report_error(error);
+        }
+        true
+    }
+
     pub(super) async fn resume(&mut self) -> Result<(), ControlError> {
         self.require_monitor()?;
         if self.status.state == Reviewing {
@@ -215,6 +232,7 @@ impl Owner {
     }
 
     pub(super) async fn pause_with_error(&mut self, error: impl std::fmt::Display) {
+        tracing::info!(reason = %error, "Session paused by an error");
         self.report_error(error);
         self.record_outcome(CommandOutcome::Failed);
         let _ = self.interrupt(Paused).await;
@@ -242,13 +260,27 @@ impl Owner {
         state: SessionState,
         cause: ControlError,
     ) -> Result<(), ControlError> {
+        if matches!(state, Paused | Terminated) {
+            tracing::info!(from = ?self.status.state, to = ?state, %cause, "Session interrupted");
+        }
         if matches!(state, Paused | Terminated | Editing) {
             self.authority.revoke();
             self.voice_grant = None;
         }
         let leaving_running = self.status.state == Running && state == Listening;
+        // Fork: with wake words the open microphone survives a pause or stop,
+        // so an addressed command can resume the session. Nothing acts until then.
+        let microphone = if matches!(state, Paused | Terminated) && self.config.wake_enabled {
+            self.speech.take()
+        } else {
+            None
+        };
         self.overlay.invalidate_feedback(self.status.generation_id);
         self.retire_generation();
+        if let Some(mut microphone) = microphone {
+            microphone.forget_turn();
+            self.speech = Some(microphone);
+        }
         self.status.scene_revision += 1;
         self.status.state = state;
         self.status.review_id = None;

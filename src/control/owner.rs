@@ -690,6 +690,12 @@ impl Owner {
             || self.job.is_some() && self.pending.is_none()
             || (self.status.state == Listening
                 && self.takeover_until.is_some_and(|until| event.at <= until));
+        let input = match &event.kind {
+            InputKind::Motion { .. } => "pointer motion",
+            InputKind::Button { .. } => "mouse button",
+            InputKind::Scroll { .. } => "scroll",
+            InputKind::Key { .. } => "key",
+        };
         let takeover = match event.kind {
             InputKind::Key {
                 ref key,
@@ -702,11 +708,13 @@ impl Owner {
                     .is_some_and(|gap| gap <= DOUBLE_ESCAPE_WINDOW)
                 {
                     self.last_escape = None;
+                    tracing::info!("Session stopped by a double Escape");
                     let _ = self.interrupt(Terminated).await;
                     return;
                 }
                 self.last_escape = Some(event);
                 if !matches!(self.status.state, Paused | Terminated) {
+                    tracing::info!("Session paused by Escape");
                     let _ = self.interrupt(Paused).await;
                 }
                 return;
@@ -747,6 +755,7 @@ impl Owner {
             InputKind::Scroll { delta } => delta != 0,
         };
         if takeover && (running || self.status.state == Reviewing) {
+            tracing::info!(input, "Session paused: physical input took over");
             let _ = self.interrupt(Paused).await;
         }
     }

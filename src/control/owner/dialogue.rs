@@ -643,6 +643,16 @@ pub(super) struct Microphone {
     _cancel: tokio_util::sync::DropGuard,
 }
 
+impl Microphone {
+    /// Drops what belonged to the interrupted turn, keeping the recognizer.
+    pub(super) fn forget_turn(&mut self) {
+        self.started_in = None;
+        self.check = None;
+        self.armed_until = None;
+        self.onset = SpeechOnset::default();
+    }
+}
+
 /// How long a lone wake word ("Claude." then a pause) waits for the command.
 const WAKE_ARM: Duration = Duration::from_secs(8);
 
@@ -1698,8 +1708,17 @@ impl Owner {
                     }
                     None => (text.clone(), String::new()),
                 };
+                if matches!(self.status.state, Paused | Terminated) {
+                    // Only an addressed command wakes a paused session.
+                    if command.trim().is_empty()
+                        || !self.config.wake_enabled
+                        || !self.resume_by_voice().await
+                    {
+                        return;
+                    }
+                }
                 if RememberIntent::parse(&command).is_some() || dictation(&command).is_some() {
-                    mic.check = None;
+                    self.speech.as_mut().unwrap().check = None;
                     self.record_heard_prefix();
                     self.command(CommandOrigin::CommittedSpeech, command, None)
                         .await;

@@ -6172,6 +6172,87 @@ async fn a_lone_wake_word_addresses_the_next_utterance() {
     until_state(&control, SessionState::Paused).await;
 }
 
+async fn wake_control(recorder: &Arc<Recorder>) -> ControlHandle {
+    use deskdive::models::LocalDecider;
+    let io = &recorder.io;
+    start_control(
+        ControlConfig {
+            wake_enabled: true,
+            wake_words: vec!["claude".into()],
+            ..config()
+        },
+        io.clone(),
+        recorder.clone(),
+        Some(io.clone()),
+        ModelBundle {
+            decider: Arc::new(LocalDecider {
+                wake_words: vec!["claude".into()],
+            }),
+            speech: recorder.clone(),
+            brain: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_wake_word_command_resumes_a_paused_session() {
+    use deskdive::models::SpeechEvent::*;
+    let recorder = Recorder::listening(true);
+    let io = &recorder.io;
+    let control = wake_control(&recorder).await;
+    control.pause().await.unwrap();
+    until_state(&control, SessionState::Paused).await;
+    // Unaddressed speech leaves the session paused.
+    recorder
+        .recognition
+        .push(Ok(Final(" open the settings window.".into())));
+    // An addressed command resumes it and runs.
+    recorder
+        .recognition
+        .push(Ok(Final(" Claude, click Save.".into())));
+    until_inputs(io, 2).await;
+    let texts: Vec<String> = io
+        .brain_inputs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|input| match input {
+            BrainInput::Text(text) => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, ["click Save."]);
+    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+}
+
+#[tokio::test]
+async fn unaddressed_speech_never_resumes_a_paused_session() {
+    use deskdive::models::SpeechEvent::*;
+    let recorder = Recorder::listening(true);
+    let io = &recorder.io;
+    let control = wake_control(&recorder).await;
+    control.pause().await.unwrap();
+    until_state(&control, SessionState::Paused).await;
+    // Chatter, then a wake word on its own: that only arms the microphone.
+    for heard in [" open the settings window.", " thanks a lot", " Claude."] {
+        recorder.recognition.push(Ok(Final(heard.into())));
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
+    assert!(
+        !io.brain_inputs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|input| matches!(input, BrainInput::Text(_)))
+    );
+}
+
 #[tokio::test]
 async fn hud_editing_remember_returns_to_active_state() {
     let io = Arc::new(Harness::default());
