@@ -406,6 +406,7 @@ pub struct ControlConfig {
     pub early_asr_ms: u64,
     pub min_silence_ms: u64,
     pub min_speech_ms: u64,
+    pub speech_sensitivity: crate::config::SpeechSensitivity,
     pub max_session_micro_usd: Option<u64>,
     pub deadband_px: f64,
     /// Retained for source compatibility. Physical stop always uses 350 ms.
@@ -445,6 +446,7 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
             wake_words: settings.wake_words.clone(),
             early_asr_ms: settings.early_asr_ms,
             min_silence_ms: settings.min_silence_ms,
+            speech_sensitivity: settings.speech_sensitivity,
             min_speech_ms: settings.min_speech_ms,
             max_session_micro_usd: settings.max_session_micro_usd,
             deadband_px: 6.,

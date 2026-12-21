@@ -906,3 +906,53 @@ async fn smart_turn_extends_only_below_threshold_and_falls_back_on_failure() {
         );
     }
 }
+
+/// Fork: a quiet room at 200 RMS and a soft voice at 500 RMS, 2.5x the floor.
+fn soft_voice_in_a_quiet_room() -> Vec<i16> {
+    [
+        vec![200; 50 * BLOCK],
+        vec![500; 30 * BLOCK],
+        vec![200; 100 * BLOCK],
+    ]
+    .concat()
+}
+
+#[tokio::test]
+async fn standard_sensitivity_misses_a_soft_voice_in_a_quiet_room() {
+    let (local, listener) = local_base().await;
+    let pcm = stream::iter([soft_voice_in_a_quiet_room()])
+        .chain(stream::pending())
+        .boxed();
+    let mut events = speech::open_controlled(local.as_ref(), context(), pcm, &Default::default());
+    tokio::select! {
+        event = events.try_next() => panic!("soft voice started a turn: {event:?}"),
+        _ = listener.accept() => panic!("soft voice uploaded"),
+        _ = tokio::time::sleep(Duration::from_millis(300)) => {}
+    }
+}
+
+#[tokio::test]
+async fn high_sensitivity_hears_a_soft_voice_and_keeps_its_soft_start() {
+    let (local, listener) = local_base().await;
+    let server =
+        tokio::spawn(async move { reply(&listener, true, "200 OK", r#"{"text":"hello"}"#).await });
+    let pcm = stream::iter([soft_voice_in_a_quiet_room()])
+        .chain(stream::pending())
+        .boxed();
+    let cfg = deskdive::control::ControlConfig {
+        speech_sensitivity: deskdive::config::SpeechSensitivity::High,
+        ..Default::default()
+    };
+    let events = speech::open_controlled(local.as_ref(), context(), pcm, &cfg)
+        .take(3)
+        .try_collect::<Vec<_>>();
+    let events = tokio::time::timeout(Duration::from_secs(5), events)
+        .await
+        .expect("soft voice was not transcribed")
+        .unwrap();
+    assert_eq!(events, transcript("hello"));
+    let wav = server.await.unwrap();
+    // At least 400 ms from before the onset rides along with the voice.
+    let lead = wav.iter().position(|&s| s == 500).unwrap();
+    assert!(lead >= 20 * BLOCK, "only {lead} samples before the voice");
+}

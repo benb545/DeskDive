@@ -100,6 +100,7 @@ model = "whisper-1"
 - Replies are not spoken by default. `DESKDIVE_CLAUDE_SPEAK=1` speaks them with macOS `say` through DeskDive's own audio output, so the microphone ignores them; `DESKDIVE_CLAUDE_VOICE` picks a voice, and Hebrew replies use Carmit.
 - `scripts/claude-voice.sh` starts the whisper.cpp server and the daemon (`stop` and `status` too). With an always-on microphone and the `yolo` mode, keep `wake_enabled = true` so that only speech starting with a wake word is acted on.
 - With wake words on, the microphone stays open while the session is paused or stopped. A command that starts with a wake word resumes the session and runs as a new turn; other speech leaves it paused. The daemon log names the cause of every pause.
+- In a quiet room where speech at normal volume is missed or its first word is clipped, `speech_sensitivity = "high"` under `[control]` lowers the energy gate's onset to twice the learned floor, lets speech raise that floor more slowly and keeps 400 ms of audio from before the onset. The default `standard` keeps the upstream tuning, which also suits noisy microphones. The daemon log shows each onset's level and floor.
 - On several monitors, `follow_active_monitor = true` under `[control]` shows the Brain only the monitor holding the active window, checked again on every screenshot, instead of all displays squeezed into one image. `monitor_id`, when set, takes precedence.
 
 ## Execution modes, pacing, and HUD settings

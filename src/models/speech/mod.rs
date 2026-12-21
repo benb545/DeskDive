@@ -104,6 +104,7 @@ pub(super) struct CapturePolicy {
     early: usize,
     silence: usize,
     minimum: usize,
+    sensitive: bool,
     check: Option<TurnCheck>,
     // When wake is required, only a verified local recognizer can take PCM.
     local_only: Option<Input<Pcm>>,
@@ -140,6 +141,7 @@ pub fn open_with_turncheck(
         early: samples(config.early_asr_ms),
         silence: samples(config.min_silence_ms),
         minimum: samples(config.min_speech_ms),
+        sensitive: config.speech_sensitivity == crate::config::SpeechSensitivity::High,
         check,
         eot: None,
         local_only,

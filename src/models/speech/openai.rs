@@ -208,6 +208,11 @@ fn block_level(block: &[i16]) -> (f32, usize) {
 
 struct VoiceGate {
     floor: f32,
+    /// Onset ratio over the floor, how fast louder sound raises the floor,
+    /// and how much audio before the onset a controlled capture keeps.
+    onset: f32,
+    rise: f32,
+    controlled_pre_roll: usize,
     pre_roll: VecDeque<i16>,
     controlled: bool,
     pending_samples: usize,
@@ -220,6 +225,9 @@ impl VoiceGate {
     fn new() -> Self {
         Self {
             floor: MIN_FLOOR,
+            onset: 3.0,
+            rise: 0.40,
+            controlled_pre_roll: RATE / 10 + BLOCK,
             controlled: false,
             pre_roll: VecDeque::with_capacity(PRE_ROLL),
             pending_samples: 0,
@@ -236,7 +244,7 @@ impl VoiceGate {
     }
 
     fn starts(&mut self, block: &[i16], level: f32) -> bool {
-        let loud = level >= 3.0 * self.floor;
+        let loud = level >= self.onset * self.floor;
         if (loud && self.pending_samples != 0) || (level == 0.0 && self.isolated_burst()) {
             self.pending_samples = 0;
             return true;
@@ -248,14 +256,14 @@ impl VoiceGate {
         if !loud || level <= MAX_FLOOR {
             // Adapt upward quickly within the ambient cap so a short warm-up noise
             // raises the noise floor before speech starts, while decaying slowly.
-            let alpha = if level > self.floor { 0.40 } else { 0.05 };
+            let alpha = if level > self.floor { self.rise } else { 0.05 };
             self.floor = (self.floor + alpha * (level - self.floor)).clamp(MIN_FLOOR, MAX_FLOOR);
         }
         if level == 0.0 && !self.controlled {
             self.pre_roll.clear();
         } else {
             let excess = (self.pre_roll.len() + block.len()).saturating_sub(if self.controlled {
-                RATE / 10 + BLOCK
+                self.controlled_pre_roll
             } else {
                 PRE_ROLL
             });
@@ -282,6 +290,12 @@ fn segments(
     output(ctx, move |events| async move {
         let mut gate = VoiceGate::new();
         gate.controlled = policy.is_some();
+        if policy.as_ref().is_some_and(|p| p.sensitive) {
+            // Fork: speech_sensitivity = "high".
+            gate.onset = 2.0;
+            gate.rise = 0.15;
+            gate.controlled_pre_roll = RATE * 2 / 5 + BLOCK;
+        }
         let eot = policy.as_mut().and_then(|p| p.eot.take());
         let mut previous_tail = Vec::new();
         let mut extended = false;
@@ -337,6 +351,11 @@ fn segments(
                     }
                 }
                 voiced = pending;
+                tracing::info!(
+                    level = level.round(),
+                    floor = gate.floor.round(),
+                    "Speech started"
+                );
                 gate.samples.extend(gate.pre_roll.drain(..));
                 if voiced >= minimum {
                     events.emit(Segment::Start).await?;
