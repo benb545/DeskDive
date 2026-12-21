@@ -1,6 +1,7 @@
 //! Provider clients speak the same streaming event contract to control.
 pub(crate) mod anthropic;
 pub(crate) mod chat;
+pub(crate) mod claude_agent;
 pub(crate) mod deepseek;
 pub(crate) mod echo;
 pub(crate) mod gemini_http;

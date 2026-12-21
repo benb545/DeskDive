@@ -72,6 +72,34 @@ deskdive credential list
 
 Local loopback endpoints (`127.0.0.1`, `localhost`) skip API keys unless you explicitly set `api_key_env` or `credential_name`.
 
+## Claude through the Claude Agent SDK (fork addition)
+
+The `claude-agent` provider kind runs Claude as the brain through the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk). DeskDive starts a small Node sidecar (`sidecar/claude/agent.mjs`). The SDK owns the conversation and the agent loop. Every desktop tool call comes back to DeskDive and passes the same validation and admission gate as any other brain, and each result is answered with a fresh screenshot.
+
+```toml
+[routing]
+speech = "whisper"
+brain = "claude"
+
+[providers.claude]
+kind = "claude-agent"
+model = "claude-haiku-5-5"   # default; any Claude model id
+reasoning_effort = "low"     # default; low | medium | high | xhigh | max
+# vision_max_edge = 1568     # default for this kind
+# timeout_secs = 300         # default for this kind: one turn spans several calls
+
+[providers.whisper]
+kind = "openai-transcribe"
+endpoint = "http://127.0.0.1:8178/v1"   # local whisper.cpp server, no key
+model = "whisper-1"
+```
+
+- Install the sidecar once with `scripts/install-claude-agent.sh`. It goes to `~/.local/share/deskdive/claude-agent`, or set `DESKDIVE_CLAUDE_AGENT` to another `agent.mjs`. Node 18 or newer is found on `PATH`, in nvm, or through `DESKDIVE_NODE`.
+- Credentials are whatever Claude Code resolves on the machine: `ANTHROPIC_API_KEY` when set, otherwise the local Claude Code login. Anthropic's terms allow the claude.ai login for your own use; a product offered to other people must use an API key.
+- The sidecar loads no Claude Code settings, hooks, skills, plugins, built-in tools or MCP servers other than the desktop tools, and keeps no transcripts on disk.
+- Replies are spoken with macOS `say` through DeskDive's own audio output, so the microphone ignores them. `DESKDIVE_CLAUDE_SPEAK=0` turns this off and `DESKDIVE_CLAUDE_VOICE` picks a voice; Hebrew replies use Carmit.
+- `scripts/claude-voice.sh` starts the whisper.cpp server and the daemon (`stop` and `status` too). With an always-on microphone and the `yolo` mode, keep `wake_enabled = true` so that only speech starting with a wake word is acted on.
+
 ## Execution modes, pacing, and HUD settings
 
 Under `[control]`:

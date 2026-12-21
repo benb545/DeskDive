@@ -123,6 +123,8 @@ pub enum WireProtocol {
     LegacyVlx,
     VlaMsgpack,
     Aggregate,
+    /// Claude through the Claude Agent SDK sidecar (fork addition).
+    ClaudeAgent,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -151,6 +153,7 @@ impl WireProtocol {
             "legacy-vlx" | "vlx" | "os_then_vlx" => Some(Self::LegacyVlx),
             "vla-msgpack" | "dexter" => Some(Self::VlaMsgpack),
             "aggregate" => Some(Self::Aggregate),
+            "claude-agent" => Some(Self::ClaudeAgent),
             _ => None,
         }
     }
@@ -171,6 +174,7 @@ impl WireProtocol {
             Self::LegacyVlx => "legacy-vlx",
             Self::VlaMsgpack => "vla-msgpack",
             Self::Aggregate => "aggregate",
+            Self::ClaudeAgent => "claude-agent",
         }
     }
 
@@ -190,6 +194,7 @@ impl WireProtocol {
             Self::LegacyVlx => "vlx",
             Self::VlaMsgpack => "vla-msgpack",
             Self::Aggregate => "aggregate",
+            Self::ClaudeAgent => "claude-agent",
         }
     }
 
@@ -464,6 +469,7 @@ impl Catalog {
             "vlx" | "os_then_vlx" | "systemone" => WireProtocol::LegacyVlx,
             "dexter" | "vla-msgpack" => WireProtocol::VlaMsgpack,
             "aggregate" => WireProtocol::Aggregate,
+            "claude-agent" | "claude" => WireProtocol::ClaudeAgent,
             _ => {
                 return Err(ModelError::Config(format!(
                     "Unsupported provider kind '{kind}'"
@@ -490,6 +496,9 @@ impl Catalog {
             ("deepseek" | "deepseek-chat", _) => Some("deepseek-chat"),
             (_, WireProtocol::GeminiLive) => Some("gemini-4-live"),
             (_, WireProtocol::DashScopeRealtime) => Some("qwen3.8-omni-flash-realtime"),
+            (_, WireProtocol::ClaudeAgent) => {
+                Some(crate::models::brain::claude_agent::DEFAULT_MODEL)
+            }
             _ => None,
         }
     }
@@ -553,6 +562,7 @@ impl Catalog {
                     )
                 }
                 WireProtocol::VlaMsgpack => role == CapabilityRole::Motor,
+                WireProtocol::ClaudeAgent => role == CapabilityRole::Brain,
                 WireProtocol::Aggregate => matches!(
                     role,
                     CapabilityRole::Speech
@@ -609,6 +619,8 @@ impl Catalog {
                     | "llama-cpp"
                     | "llamacpp"
                     | "aggregate"
+                    | "claude-agent"
+                    | "claude"
             ),
             CapabilityRole::Decide => {
                 matches!(
@@ -729,7 +741,15 @@ impl Catalog {
         let credential = resolve_credential(provider, engine, protocol, &endpoint)?;
         let capabilities = capabilities_for(engine, protocol);
         let tariff = resolve_tariff(engine, model.as_deref(), disclosure);
-        let timeout_secs = provider.timeout_secs.unwrap_or(60);
+        // An agent turn spans several model calls and desktop actions.
+        let timeout_secs =
+            provider
+                .timeout_secs
+                .unwrap_or(if protocol == WireProtocol::ClaudeAgent {
+                    300
+                } else {
+                    60
+                });
         let vision_max_edge = provider.vision_max_edge;
         Ok(ResolvedRoute {
             provider_name: name.to_owned(),
@@ -807,7 +827,8 @@ pub(crate) fn resolve_endpoint(
         (EnginePresetId::Ollama, _) | (_, WireProtocol::OllamaChat) => {
             Some("http://127.0.0.1:11434")
         }
-        (EnginePresetId::Anthropic, _) | (_, WireProtocol::AnthropicMessages) => {
+        (EnginePresetId::Anthropic, _)
+        | (_, WireProtocol::AnthropicMessages | WireProtocol::ClaudeAgent) => {
             Some("https://api.anthropic.com/v1")
         }
         (_, WireProtocol::GeminiLive) => Some("wss://generativelanguage.googleapis.com"),
@@ -904,7 +925,10 @@ fn default_env_var(
     endpoint: &Endpoint,
 ) -> Result<Option<&'static str>, ModelError> {
     let url = endpoint.parse_url()?;
-    if engine.is_known_local_engine() || is_local_host(&url) && protocol != WireProtocol::Aggregate
+    // The Claude agent sidecar resolves its own credentials like Claude Code.
+    if protocol == WireProtocol::ClaudeAgent
+        || engine.is_known_local_engine()
+        || is_local_host(&url) && protocol != WireProtocol::Aggregate
     {
         return Ok(None);
     }
@@ -1014,6 +1038,12 @@ fn capabilities_for(engine: EnginePresetId, protocol: WireProtocol) -> Capabilit
             decision_vision: true,
             prompt_caching: true,
             thinking_toggle: true,
+            ..Capabilities::default()
+        },
+        WireProtocol::ClaudeAgent => Capabilities {
+            vision_input: true,
+            structured_tools: true,
+            prompt_caching: true,
             ..Capabilities::default()
         },
         WireProtocol::Aggregate => Capabilities {

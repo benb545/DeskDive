@@ -709,6 +709,12 @@ fn assemble_bundle(
             brain::responses::Responses::new(&brain_profile, key, motor_mode, vision)?
                 .routed(billing, blocks),
         ),
+        Some(WireProtocol::ClaudeAgent) => Arc::new(brain::claude_agent::ClaudeAgent::new(
+            &brain_profile,
+            motor_mode,
+            vision,
+            blocks,
+        )?),
         _ if brain_profile.adapter == "disabled" => brain::build(&brain_profile, None)?,
         _ => Arc::new(
             brain::chat::Chat::new_with_motor(&brain_profile, key, motor_mode, vision)?

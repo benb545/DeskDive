@@ -508,6 +508,7 @@ impl ProviderConfig {
                     }
                 }
                 "whisper" => "openai-transcribe",
+                "claude" => "claude-agent",
                 "dexter" => "vla-msgpack",
                 "vlx" | "opencode" | "opencode-systemone" => "systemone",
                 kind => kind,
