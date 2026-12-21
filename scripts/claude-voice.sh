@@ -4,6 +4,7 @@
 # command to the `claude-agent` brain.
 #
 #   scripts/claude-voice.sh          start (idempotent)
+#   scripts/claude-voice.sh restart  reload the daemon after a rebuild or config change
 #   scripts/claude-voice.sh stop     stop the daemon and the whisper server
 #   scripts/claude-voice.sh status
 #
@@ -34,7 +35,19 @@ case "${1:-start}" in
       whisper_up || { echo "whisper-server did not start, see $state/whisper-server.log" >&2; exit 1; }
     fi
     echo "Speech to text ready on 127.0.0.1:$port"
-    "$deskdive" daemon start
+    if "$deskdive" daemon status >/dev/null 2>&1; then
+      echo "DeskDive daemon already running. Use '$0 restart' to reload it."
+    else
+      # Each transcript and whether it carried the wake word goes to the daemon
+      # log (~/.config/deskdive/run/daemon.log). Override with DESKDIVE_LOG.
+      RUST_LOG="${DESKDIVE_LOG:-warn,deskdive::control::owner::dialogue=debug,deskdive::models::brain::claude_agent=info}" \
+        "$deskdive" daemon start
+    fi
+    ;;
+  restart)
+    "$deskdive" daemon stop >/dev/null 2>&1 || true
+    for _ in $(seq 1 40); do "$deskdive" daemon status >/dev/null 2>&1 || break; sleep 0.25; done
+    exec "$0" start
     ;;
   stop)
     "$deskdive" daemon stop || true
@@ -48,7 +61,7 @@ case "${1:-start}" in
     "$deskdive" daemon status || true
     ;;
   *)
-    echo "usage: $0 [start|stop|status]" >&2
+    echo "usage: $0 [start|restart|stop|status]" >&2
     exit 2
     ;;
 esac

@@ -551,20 +551,82 @@ fn addressed<'a>(config: &ControlConfig, text: &'a str) -> Option<&'a str> {
         return Some(text);
     }
     let text = text.trim_start();
-    let separator = |c: char| c.is_whitespace() || ",:，：!！".contains(c);
+    let separator = |c: char| c.is_whitespace() || ",:，：!！.。?？".contains(c);
     config
         .wake_words
         .iter()
         .map(|w| w.trim())
         .filter(|w| !w.is_empty())
         .filter_map(|word| {
-            let prefix = text.get(..word.len())?;
-            let rest = &text[word.len()..];
-            (prefix.eq_ignore_ascii_case(word)
-                && (!word.is_ascii() || rest.starts_with(separator) || rest.is_empty()))
-            .then(|| rest.trim_start_matches(separator))
+            let exact = text.get(..word.len()).and_then(|prefix| {
+                let rest = &text[word.len()..];
+                (prefix.eq_ignore_ascii_case(word)
+                    && (!word.is_ascii() || rest.starts_with(separator) || rest.is_empty()))
+                .then(|| rest.trim_start_matches(separator))
+            });
+            exact.or_else(|| wake_by_words(word, text))
         })
         .min_by_key(|s| s.len())
+}
+
+/// Matches a wake word word by word and ignores the punctuation a transcriber
+/// puts between them, so "Hey, Claude. Open" is addressed by "hey claude".
+fn wake_by_words<'a>(word: &str, text: &'a str) -> Option<&'a str> {
+    let other = |c: char| !c.is_alphanumeric();
+    let mut tokens = word.split(other).filter(|t| !t.is_empty()).peekable();
+    tokens.peek()?;
+    let mut rest = text;
+    for token in tokens {
+        rest = rest.trim_start_matches(other);
+        let end = rest.find(other).unwrap_or(rest.len());
+        if rest[..end].to_lowercase() != token.to_lowercase() {
+            return None;
+        }
+        rest = &rest[end..];
+    }
+    Some(rest.trim_start_matches(other))
+}
+
+#[cfg(test)]
+mod wake_words {
+    use super::{ControlConfig, addressed};
+
+    fn config(words: &[&str]) -> ControlConfig {
+        ControlConfig {
+            wake_enabled: true,
+            wake_words: words.iter().map(|w| (*w).into()).collect(),
+            ..ControlConfig::default()
+        }
+    }
+
+    #[test]
+    fn punctuation_after_or_between_wake_words_is_ignored() {
+        let c = config(&["claude", "hey claude"]);
+        for heard in [
+            " Claude, Open a new tab.",
+            "Claude. Open a new tab.",
+            "Hey, Claude. Open a new tab.",
+            "hey claude Open a new tab.",
+            "Claude? Open a new tab.",
+        ] {
+            assert_eq!(addressed(&c, heard), Some("Open a new tab."), "{heard}");
+        }
+    }
+
+    #[test]
+    fn speech_without_a_wake_word_or_with_a_longer_word_is_not_addressed() {
+        let c = config(&["claude"]);
+        assert_eq!(addressed(&c, "open google.com in a new tab"), None);
+        assert_eq!(addressed(&c, "Claudette, open the door"), None);
+        assert_eq!(addressed(&c, "I told Claude about it"), None);
+    }
+
+    #[test]
+    fn hebrew_wake_words_match_with_or_without_punctuation() {
+        let c = config(&["קלוד"]);
+        assert_eq!(addressed(&c, "קלוד, תפתח את כרום"), Some("תפתח את כרום"));
+        assert_eq!(addressed(&c, "קלוד. תפתח את כרום"), Some("תפתח את כרום"));
+    }
 }
 
 pub(super) struct Microphone {
@@ -1598,6 +1660,12 @@ impl Owner {
                 let command = addressed(&self.config, &text)
                     .unwrap_or_default()
                     .to_owned();
+                tracing::debug!(
+                    heard = %text,
+                    command = %command,
+                    wake_word_missing = command.is_empty() && !text.trim().is_empty(),
+                    "Voice transcript"
+                );
                 if RememberIntent::parse(&command).is_some() || dictation(&command).is_some() {
                     mic.check = None;
                     self.record_heard_prefix();
