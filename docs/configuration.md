@@ -97,7 +97,7 @@ model = "whisper-1"
 - Install the sidecar once with `scripts/install-claude-agent.sh`. It goes to `~/.local/share/deskdive/claude-agent`, or set `DESKDIVE_CLAUDE_AGENT` to another `agent.mjs`. Node 18 or newer is found on `PATH`, in nvm, or through `DESKDIVE_NODE`.
 - Credentials are whatever Claude Code resolves on the machine: `ANTHROPIC_API_KEY` when set, otherwise the local Claude Code login. Anthropic's terms allow the claude.ai login for your own use; a product offered to other people must use an API key.
 - The sidecar loads no Claude Code settings, hooks, skills, plugins, built-in tools or MCP servers other than the desktop tools, and keeps no transcripts on disk.
-- Replies are spoken with macOS `say` through DeskDive's own audio output, so the microphone ignores them. `DESKDIVE_CLAUDE_SPEAK=0` turns this off and `DESKDIVE_CLAUDE_VOICE` picks a voice; Hebrew replies use Carmit.
+- Replies are not spoken by default. `DESKDIVE_CLAUDE_SPEAK=1` speaks them with macOS `say` through DeskDive's own audio output, so the microphone ignores them; `DESKDIVE_CLAUDE_VOICE` picks a voice, and Hebrew replies use Carmit.
 - `scripts/claude-voice.sh` starts the whisper.cpp server and the daemon (`stop` and `status` too). With an always-on microphone and the `yolo` mode, keep `wake_enabled = true` so that only speech starting with a wake word is acted on.
 
 ## Execution modes, pacing, and HUD settings

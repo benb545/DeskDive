@@ -61,12 +61,11 @@ step did not work, try another route instead of repeating it.
 guessing a position.
 - The user is at the computer and can take over at any time, so do not ask \
 for permission for ordinary steps. Ask only when the request itself is unclear.
-- Your reply is shown on a small overlay and may be spoken aloud: when done, \
-answer in one short plain sentence, no markdown.
+- When done, answer in one short plain sentence, no markdown.
 - Never call stop to finish a task; just reply.";
 
-/// Spoken replies through macOS `say`, played by DeskDive's own audio device so
-/// the microphone ignores them. `DESKDIVE_CLAUDE_SPEAK=0` turns them off and
+/// Optional spoken replies through macOS `say`, played by DeskDive's own audio
+/// device so the microphone ignores them. Off unless `DESKDIVE_CLAUDE_SPEAK=1`;
 /// `DESKDIVE_CLAUDE_VOICE` picks a voice. Hebrew replies use Carmit by default.
 #[derive(Clone, Debug)]
 struct Voice {
@@ -76,8 +75,8 @@ struct Voice {
 
 impl Voice {
     fn resolve() -> Option<Self> {
-        if std::env::var("DESKDIVE_CLAUDE_SPEAK")
-            .is_ok_and(|v| matches!(v.trim(), "0" | "false" | "off" | "no"))
+        if !std::env::var("DESKDIVE_CLAUDE_SPEAK")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on" | "yes"))
         {
             return None;
         }
