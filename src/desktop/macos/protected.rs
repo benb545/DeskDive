@@ -33,9 +33,10 @@ pub fn evaluate_protected_entry(
     {
         return Err(SecureField);
     }
-    if focused_role.is_none_or(str::is_empty) || focused_subrole? == Some("") {
-        return Err(UnknownFocus);
-    }
+    // Fork: a focused element that does not describe itself no longer blocks
+    // typing. Electron apps (ChatGPT, Slack, VS Code) never expose one, so every
+    // text step failed there. Their password fields still turn on macOS secure
+    // input, which is refused above.
     Ok(())
 }
 

@@ -46,7 +46,7 @@ fn viewport_edges_are_half_open() {
 #[path = "../src/desktop/macos/protected.rs"]
 mod protected;
 #[test]
-fn protected_input_requires_positive_focus_evidence() {
+fn protected_input_refuses_secure_input_and_password_fields_only() {
     use protected::{ProtectedEntryReason::*, ax_attribute, evaluate_protected_entry as check};
     let role = Some("AXTextField");
     let sub = ax_attribute(0, Some("AXSearchField"));
@@ -69,19 +69,23 @@ fn protected_input_requires_positive_focus_evidence() {
             );
         }
     }
+    // Apps that do not describe their focused element (Electron) can be typed in.
     for missing in [None, Some("")] {
-        assert_eq!(check(false, true, missing, Ok(None)), Err(UnknownFocus));
+        assert_eq!(check(false, true, missing, Ok(None)), Ok(()));
         assert_eq!(
             check(false, true, missing, Ok(Some("AXSearchField"))),
-            Err(UnknownFocus)
+            Ok(())
         );
+        assert_eq!(check(false, true, missing, Err(UnknownFocus)), Ok(()));
+        // Secure input still refuses them, as macOS turns it on for password fields.
+        assert_eq!(check(true, true, missing, Ok(None)), Err(SecureInput));
     }
     for invalid in [
         ax_attribute(-25204, None),
         ax_attribute(0, None),
         Ok(Some("")),
     ] {
-        assert_eq!(check(false, true, role, invalid), Err(UnknownFocus));
+        assert_eq!(check(false, true, role, invalid), Ok(()));
     }
 }
 #[path = "../src/desktop/macos/filter.rs"]
