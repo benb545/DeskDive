@@ -186,16 +186,45 @@ impl DesktopCore {
     }
 }
 
+/// Fork: the capture monitor id that means "the monitor holding the active
+/// window", resolved again on every capture.
+pub const ACTIVE_MONITOR: &str = "active";
+
+/// The monitor holding the centre of the active window, else the pointer.
+fn active_monitor(
+    monitors: &[MonitorInfo],
+    window: Option<&WindowInfo>,
+    pointer: Option<(i32, i32)>,
+) -> Option<String> {
+    let center = window.and_then(|w| w.bounds).map(|b| {
+        (
+            b.x.saturating_add((b.width / 2) as i32),
+            b.y.saturating_add((b.height / 2) as i32),
+        )
+    });
+    [center, pointer]
+        .into_iter()
+        .flatten()
+        .find_map(|(x, y)| monitors.iter().find(|m| m.bounds.contains(x, y)))
+        .or_else(|| monitors.iter().find(|m| m.primary))
+        .map(|m| m.id.clone())
+}
+
 fn observe(driver: &impl Driver, request: CaptureRequest) -> Result<Observation, DesktopError> {
     observe_inner(driver, request, true)
 }
 
 fn observe_inner(
     driver: &impl Driver,
-    request: CaptureRequest,
+    mut request: CaptureRequest,
     publish: bool,
 ) -> Result<Observation, DesktopError> {
     let monitors = driver.monitors()?;
+    if request.monitor_id.as_deref() == Some(ACTIVE_MONITOR) {
+        let window = driver.active_window()?;
+        let pointer = driver.pointer()?.map(|(x, y, ..)| (x, y));
+        request.monitor_id = active_monitor(&monitors, window.as_ref(), pointer);
+    }
     let bounds = CoordinateMapper::new(monitors.clone())?.bounds(request.monitor_id.as_deref())?;
     let (w, h) = request.max_size.unwrap_or((bounds.width, bounds.height));
     if w == 0 || h == 0 {
@@ -660,6 +689,59 @@ impl<D: Driver> DesktopBackend for D {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+
+    fn screen(id: &str, x: i32, primary: bool) -> MonitorInfo {
+        MonitorInfo {
+            id: id.into(),
+            bounds: Rect {
+                x,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            scale_factor: 1.0,
+            primary,
+            work_area: None,
+        }
+    }
+
+    fn window(x: i32, width: u32) -> WindowInfo {
+        WindowInfo {
+            id: "1".into(),
+            title: String::new(),
+            app: None,
+            editable: None,
+            bounds: Some(Rect {
+                x,
+                y: 100,
+                width,
+                height: 600,
+            }),
+        }
+    }
+
+    #[test]
+    fn active_monitor_follows_the_window_centre_then_the_pointer() {
+        let monitors = [
+            screen("left", -1920, false),
+            screen("main", 0, true),
+            screen("right", 1920, false),
+        ];
+        // A window straddling two displays belongs to the one with its centre.
+        let pick = |w: Option<WindowInfo>, p| active_monitor(&monitors, w.as_ref(), p);
+        assert_eq!(
+            pick(Some(window(1500, 1200)), None).as_deref(),
+            Some("right")
+        );
+        assert_eq!(pick(Some(window(-900, 400)), None).as_deref(), Some("left"));
+        // No window bounds: the pointer decides, then the primary display.
+        assert_eq!(pick(None, Some((-10, 50))).as_deref(), Some("left"));
+        assert_eq!(pick(None, None).as_deref(), Some("main"));
+        assert_eq!(
+            pick(Some(window(9000, 10)), Some((9000, 0))).as_deref(),
+            Some("main")
+        );
+    }
 
     #[derive(Clone, Default)]
     struct PartialPress {

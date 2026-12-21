@@ -26,7 +26,7 @@ pub mod win32_plan;
 #[cfg(target_os = "linux")]
 pub mod x11;
 
-pub use driver::FRAME_HISTORY_BYTES;
+pub use driver::{ACTIVE_MONITOR, FRAME_HISTORY_BYTES};
 use driver::{DesktopCore, Driver};
 pub use fake::FakeDesktop;
 pub use focus::{FocusCandidate, FocusMatch};

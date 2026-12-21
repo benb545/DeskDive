@@ -464,6 +464,16 @@ impl ClaudeAgent {
         session
             .epoch
             .offer(&observation, revision, &mut session.scene);
+        let b = observation.bounds;
+        tracing::info!(
+            screen = %format!("{}x{} at {},{}", b.width, b.height, b.x, b.y),
+            window = observation
+                .active_window
+                .as_ref()
+                .and_then(|w| w.app.as_deref())
+                .unwrap_or_default(),
+            "Claude sees"
+        );
         let image = media::jpeg(observation.frame, self.settings.vision.vision_max_edge).await?;
         self.settings.usage.record_image();
         Ok(Some(image))
@@ -531,7 +541,12 @@ impl ClaudeAgent {
                     return Err(ModelError::Protocol("Unexpected tool result".into()));
                 };
                 session.outstanding.remove(index);
-                tracing::debug!(%command_id, result = %result.wire_payload(), "Claude agent tool result");
+                let payload = result.wire_payload().to_string();
+                tracing::info!(
+                    %command_id,
+                    result = %payload.chars().take(300).collect::<String>(),
+                    "Claude step result"
+                );
                 let image = if session.outstanding.is_empty() {
                     drain(screen);
                     self.frame(session, screen).await?
@@ -581,6 +596,7 @@ impl ClaudeAgent {
                 } else {
                     format!(" {text}")
                 };
+                tracing::info!(%text, "Claude said");
                 session.answer.push_str(&delta);
                 session.last = text.to_owned();
                 events.emit(BrainEvent::TextDelta(delta)).await?;
@@ -590,7 +606,7 @@ impl ClaudeAgent {
                 let id = line["id"].as_str().ok_or_else(invalid)?.to_owned();
                 let name = line["name"].as_str().ok_or_else(invalid)?.to_owned();
                 let args = line["args"].clone();
-                tracing::debug!(%id, %name, %args, "Claude agent tool call");
+                tracing::info!(%id, %name, %args, "Claude step");
                 let checked = if session.interrupted {
                     Err(ModelError::Cancelled.into())
                 } else if !tool_allowed(&name, session.epoch.mode(), self.settings.blocks) {
@@ -609,7 +625,7 @@ impl ClaudeAgent {
                     }
                     Err(failure) => {
                         let feedback = tools::feedback::<()>(&Err(failure));
-                        tracing::debug!(%id, %feedback, "Claude agent tool call rejected");
+                        tracing::info!(%id, %feedback, "Claude step rejected");
                         if let Some(sidecar) = session.sidecar.as_mut() {
                             sidecar
                                 .send(json!({"type":"tool_result","id":id,"result":feedback,"is_error":true}))
@@ -619,6 +635,10 @@ impl ClaudeAgent {
                 }
             }
             Some("turn_end") => {
+                tracing::info!(
+                    cost_usd = line["cost_usd"].as_f64().unwrap_or_default(),
+                    "Claude turn ended"
+                );
                 tracing::debug!(%line, "Claude agent turn end");
                 if let Some(usage) = line.get("usage").filter(|u| u.is_object()) {
                     let mut usage = usage.clone();

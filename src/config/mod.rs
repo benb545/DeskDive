@@ -202,6 +202,10 @@ pub struct ControlSettings {
     pub max_session_micro_usd: Option<u64>,
     pub model_timeout_secs: Option<u64>,
     pub monitor_id: Option<String>,
+    /// Fork: without monitor_id, capture only the monitor holding the active
+    /// window, so the Brain sees it in full detail instead of every display.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub follow_active_monitor: bool,
     pub verify_roi: Option<Rect>,
     pub action_block_enabled: bool,
     pub x11_repeat_key_gap_ms: Option<u64>,
@@ -222,6 +226,7 @@ impl Default for ControlSettings {
             max_session_micro_usd: None,
             model_timeout_secs: None,
             monitor_id: None,
+            follow_active_monitor: false,
             verify_roi: None,
             action_block_enabled: false,
             x11_repeat_key_gap_ms: None,

@@ -452,7 +452,11 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
             review_timeout: Duration::from_secs(10),
             model_timeout: Duration::from_secs(settings.model_timeout_secs.unwrap_or(60)),
             capture: CaptureRequest {
-                monitor_id: settings.monitor_id.clone(),
+                monitor_id: settings.monitor_id.clone().or_else(|| {
+                    settings
+                        .follow_active_monitor
+                        .then(|| crate::desktop::ACTIVE_MONITOR.into())
+                }),
                 ..Default::default()
             },
         }
