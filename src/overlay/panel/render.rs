@@ -338,11 +338,11 @@ impl Painter<'_> {
         let s = self.s;
         let target = PanelTarget::Action(action);
         let state = self.interaction(&target);
-        if state.hover || state.pressed {
-            if let Some(path) = squircle(b, 8. * s) {
-                let a = if state.pressed { 46 } else { 28 };
-                fill(&mut self.pixels, &path, Color::rgba(255, 255, 255, a));
-            }
+        if (state.hover || state.pressed)
+            && let Some(path) = squircle(b, 8. * s)
+        {
+            let a = if state.pressed { 46 } else { 28 };
+            fill(&mut self.pixels, &path, Color::rgba(255, 255, 255, a));
         }
         let cy = b.y as f32 + b.height as f32 / 2.;
         symbol.draw(&mut self.pixels, (b.x as f32 + 18. * s, cy), s, TEXT_2);

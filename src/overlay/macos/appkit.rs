@@ -550,6 +550,7 @@ impl Surface {
             material: None,
         })
     }
+    #[allow(clippy::too_many_arguments)]
     fn draw(
         &mut self,
         pixels: &Pixmap,

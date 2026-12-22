@@ -90,6 +90,8 @@ pub(super) fn surface(pixels: &mut Pixmap, radius_px: u32, material: bool) -> Op
 
 /// An opaque mask of the same surface, for a native material view.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+// Only the macOS backend has a native material to mask.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn surface_mask(width: u32, height: u32, radius_px: u32) -> Option<Pixmap> {
     let mut mask = Pixmap::new(width, height)?;
     let path = squircle(

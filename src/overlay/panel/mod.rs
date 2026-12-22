@@ -282,8 +282,10 @@ mod tests {
     #[test]
     fn paused_offers_resume_and_stopped_offers_start_without_pause() {
         let mut fonts = font_system();
-        let mut model = QuickPanel::default();
-        model.session_state = Some(SessionState::Paused);
+        let mut model = QuickPanel {
+            session_state: Some(SessionState::Paused),
+            ..Default::default()
+        };
         let paused = render(&model, Locale::En, PILL, SCREEN, 1., &mut fonts).unwrap();
         assert_eq!(actions(&paused), [Resume, ToggleMute, Stop, ResetSession, Quit]);
         model.session_state = Some(SessionState::Terminated);
