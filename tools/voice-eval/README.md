@@ -63,8 +63,14 @@ Everything goes to `target/voice-eval/` (`--out` changes it).
 | high, same | 21 (all loud) | 1 | 0 | 11 | 5 | 4/32 | 10 | 10 | 1.5 s |
 | high, turbo he + names + nst + vad | 21 (all loud) | 1 | 0 | 13 | 7 | 7/32 | 10 | 1 | 1.5 s |
 | neural, turbo auto + "Glossary" | 0 | 0 | 0 | 24 | 13 | 5/32 | 11 | 9 | 1.4 s |
-| **neural, turbo he + names + nst + vad** | **0** | **0** | **0** | **26** | **16** | **11/32** | **4** | **0** | **1.4 s** |
+| neural, turbo he + names + nst + vad | 0 | 0 | 0 | 26 | 16 | 11/32 | 4 | 0 | 1.4 s |
+| **the same, final settings, real time** | **0** | **0** | **0** | **27** | **17** | **11/32** | **4** | **0** | **1.4 s** |
 | neural with SUSTAIN 0.5 (rejected) | 0 | 1 | 4 | 28 | 16 | 12/32 | 2 | 0 | 1.2 s |
+
+In the final run one sentence that was not a command, "לוד זאת עיר במרכז הארץ"
+(Lod is a city), was taken as addressed at loud gain: the price of accepting
+"לוד" as a clipped "קלוד". The four noise triggers were coughs and alert
+sounds that whisper's own voice check then emptied.
 
 `high` misses every loud command because its gate opens on a 550 RMS floor at
 start-up and, with the floor frozen during speech, never sees quiet again: the
