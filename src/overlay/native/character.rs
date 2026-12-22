@@ -2,9 +2,8 @@
 //! what the character page is told. See `overlay::jupie`.
 
 use super::*;
-use crate::overlay::jupie::{
-    self, CharacterFrame, Content, Indicator, View, capsule, geometry, page,
-};
+use crate::overlay::cards;
+use crate::overlay::jupie::{self, CharacterFrame, Content, View, capsule, geometry, page};
 
 impl<S: Surfaces> Hud<S> {
     /// Whether the Jupie face shows: the style asks for it, the backend can
@@ -30,7 +29,6 @@ impl<S: Surfaces> Hud<S> {
                 self.character.shown = false;
                 self.character.last = None;
                 self.character.painted = None;
-                *self.shared.indicator.lock().unwrap() = None;
                 self.windows.set_character(CharacterFrame::hidden());
             }
             return;
@@ -105,6 +103,16 @@ impl<S: Surfaces> Hud<S> {
         match self.scene.clone() {
             Some(scene) => self.present(scene, false),
             None => Ok(()),
+        }
+    }
+
+    /// A message card appeared: Jupie speaks it while it pops in.
+    pub(super) fn card_shown(&mut self, chars: usize) {
+        let mut inputs = self.shared.character.lock().unwrap();
+        if inputs.active && chars > 0 {
+            inputs.reply += chars;
+            inputs.reply_at = Some(Instant::now());
+            inputs.changed = true;
         }
     }
 
@@ -188,7 +196,8 @@ impl<S: Surfaces> Hud<S> {
         // What the caption pill says, and how wide it grows.
         let error = self.failed && state == PillState::Paused;
         let label = state_label(&state, phase, error, muted);
-        let content = self.character.content(label, self.animation.notice(), words);
+        let notice = shows_notice(&state).then(|| self.animation.notice()).flatten();
+        let content = self.character.content(label, notice, words);
         let catalog = I18nCatalog::new(layout.locale);
         let target = match content {
             Content::None => self.character.width.target(),
@@ -230,11 +239,30 @@ impl<S: Surfaces> Hud<S> {
                     caption: caption.as_ref(),
                     catalog: &catalog,
                     material,
+                    text_max: j.text_max,
                 },
             );
             self.pill = Some(pixels);
             self.character.painted = Some(key);
         }
+        // Cards stack from the orb, clear of the caption pill at its final
+        // width (not every frame of its growth) and of the open panel.
+        let global = |r: crate::desktop::Rect| crate::desktop::Rect {
+            x: layout.bounds.x + r.x,
+            y: layout.bounds.y + r.y,
+            ..r
+        };
+        let target_pill = j.capsule(self.character.width.target().round() as u32).pill;
+        let panel = self.chrome.view.as_ref().filter(|_| self.chrome.open).map(|v| v.bounds);
+        let indicator = cards::Indicator {
+            body: j.visible_in(layout.bounds),
+            occupied: (open > 0.)
+                .then(|| global(target_pill))
+                .into_iter()
+                .chain(panel)
+                .collect(),
+            attach: cards::Attach::Auto,
+        };
         let frame = CharacterFrame {
             shown: true,
             orb: j.orb,
@@ -243,35 +271,18 @@ impl<S: Surfaces> Hud<S> {
             follow: step.follow,
             panel_up: menu.is_some_and(|m| m.up),
             scripts: step.message.iter().map(page::script).collect(),
-            snapshot: page::script(&step.snapshot),
+            snapshot: step.snapshot,
+            indicator: Some(indicator),
         };
-        let moved = self
-            .character
-            .last
-            .as_ref()
-            .is_none_or(|last| !last.same_place(&frame));
+        let last = self.character.last.as_ref();
+        let moved = last.is_none_or(|last| !last.same_place(&frame));
+        let attach = last.is_none_or(|last| last.indicator != frame.indicator);
         dirty |= moved;
-        if moved || !frame.scripts.is_empty() {
+        if moved || attach || !frame.scripts.is_empty() {
             self.character.last = Some(frame.clone());
             self.windows.set_character(frame);
         }
         self.character.shown = true;
-        let orb = j.visible_in(layout.bounds);
-        let global = |r: crate::desktop::Rect| crate::desktop::Rect {
-            x: layout.bounds.x + r.x,
-            y: layout.bounds.y + r.y,
-            ..r
-        };
-        *self.shared.indicator.lock().unwrap() = Some(Indicator {
-            display: self.dock_id.clone(),
-            work_area: layout.host,
-            scale: layout.scale,
-            orb,
-            caption: (opacity > 0.004).then(|| global(pill.pill)),
-            panel: self.chrome.view.as_ref().map(|v| v.bounds),
-            attach: Indicator::attach_for(orb, layout.host),
-            anchor_x: center.0,
-        });
         Ok(dirty)
     }
 }

@@ -668,14 +668,6 @@ pub trait Overlay: Send + Sync {
     /// The microphone level, 0 to 1, about 15 times a second while the
     /// microphone is open. Moves Jupie's aura and mouth; other faces ignore it.
     fn set_voice_level(&self, _level: f32) {}
-    /// `chars` characters of a text reply were just shown. Jupie speaks while
-    /// a reply streams in; other faces ignore it.
-    fn reply_shown(&self, _chars: usize) {}
-    /// Where the Jupie indicator is and which way message cards should stack
-    /// from it. None for the other faces and before the first frame.
-    fn indicator(&self) -> Option<jupie::Indicator> {
-        None
-    }
     fn start_visual_replay(
         &self,
         _steps: crate::telemetry::history::HistorySteps,

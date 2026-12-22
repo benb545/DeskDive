@@ -5,18 +5,17 @@
 //! `overlay/macos/jupie.rs`). Everything around it is native: the caption
 //! pill on the system glass, the quick panel, the input. This module decides
 //! what the character shows ([`mood`]), what the caption pill says, and
-//! where everything goes ([`geometry`]). [`Indicator`] tells other surfaces
-//! where Jupie is so they can stay clear of it.
+//! where everything goes ([`geometry`]). Jupie publishes itself as the
+//! cards' [`crate::overlay::cards::Indicator`] so message cards stack from
+//! the orb, clear of its caption pill and open panel.
 
 pub mod capsule;
 pub mod geometry;
-pub mod indicator;
 pub mod mood;
 pub mod motion;
 pub mod page;
 
 pub use geometry::{JupieLayout, Side};
-pub use indicator::{Attach, Indicator};
 
 use crate::desktop::Rect;
 use crate::i18n::MsgKey;
@@ -30,7 +29,7 @@ use tokio::time::Instant;
 pub struct Inputs {
     /// The microphone level, 0 to 1.
     pub level: f32,
-    /// Characters of reply text shown since the worker last looked.
+    /// Characters of reply cards shown since the worker last looked.
     pub reply: usize,
     pub reply_at: Option<Instant>,
     /// Something arrived that the worker has not seen.
@@ -91,8 +90,10 @@ pub struct CharacterFrame {
     pub panel_up: bool,
     /// Scripts for the page, in order.
     pub scripts: Vec<String>,
-    /// The script that restores everything after a (re)load.
-    pub snapshot: String,
+    /// Everything the page shows now, for a page that (re)loads.
+    pub snapshot: Value,
+    /// Where message cards attach while Jupie shows.
+    pub indicator: Option<crate::overlay::cards::Indicator>,
 }
 
 impl CharacterFrame {
@@ -110,7 +111,8 @@ impl CharacterFrame {
             follow: false,
             panel_up: false,
             scripts: vec![page::script(&json!({ "run": false }))],
-            snapshot: page::script(&json!({ "run": false })),
+            snapshot: json!({ "run": false }),
+            indicator: None,
         }
     }
 
@@ -137,7 +139,8 @@ pub struct Character {
     failed: bool,
     failed_at: Option<Instant>,
     heard_until: Option<Instant>,
-    reply_until: Option<Instant>,
+    /// A reply being told: the next mouth beat and when telling ends.
+    telling: Option<(Instant, Instant)>,
     level_sent: f32,
     sent: Option<page::Snapshot>,
     /// The caption text width and the pill's opacity.
@@ -167,7 +170,7 @@ impl Default for Character {
             failed: false,
             failed_at: None,
             heard_until: None,
-            reply_until: None,
+            telling: None,
             level_sent: 0.,
             sent: None,
             width: motion::Tween::rest(0., now, motion::WIDTH),
@@ -215,8 +218,19 @@ impl Character {
         let reply = std::mem::take(&mut inputs.reply);
         if reply > 0 {
             let at = inputs.reply_at.unwrap_or(now);
-            self.reply_until = Some(at + secs(mood::REPLY_TAIL_SECONDS));
+            let told = (reply as f32 / mood::REPLY_CHARS_PER_SECOND)
+                .clamp(mood::REPLY_MIN_SECONDS, mood::REPLY_MAX_SECONDS);
+            let end = self.telling.map_or(at, |(_, end)| end.max(at)) + secs(told);
+            self.telling = Some((now, end.min(now + secs(mood::REPLY_MAX_SECONDS))));
         }
+        // A beat now, while the reply is told.
+        let beat = match self.telling {
+            Some((next, end)) if now >= next && now < end => {
+                self.telling = Some((now + secs(mood::REPLY_BEAT_SECONDS), end));
+                true
+            }
+            _ => false,
+        };
         let level = inputs.level.clamp(0., 1.);
         if level >= mood::HEARD_LEVEL && !view.muted {
             self.heard_until = Some(now + secs(mood::HEARD_TAIL_SECONDS));
@@ -229,7 +243,7 @@ impl Character {
             failing: self
                 .failed_at
                 .is_some_and(|at| now < at + secs(mood::FAILED_SECONDS)),
-            replying: before(self.reply_until),
+            replying: before(self.telling.map(|(_, end)| end + secs(mood::REPLY_TAIL_SECONDS))),
             running: view.running,
             compacting: view.compacting,
             muted: view.muted,
@@ -296,8 +310,8 @@ impl Character {
             out.insert("level".into(), json!(page::round(level)));
             self.level_sent = level;
         }
-        if reply > 0 {
-            out.insert("reply".into(), json!(reply));
+        if beat && look.drive == mood::Drive::Reply {
+            out.insert("reply".into(), json!(12));
         }
         let message = (!out.is_empty()).then_some(message);
         self.sent = Some(snapshot.clone());
@@ -353,7 +367,8 @@ impl Character {
         let ends = [
             self.note.map(|(_, until, _)| until),
             self.failed_at.map(|at| at + secs(mood::FAILED_SECONDS)),
-            self.reply_until,
+            self.telling.map(|(next, end)| next.min(end)),
+            self.telling.map(|(_, end)| end + secs(mood::REPLY_TAIL_SECONDS)),
             self.heard_until,
         ];
         let mut next = ends.into_iter().flatten().filter(|&at| at > now).min();
@@ -440,20 +455,32 @@ mod tests {
     }
 
     #[test]
-    fn reply_streaming_speaks_then_settles() {
+    fn reply_cards_are_told_then_settle() {
         let mut c = Character::default();
         let t = Instant::now();
         step(&mut c, t, visible());
-        let mut inputs = Inputs { reply: 12, reply_at: Some(t), ..Inputs::default() };
+        let mut inputs = Inputs { reply: 50, reply_at: Some(t), ..Inputs::default() };
         let s = c.update(t, &visible(), &mut inputs);
         assert_eq!(s.situation, Situation::Replying);
         let m = s.message.unwrap();
         assert_eq!((m["mood"]["s"].as_str(), m["reply"].as_u64()), (Some("speaking"), Some(12)));
         assert_eq!(m["mood"]["level"], "reply");
         assert_eq!(inputs.reply, 0);
-        assert_eq!(c.next_event(t), Some(t + secs(mood::REPLY_TAIL_SECONDS)));
-        let s = step(&mut c, t + secs(1.3), visible());
-        assert_eq!(s.situation, Situation::Waiting);
+        // 50 characters are told for 2 s, a beat every 0.24 s.
+        let beat = secs(mood::REPLY_BEAT_SECONDS);
+        assert_eq!(c.next_event(t), Some(t + beat));
+        assert!(step(&mut c, t + beat / 2, visible()).message.is_none());
+        assert_eq!(step(&mut c, t + beat, visible()).message.unwrap()["reply"], 12);
+        let s = step(&mut c, t + secs(2.1), visible());
+        assert_eq!(s.situation, Situation::Replying, "the speaking pose settles");
+        assert!(s.message.is_none_or(|m| m.get("reply").is_none()));
+        assert_eq!(step(&mut c, t + secs(2.9), visible()).situation, Situation::Waiting);
+        // A long card is told for at most 4 s.
+        let t2 = t + secs(3.);
+        let mut inputs = Inputs { reply: 5000, reply_at: Some(t2), ..Inputs::default() };
+        c.update(t2, &visible(), &mut inputs);
+        assert_eq!(step(&mut c, t2 + secs(4.7), visible()).situation, Situation::Replying);
+        assert_eq!(step(&mut c, t2 + secs(4.9), visible()).situation, Situation::Waiting);
     }
 
     #[test]

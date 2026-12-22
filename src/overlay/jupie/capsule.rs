@@ -130,6 +130,8 @@ pub(in crate::overlay) struct Frame<'a> {
     pub catalog: &'a I18nCatalog,
     /// The native glass is behind the pill.
     pub material: bool,
+    /// The widest the text may grow: a longer label shortens its notice.
+    pub text_max: u32,
 }
 
 impl Painter {
@@ -193,21 +195,21 @@ impl Painter {
         let mut ink = Pixmap::new(layer.width(), layer.height()).unwrap();
         let cache = self.cache.get_or_insert_with(SwashCache::new);
         let mut over = false;
+        let mut label = |renderer: &mut Renderer, ink: &mut Pixmap, key: &str, notice: Option<&str>, a: f32| {
+            let need = label(renderer, cache, ink, (text, f.text_max), s, key, notice, a);
+            over = need.min(f.text_max) > text.width + 1;
+        };
         match f.content {
             Content::None => {}
             Content::Label(key, notice) => {
-                let need = label(renderer, cache, &mut ink, text, s, f.catalog.text(*key), notice.as_deref(), 1.);
-                over = need > text.width + 1;
+                label(renderer, &mut ink, f.catalog.text(*key), notice.as_deref(), 1.)
             }
-            Content::Notice(n) => {
-                // A notice alone reads as primary text.
-                let need = label(renderer, cache, &mut ink, text, s, "", Some(n), 1.);
-                over = need > text.width + 1;
-            }
+            // A notice alone reads as primary text.
+            Content::Notice(n) => label(renderer, &mut ink, "", Some(n), 1.),
             Content::Words(key) => {
                 let presence = f.caption.map_or(0., |c| c.presence);
                 if presence < 1. {
-                    label(renderer, cache, &mut ink, text, s, f.catalog.text(*key), None, 1. - presence);
+                    label(renderer, &mut ink, f.catalog.text(*key), None, 1. - presence);
                 }
                 if let Some(frame) = f.caption {
                     let extent = words_extent(frame);
@@ -220,7 +222,7 @@ impl Painter {
                         Rect { x: end - used as i32, width: used.max(1), ..text }
                     };
                     renderer.caption(&mut ink, &row, frame);
-                    over = used > text.width + 1 || extent >= frame.area;
+                    over |= used > text.width + 1 || extent >= frame.area;
                 }
             }
         }
@@ -229,15 +231,16 @@ impl Painter {
     }
 }
 
-/// A label and a notice after it, ending at the end of the text area.
-/// An empty label leaves a notice alone, drawn as primary text. Returns
-/// the width they need.
+/// A label and a notice after it, ending at the end of the text area once
+/// it is fully grown. An empty label leaves a notice alone, drawn as
+/// primary text. What does not fit in the widest text area ends in an
+/// ellipsis, the notice first. Returns the width they need untruncated.
 #[allow(clippy::too_many_arguments)]
 fn label(
     renderer: &mut Renderer,
     cache: &mut SwashCache,
     ink: &mut Pixmap,
-    text: Rect,
+    (text, max): (Rect, u32),
     s: f32,
     key_text: &str,
     notice: Option<&str>,
@@ -246,20 +249,26 @@ fn label(
     let fonts = &mut renderer.fonts;
     let size = LABEL_PT * s;
     let lw = if key_text.is_empty() { 0 } else { render::label_width(fonts, key_text, s, Weight::SEMIBOLD) as i32 };
-    let gap = if lw > 0 { (NOTICE_GAP * s).round() as i32 } else { 0 };
-    let nw = notice.map_or(0, |n| render::label_width(fonts, n, s, Weight::NORMAL) as i32 + gap);
+    let gap = if lw > 0 && notice.is_some() { (NOTICE_GAP * s).round() as i32 } else { 0 };
+    let nw = notice.map_or(0, |n| render::label_width(fonts, n, s, Weight::NORMAL) as i32);
+    let need = lw + gap + nw;
+    let room = need.min(max as i32);
+    let x = text.x + text.width as i32 - room;
+    let lw = lw.min(room);
+    let nw = (room - lw - gap).max(0);
+    // Room for glyphs that overhang their advance.
     let slack = (3. * s).ceil() as i32;
-    let x = text.x + text.width as i32 - lw - nw;
     if a > 0.004 && lw > 0 {
-        let r = Rect { x, width: (lw + slack) as u32, ..text };
+        let r = Rect { x, width: (lw + if nw > 0 { slack } else { 0 }) as u32, ..text };
         draw_text((fonts, cache), ink, r, key_text, with_alpha(TEXT, a), (size, Weight::SEMIBOLD, Align::Left), false);
     }
-    if let Some(n) = notice.filter(|_| a > 0.004) {
+    if let Some(n) = notice.filter(|_| a > 0.004 && nw > 0) {
         let color = if lw > 0 { TEXT_2 } else { TEXT };
-        let r = Rect { x: x + lw + gap, width: (nw - gap + slack).max(1) as u32, ..text };
+        let truncated = lw + gap + nw < need;
+        let r = Rect { x: x + lw + gap, width: (nw + if truncated { 0 } else { slack }) as u32, ..text };
         draw_text((fonts, cache), ink, r, n, with_alpha(color, a), (size, Weight::NORMAL, Align::Left), false);
     }
-    (lw + nw) as u32
+    need as u32
 }
 
 #[cfg(test)]

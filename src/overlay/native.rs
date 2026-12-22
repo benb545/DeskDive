@@ -100,6 +100,8 @@ pub(super) enum UiInput {
     Escape,
     FocusLost,
     Redraw,
+    /// A message card appeared, with about this many characters (Jupie).
+    CardShown(usize),
 }
 
 #[derive(Clone)]
@@ -170,7 +172,6 @@ struct Shared {
     trail: Arc<Mutex<MotionTrail>>,
     diagnostics: Arc<Mutex<Option<(f32, CaptureStrategy)>>>,
     character: Arc<Mutex<super::jupie::Inputs>>,
-    indicator: Arc<Mutex<Option<super::jupie::Indicator>>>,
 }
 
 pub struct NativeOverlay {
@@ -506,20 +507,6 @@ impl Overlay for NativeOverlay {
         inputs.changed = true;
         drop(inputs);
         self.wake();
-    }
-    fn reply_shown(&self, chars: usize) {
-        let mut inputs = self.shared.character.lock().unwrap();
-        if !inputs.active || chars == 0 {
-            return;
-        }
-        inputs.reply += chars;
-        inputs.reply_at = Some(Instant::now());
-        inputs.changed = true;
-        drop(inputs);
-        self.wake();
-    }
-    fn indicator(&self) -> Option<super::jupie::Indicator> {
-        self.shared.indicator.lock().unwrap().clone()
     }
     fn start_visual_replay(&self, steps: HistorySteps) -> BoxFuture<'_, ResultOf<()>> {
         self.request(Command::Replay(steps))
@@ -2005,6 +1992,7 @@ impl<S: Surfaces> Hud<S> {
         for input in inputs {
             match input {
                 UiInput::Redraw => redraw = true,
+                UiInput::CardShown(chars) => self.card_shown(chars),
                 UiInput::Click(x, y, source, captured_at) => {
                     self.click(
                         &state,

@@ -183,7 +183,7 @@ pub const TABLE: [(Situation, Look); 10] = [
             ..IDLE
         },
     ),
-    // A text reply: speaking, the mouth moves while the reply streams.
+    // A reply card: speaking, the mouth moves while it is told.
     (
         Situation::Replying,
         Look {
@@ -262,7 +262,13 @@ pub const TABLE: [(Situation, Look); 10] = [
 /// How long the unhappy reaction to a failed command lasts.
 pub const FAILED_SECONDS: f32 = 1.6;
 /// A reply keeps the speaking pose this long after its last words.
-pub const REPLY_TAIL_SECONDS: f32 = 1.2;
+pub const REPLY_TAIL_SECONDS: f32 = 0.8;
+/// A reply card is told at this pace, between the bounds below.
+pub const REPLY_CHARS_PER_SECOND: f32 = 25.;
+pub const REPLY_MIN_SECONDS: f32 = 1.;
+pub const REPLY_MAX_SECONDS: f32 = 4.;
+/// While it is told, the mouth gets a syllable burst this often.
+pub const REPLY_BEAT_SECONDS: f32 = 0.24;
 /// A voice this loud counts as speech being heard.
 pub const HEARD_LEVEL: f32 = 0.08;
 /// Heard speech keeps the listening pose this long after it falls quiet.
