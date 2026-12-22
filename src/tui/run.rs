@@ -30,7 +30,12 @@ const ANCHORS: [HudAnchor; 6] = [
     HudAnchor::BottomLeft,
     HudAnchor::BottomRight,
 ];
-const STYLES: [HudStyle; 3] = [HudStyle::Pill, HudStyle::Companion, HudStyle::TrayOnly];
+const STYLES: [HudStyle; 4] = [
+    HudStyle::Pill,
+    HudStyle::Companion,
+    HudStyle::TrayOnly,
+    HudStyle::Jupie,
+];
 const RECORDING_FIELDS: [K; 3] = [K::RecDir, K::RecIncludeHud, K::RecDiskLimit];
 const PREFERENCES: [Hint; 10] = [
     ("l", K::PanelLanguage),
@@ -91,7 +96,7 @@ impl Console {
                 index(&Locale::ALL, &s.locale),
             ),
             K::HudStyle => (
-                [K::HudPill, K::HudCompanion, K::PanelTrayOnly]
+                [K::HudPill, K::HudCompanion, K::PanelTrayOnly, K::HudJupie]
                     .map(t)
                     .into(),
                 index(&STYLES, &s.hud_style),

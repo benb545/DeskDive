@@ -558,6 +558,38 @@ fn recording_preferences_edit_persist_and_keep_the_draft_across_ipc() {
     assert_eq!(saved().max_disk_mb, None);
 }
 
+/// Fork: Jupie has its own row in the style picker, so the setting shows
+/// as it is and choosing it keeps it; no other row is written instead.
+#[test]
+fn the_style_picker_shows_jupie_as_it_is_and_keeps_it() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("settings.toml");
+    fs::write(&path, "version = 1\n[ui]\nhud_style = \"jupie\"\n[routing]\n").unwrap();
+    let config = AppConfig::from_file(&path).unwrap();
+    let hud = HudOptions {
+        style: config.ui.hud_style,
+        ..HudOptions::default()
+    };
+    let mut app = Console::open(&path, root.path(), config, &hud);
+    app.display = Display::default();
+    app.receive(&IpcRequest::Status, Err(io::Error::from_raw_os_error(2)));
+    keys(&mut app, &[Char('4')]);
+    let en = I18nCatalog::new(Locale::En);
+    let row = draw(&app, 60, 24)
+        .lines()
+        .find(|l| l.contains(en.text(MsgKey::HudStyle)))
+        .map(str::to_owned)
+        .unwrap();
+    assert!(row.trim_end().ends_with("Jupie"), "{row}");
+    keys(&mut app, &[Char('v')]);
+    let picker = draw(&app, 60, 24);
+    assert!(picker.contains("[x] Jupie"), "{picker}");
+    assert!(picker.contains("[ ] Pill"), "{picker}");
+    keys(&mut app, &[Enter]);
+    let saved = AppConfig::from_file(&path).unwrap();
+    assert_eq!(saved.ui.hud_style, deskdive::config::HudStyle::Jupie);
+}
+
 #[test]
 fn wizard_non_destructive() {
     let dir = tempfile::tempdir().unwrap();

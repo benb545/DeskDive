@@ -860,6 +860,10 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Companheiro",
             "Помощник",
         ],
+        // A name: the same in every language.
+        HudJupie => [
+            "Jupie", "Jupie", "Jupie", "Jupie", "Jupie", "Jupie", "Jupie",
+        ],
         HudAnchor => [
             "Companion position",
             "伴侣停靠位",
@@ -4248,6 +4252,9 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Companero",
             "Companheiro",
             "Pomoshchnik",
+        ],
+        HudJupie => [
+            "Jupie", "Jupie", "Jupie", "Jupie", "Jupie", "Jupie", "Jupie",
         ],
         HudAnchor => [
             "Companion position",

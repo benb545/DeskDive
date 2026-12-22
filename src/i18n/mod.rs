@@ -217,6 +217,7 @@ msg_keys! {
     HudStyle,
     HudPill,
     HudCompanion,
+    HudJupie,
     HudAnchor,
     HudTopLeft,
     HudTopRight,
@@ -590,8 +591,8 @@ mod tests {
     }
 
     #[test]
-    fn all_401_keys_have_clean_translations_and_ascii_fallbacks() {
-        assert_eq!(MsgKey::ALL.len(), 401);
+    fn all_402_keys_have_clean_translations_and_ascii_fallbacks() {
+        assert_eq!(MsgKey::ALL.len(), 402);
         for &key in MsgKey::ALL {
             let expected_slots = slots(I18nCatalog::new(Locale::En).text(key));
             for locale in Locale::ALL {
