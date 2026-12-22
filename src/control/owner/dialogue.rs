@@ -1821,6 +1821,7 @@ impl Owner {
                     }
                     None => (text.clone(), String::new()),
                 };
+                let mut command = command;
                 if matches!(self.status.state, Paused | Terminated) {
                     // Only an addressed command wakes a paused session.
                     if command.trim().is_empty()
@@ -1829,6 +1830,8 @@ impl Owner {
                     {
                         return;
                     }
+                    // Fork: "continue" carries on what physical input paused.
+                    command = self.continuation(command);
                 }
                 if RememberIntent::parse(&command).is_some() || dictation(&command).is_some() {
                     self.speech.as_mut().unwrap().check = None;

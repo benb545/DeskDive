@@ -520,19 +520,32 @@ pub fn query_click(label: &str) -> Update {
     })
 }
 
+pub type Heard = Arc<Mutex<UnboundedReceiver<Result<SpeechEvent, ModelError>>>>;
+
 #[derive(Default)]
 pub struct Recorder {
     pub io: Arc<Harness>,
     pub shown: Mutex<Vec<(Scene, HudContext)>>,
     pub cues: Mutex<Vec<HudCue>>,
+    /// Fork: the outcomes the Pill was told about.
+    pub outcomes: Mutex<Vec<deskdive::control::CommandOutcome>>,
     pub recognition: Events<Result<SpeechEvent, ModelError>>,
     pub microphone: Mutex<Option<tokio_util::sync::CancellationToken>>,
+    /// The recognition stream, shared by every microphone opened: Resume
+    /// opens a new one.
+    pub heard: Mutex<Option<Heard>>,
 }
 
 impl Speech for Recorder {
     fn open(&self, ctx: Ctx, _: Input<Pcm>) -> Output<SpeechEvent> {
         *self.microphone.lock().unwrap() = Some(ctx.cancellation_token);
-        self.recognition.stream().boxed()
+        let heard = self
+            .heard
+            .lock()
+            .unwrap()
+            .get_or_insert_with(|| Arc::new(Mutex::new(self.recognition.stream())))
+            .clone();
+        futures::stream::poll_fn(move |cx| heard.lock().unwrap().poll_next_unpin(cx)).boxed()
     }
 }
 
@@ -579,6 +592,10 @@ impl Overlay for Recorder {
 
     fn restore_after_capture(&self) -> BoxFuture<'_, Result<(), OverlayError>> {
         self.io.restore_after_capture()
+    }
+
+    fn set_companion_outcome(&self, outcome: deskdive::control::CommandOutcome) {
+        self.outcomes.lock().unwrap().push(outcome);
     }
 }
 
