@@ -1,5 +1,8 @@
 {
   "name": "deskdive-screen",
   "version": "0.1.0",
-  "description": "How DeskDive's Claude talks to the user through on-screen cards."
+  "description": "How DeskDive's Claude talks to the user through on-screen cards.",
+  "author": {
+    "name": "DeskDive"
+  }
 }
