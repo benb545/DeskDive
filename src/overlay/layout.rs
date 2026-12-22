@@ -248,7 +248,38 @@ pub(super) struct InteractiveLayout {
     pub review: Option<(u64, u64)>,
 }
 
+impl InteractiveLayout {
+    /// Resume, or Start on a stopped Pill, in local pixels.
+    pub fn resume(&self) -> Option<Rect> {
+        self.resume
+    }
+}
+
 pub const DEFAULT_TOP_OFFSET: u32 = 18;
+
+// Pill geometry in layout units. Trailing controls sit concentric with the
+// capsule: a 32 LU circle inset 6 LU inside a 44 LU capsule.
+pub(super) const PILL_HEIGHT: u32 = 44;
+const INSET: u32 = 6;
+const BUTTON: u32 = 32;
+const BUTTON_GAP: u32 = 4;
+const LABEL_X: u32 = 40;
+const LABEL_GAP: u32 = 10;
+/// The Start capsule: inset, play glyph, gap, label, inset.
+const GLYPH: u32 = 10;
+const START_PAD: u32 = 13;
+const START_GAP: u32 = 6;
+
+/// The control under the pointer, for hover and pressed feedback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PillPart {
+    Body,
+    Edit,
+    Resume,
+    Stop,
+    Confirm,
+    Cancel,
+}
 
 fn rect(x: u32, y: u32, width: u32, height: u32) -> Rect {
     Rect {
@@ -344,100 +375,111 @@ impl PillLayout {
             recording: None,
             live_width: 0,
         };
-        let stop_w = (34.
-            + (render::measure_text(fonts, c.text(MsgKey::BtnStop), None, s, Weight::SEMIBOLD).0
-                as f32
-                / s))
-            .ceil() as u32;
-        let stop_w = stop_w.max(68);
-        let mut preferred_right = None;
+        // The card keeps a 32 LU circular Stop in its header.
+        let stop_w = BUTTON;
         if trusted {
             l.trusted_card(state, presentation, fonts, px(stop_w));
         } else {
             use MsgKey::*;
             let label_width = |fonts: &mut FontSystem, key| {
-                (render::measure_text(fonts, c.text(key), None, s, Weight::SEMIBOLD).0 as f32 / s)
-                    .ceil() as u32
+                (render::label_width(fonts, c.text(key), s, Weight::SEMIBOLD) as f32 / s).ceil()
+                    as u32
             };
             let stopped = *state == PillState::Terminated;
             let editing = *state == PillState::Editing;
             let paused = *state == PillState::Paused;
-            let mut labels = [
+            // Reserve the longest live label so the Pill keeps one width while
+            // its state changes. A label added later still fits, ellipsized.
+            let longest = [
                 StatusReady,
                 StatusListening,
                 StatusMicMuted,
                 StatusRunning,
                 StatusPausedShort,
-                PhaseThinking,
-                PhaseLocating,
-                PhaseMoving,
-                PhaseClicking,
-                PhaseDragging,
-                PhaseScrolling,
-                PhaseTyping,
-                PhaseChecking,
-            ];
-            if stopped {
-                labels.fill(StatusStopped);
-            }
-            let longest = labels
-                .iter()
-                .map(|&k| label_width(fonts, k))
-                .max()
-                .unwrap()
-                .max(72);
+                CliLabelError,
+            ]
+            .into_iter()
+            .chain(HudPhase::ALL.map(|phase| render::phase_label(Some(phase))))
+            .map(|k| label_width(fonts, k))
+            .max()
+            .unwrap()
+            .max(64);
             let available = (host.width as f32 / s).floor() as u32;
-            let secondary = !stopped && (can_edit || paused) && 94 + longest + stop_w <= available;
-            let reserved = if stopped {
-                54
-            } else if secondary {
-                94 + stop_w
-            } else {
-                54 + stop_w
-            };
+            let pair = INSET + BUTTON + BUTTON_GAP + BUTTON;
+            let secondary = (can_edit || paused) && LABEL_X + longest + LABEL_GAP + pair <= available;
+            let reserved = LABEL_X + LABEL_GAP + if secondary { pair } else { INSET + BUTTON };
             let live_w = (reserved + longest).min(available);
-            let w = if editing { 448.min(available) } else { live_w };
-            let h = if !editing && live_w < reserved + longest && host.height >= px(64) {
-                64
+            let start_w = START_PAD + GLYPH + START_GAP + label_width(fonts, BtnStart) + START_PAD;
+            let w = if editing {
+                448.min(available)
+            } else if stopped {
+                (LABEL_X + label_width(fonts, StatusStopped) + LABEL_GAP + start_w + INSET)
+                    .max(live_w)
+                    .min(available)
             } else {
-                44
+                live_w
             };
+            let h = PILL_HEIGHT;
             l.bounds = rect(0, 0, px(w), px(h));
             l.live_width = px(live_w);
             let control = |x: u32, width: u32| {
                 rect(
                     px(x),
-                    px((h - 32) / 2),
+                    px((h - BUTTON) / 2),
                     px(x + width) - px(x),
-                    px((h + 32) / 2) - px((h - 32) / 2),
+                    px((h + BUTTON) / 2) - px((h - BUTTON) / 2),
                 )
             };
-            l.orb = control(5, 32);
-            l.status = rect(px(36), 0, px(w - reserved + 36) - px(36), px(h));
-            if !stopped {
-                let x = w - 6 - stop_w;
-                l.stop = Some(control(x, stop_w));
+            l.orb = control(INSET, BUTTON);
+            let label_end = if stopped {
+                let x = w.saturating_sub(INSET + start_w).max(LABEL_X);
+                l.resume = Some(control(x, start_w.min(w - INSET - x)));
+                x
+            } else {
+                let x = w - INSET - BUTTON;
+                l.stop = Some(control(x, BUTTON));
                 if editing {
-                    l.editor = Some(control(36, x - 48));
-                    preferred_right = Some((host.width + px(live_w)) / 2);
+                    l.editor = Some(control(LABEL_X, x - LABEL_GAP - LABEL_X));
+                    x
                 } else if secondary {
-                    let action = control(x - 40, 32);
+                    let action = control(x - BUTTON_GAP - BUTTON, BUTTON);
                     if paused {
                         l.resume = Some(action);
                     } else {
                         l.editor = Some(action);
                     }
+                    x - BUTTON_GAP - BUTTON
+                } else {
+                    x
                 }
-            }
+            };
+            l.status = rect(
+                px(LABEL_X),
+                0,
+                px(label_end.saturating_sub(LABEL_GAP).max(LABEL_X)) - px(LABEL_X),
+                px(h),
+            );
         }
         let (w, h) = (l.bounds.width, l.bounds.height);
         let room = host.height.saturating_sub(h);
-        let left = preferred_right.map_or_else(
-            || host.width.saturating_sub(w) / 2,
-            |right| right.saturating_sub(w),
-        );
+        let fraction = |f: f32, room: u32| (f.clamp(0., 1.) * room as f32).round() as u32;
+        let position = options.position.as_ref();
+        let left = if trusted {
+            position.map_or(host.width.saturating_sub(w) / 2, |p| {
+                fraction(p.x, host.width.saturating_sub(w))
+            })
+        } else {
+            // The position belongs to the live Pill. Wider states (typing,
+            // speech, Start) keep its right edge, so Stop never moves.
+            let live = l.live_width.min(host.width);
+            let room_x = host.width.saturating_sub(live);
+            let live_left = position.map_or(room_x / 2, |p| fraction(p.x, room_x));
+            (live_left + live)
+                .saturating_sub(w)
+                .min(host.width.saturating_sub(w))
+        };
         l.bounds.x = host.x.saturating_add_unsigned(left);
-        let top = options.top_offset.min(room);
+        let top = position.map_or(options.top_offset.min(room), |p| fraction(p.y, room));
         l.bounds.y = host.y.saturating_add_unsigned(top);
         if let HudPresentation::Trusted(TrustedPresentation::DesktopReview {
             preview: Some(preview),
@@ -470,7 +512,7 @@ impl PillLayout {
         self.bounds.x -= delta;
         self.bounds.width = width;
         self.status.width = self.status.width.saturating_add_signed(delta);
-        for control in self.editor.iter_mut().chain(&mut self.stop) {
+        for control in self.editor.iter_mut().chain(&mut self.resume).chain(&mut self.stop) {
             control.x += delta;
         }
         width < cap
@@ -771,9 +813,8 @@ impl PillLayout {
             }
             return None;
         }
-        // The compact surface routes its only hit through the Quick Panel.
-        // It has no editor, resume control or standalone Stop button.
-        self.stop?;
+        // The compact surface clears every control, so it reaches neither.
+        // A stopped Pill has no Stop, only Start, which shares ResumeClicked.
         if hit(self.resume) {
             return Some(ResumeClicked);
         }
@@ -781,6 +822,32 @@ impl PillLayout {
             return Some(BeginEdit);
         }
         None
+    }
+
+    /// The control under a local point. Hover and pressed tints only.
+    pub(super) fn part_at(&self, state: &PillState, x: i32, y: i32) -> Option<PillPart> {
+        if !self.contains(x, y) {
+            return None;
+        }
+        let hit = |r: Option<Rect>| r.is_some_and(|rect| rect.contains(x, y));
+        Some(if hit(self.stop) {
+            PillPart::Stop
+        } else if hit(self.confirm) {
+            PillPart::Confirm
+        } else if hit(self.cancel) {
+            PillPart::Cancel
+        } else if hit(self.resume) {
+            PillPart::Resume
+        } else if *state != PillState::Editing && hit(self.editor) {
+            PillPart::Edit
+        } else {
+            PillPart::Body
+        })
+    }
+
+    /// Width of the resting live Pill, which a stored position refers to.
+    pub(super) fn live_width(&self) -> u32 {
+        self.live_width
     }
 }
 
@@ -944,8 +1011,87 @@ mod tests {
             if scene.pill == PillState::Editing {
                 assert_eq!(l.bounds.width, 448);
             } else {
-                assert!((234..320).contains(&l.bounds.width));
+                assert!((180..260).contains(&l.bounds.width), "{}", l.bounds.width);
                 assert!(l.editor.or(l.resume).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn stopped_pill_has_start_instead_of_stop_and_keeps_the_right_edge() {
+        let mut fonts = FontSystem::new();
+        for locale in crate::i18n::Locale::ALL {
+            for scale in [1., 2.] {
+                let options = HudOptions {
+                    locale,
+                    scale: Some(scale),
+                    ..Default::default()
+                };
+                let make = |pill, fonts: &mut FontSystem| {
+                    let scene = Scene { pill, ..scene() };
+                    PillLayout::live_with_fonts(
+                        &scene,
+                        scene.bounds,
+                        options.clone(),
+                        &HudPresentation::None,
+                        fonts,
+                    )
+                };
+                let live = make(PillState::Ready, &mut fonts);
+                let l = make(PillState::Terminated, &mut fonts);
+                assert!(l.stop.is_none() && l.editor.is_none());
+                let start = l.resume.unwrap();
+                assert!(start.x > l.status.x + l.status.width as i32);
+                assert!(start.x as u32 + start.width < l.bounds.width);
+                assert_eq!(
+                    l.bounds.x + l.bounds.width as i32,
+                    live.bounds.x + live.bounds.width as i32
+                );
+                let (x, y) = (start.x + start.width as i32 / 2, start.y + start.height as i32 / 2);
+                let state = PillState::Terminated;
+                assert_eq!(
+                    l.hit_test(&state, x, y, Instant::now(), crate::desktop::InputSource::Physical),
+                    Some(OverlayEvent::ResumeClicked)
+                );
+                assert_eq!(l.part_at(&state, x, y), Some(PillPart::Resume));
+                let body = (l.status.x + 4, l.bounds.height as i32 / 2);
+                assert_eq!(l.part_at(&state, body.0, body.1), Some(PillPart::Body));
+                assert_eq!(
+                    l.hit_test(&state, body.0, body.1, Instant::now(), crate::desktop::InputSource::Physical),
+                    None
+                );
+                // The Start label fits its capsule.
+                let label = crate::i18n::I18nCatalog::new(locale).text(MsgKey::BtnStart);
+                let room = start.width as f32 - (29. + 13.) * scale;
+                assert!(render::label_width(&mut fonts, label, scale, Weight::SEMIBOLD) as f32 <= room + 1.);
+            }
+        }
+    }
+
+    #[test]
+    fn every_phase_label_fits_the_running_pill_without_moving_stop() {
+        let mut fonts = FontSystem::new();
+        for locale in crate::i18n::Locale::ALL {
+            let options = HudOptions {
+                locale,
+                ..Default::default()
+            };
+            let scene = Scene {
+                pill: PillState::Running,
+                ..scene()
+            };
+            let l = PillLayout::live_with_fonts(
+                &scene,
+                scene.bounds,
+                options,
+                &HudPresentation::None,
+                &mut fonts,
+            );
+            let catalog = crate::i18n::I18nCatalog::new(locale);
+            for phase in HudPhase::ALL.map(Some).into_iter().chain([None]) {
+                let text = catalog.text(render::phase_label(phase));
+                let width = render::label_width(&mut fonts, text, 1., Weight::SEMIBOLD);
+                assert!(width <= l.status.width, "{locale:?} {text:?} {width} > {:?}", l.status);
             }
         }
     }

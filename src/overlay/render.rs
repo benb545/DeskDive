@@ -6,11 +6,11 @@ use cosmic_text::{
 };
 use tiny_skia::{FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
+use super::layout::PillPart;
 use super::*;
 use crate::i18n::{I18nCatalog, MsgKey};
 
 const INK: Color = Color::rgb(244, 241, 234);
-const MUTED: Color = Color::rgb(194, 191, 184);
 const ACCENT: Color = Color::rgb(217, 78, 40);
 const GLASS_GLOW: Color = Color::rgb(125, 211, 252);
 const GLASS_LINE: Color = Color::rgb(240, 249, 255);
@@ -18,7 +18,6 @@ const SOFT_SHADOW: Color = Color::rgb(15, 23, 42);
 const DARK: Color = Color::rgba(20, 21, 24, 250);
 const RIM: Color = Color::rgb(116, 116, 119);
 const COAL: Color = Color::rgb(20, 21, 24);
-const AMBER: Color = Color::rgb(255, 211, 148);
 
 // Font discovery scans the whole system. Share that immutable inventory
 // between offscreen previews and the owner, keeping shaping caches local.
@@ -30,7 +29,8 @@ pub(super) fn font_system() -> FontSystem {
         let families = if cfg!(target_os = "windows") {
             ["Segoe UI", "Arial"]
         } else if cfg!(target_os = "macos") {
-            [".AppleSystemUIFont", "Helvetica Neue"]
+            // fontdb lists SF Pro (SFNS.ttf) as "System Font".
+            ["System Font", "Helvetica Neue"]
         } else {
             ["Noto Sans", "DejaVu Sans"]
         };
@@ -55,31 +55,405 @@ fn line_path(a: (f32, f32), b: (f32, f32)) -> Option<Path> {
     p.finish()
 }
 
-pub(super) fn face(pixels: &mut Pixmap, radius_px: u32, s: f32, opacity: u8) {
+// Apple's dark-material palette. Text and glyphs sit on a translucent fill.
+pub(super) const TEXT: Color = Color::rgb(245, 245, 247);
+pub(super) const TEXT_2: Color = Color::rgba(235, 235, 245, 158);
+pub(super) const SYSTEM_RED: Color = Color::rgb(255, 69, 58);
+pub(super) const SYSTEM_ORANGE: Color = Color::rgb(255, 159, 10);
+pub(super) const SYSTEM_YELLOW: Color = Color::rgb(255, 214, 10);
+pub(super) const SYSTEM_GREEN: Color = Color::rgb(48, 209, 88);
+pub(super) const SYSTEM_BLUE: Color = Color::rgb(10, 132, 255);
+pub(super) const SYSTEM_GRAY: Color = Color::rgb(142, 142, 147);
+
+/// The Pill and Quick Panel fill. Over a native blur it only deepens the
+/// material; elsewhere it stands alone and stays nearly opaque.
+pub(super) fn material_tint(material: bool) -> Color {
+    if material {
+        Color::rgba(20, 20, 22, 96)
+    } else {
+        Color::rgba(30, 30, 32, 242)
+    }
+}
+
+/// Fill the whole pixmap with one continuous-corner surface and return it.
+pub(super) fn surface(pixels: &mut Pixmap, radius_px: u32, material: bool) -> Option<Path> {
     let b = Rect {
         x: 0,
         y: 0,
         width: pixels.width(),
         height: pixels.height(),
     };
-    let edge = (0.75 * s).round().max(1.) as u32;
-    let Some(outer) = rounded(b, radius_px as f32) else {
-        return;
+    let path = squircle(b, radius_px as f32)?;
+    fill(pixels, &path, material_tint(material));
+    Some(path)
+}
+
+/// An opaque mask of the same surface, for a native material view.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn surface_mask(width: u32, height: u32, radius_px: u32) -> Option<Pixmap> {
+    let mut mask = Pixmap::new(width, height)?;
+    let path = squircle(
+        Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        },
+        radius_px as f32,
+    )?;
+    fill(&mut mask, &path, Color::rgb(255, 255, 255));
+    Some(mask)
+}
+
+/// A rounded rectangle with continuous ("squircle") corners, after Figma's
+/// corner smoothing. The curvature eases into each straight edge instead
+/// of jumping at a circular arc. A capsule keeps its circular ends.
+pub(super) fn squircle(b: Rect, radius: f32) -> Option<Path> {
+    const SMOOTHING: f32 = 0.6;
+    let (x, y, w, h) = (b.x as f32, b.y as f32, b.width as f32, b.height as f32);
+    if w <= 0. || h <= 0. {
+        return None;
+    }
+    let budget = w.min(h) / 2.;
+    let r = radius.clamp(0., budget);
+    if r <= 0. {
+        let mut p = PathBuilder::new();
+        p.push_rect(tiny_skia::Rect::from_xywh(x, y, w, h)?);
+        return p.finish();
+    }
+    let smoothing = SMOOTHING.min(budget / r - 1.).max(0.);
+    let p_len = ((1. + smoothing) * r).min(budget);
+    let arc = 90. * (1. - smoothing);
+    let section = (arc / 2.).to_radians().sin() * r * std::f32::consts::SQRT_2;
+    let alpha = ((90. - arc) / 2.).to_radians();
+    let p3_p4 = r * (alpha / 2.).tan();
+    let beta = (45. * smoothing).to_radians();
+    let c = p3_p4 * beta.cos();
+    let d = c * beta.tan();
+    let bb = ((p_len - section - c - d) / 3.).max(0.);
+    let a = 2. * bb;
+    let k = 4. / 3. * (arc.to_radians() / 4.).tan() * r;
+    // One corner in a local frame: u runs along the incoming edge, v along
+    // the outgoing one, both from the corner point.
+    let corner = |path: &mut PathBuilder, (cx, cy): (f32, f32), u: (f32, f32), v: (f32, f32)| {
+        let at = |lu: f32, lv: f32| (cx + lu * u.0 + lv * v.0, cy + lu * u.1 + lv * v.1);
+        let p1 = (-p_len + a + bb + c, d);
+        let p2 = (-d, p_len - a - bb - c);
+        let pts = [
+            at(-p_len + a, 0.),
+            at(-p_len + a + bb, 0.),
+            at(p1.0, p1.1),
+            at(p1.0 + k * alpha.cos(), p1.1 + k * alpha.sin()),
+            at(p2.0 - k * alpha.sin(), p2.1 - k * alpha.cos()),
+            at(p2.0, p2.1),
+            at(p2.0 + d, p2.1 + c),
+            at(p2.0 + d, p2.1 + bb + c),
+            at(0., p_len),
+        ];
+        let start = at(-p_len, 0.);
+        path.line_to(start.0, start.1);
+        for seg in pts.chunks(3) {
+            path.cubic_to(seg[0].0, seg[0].1, seg[1].0, seg[1].1, seg[2].0, seg[2].1);
+        }
     };
-    let Some(inner) = rounded(inset(b, edge, edge), radius_px.saturating_sub(edge) as f32) else {
-        return;
+    let mut path = PathBuilder::new();
+    path.move_to(x + p_len, y);
+    corner(&mut path, (x + w, y), (1., 0.), (0., 1.));
+    corner(&mut path, (x + w, y + h), (0., 1.), (-1., 0.));
+    corner(&mut path, (x, y + h), (-1., 0.), (0., -1.));
+    corner(&mut path, (x, y), (0., -1.), (1., 0.));
+    path.close();
+    path.finish()
+}
+
+
+/// Interaction state the Pill paints but layout does not depend on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct PillLook {
+    pub hover: Option<PillPart>,
+    pub pressed: Option<PillPart>,
+    /// A phase that dims the Pill and makes its body inert.
+    pub disabled: bool,
+    /// The last command failed and the session paused.
+    pub error: bool,
+    /// The user is dragging the Pill.
+    pub lifted: bool,
+    /// A native material blurs the desktop behind the Pill.
+    pub material: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct ButtonState {
+    pub hover: bool,
+    pub pressed: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Tone {
+    Neutral,
+    Destructive,
+    Primary,
+}
+
+const STOP_GLYPH: Color = Color::rgb(255, 105, 97);
+
+fn mid(r: Rect, y: f32) -> (f32, f32) {
+    (r.x as f32 + r.width as f32 / 2., y)
+}
+
+/// A filled control: a circle, a capsule or, with `radius`, a rounded rectangle.
+pub(super) fn button_shape(
+    p: &mut Pixmap,
+    r: Rect,
+    tone: Tone,
+    state: ButtonState,
+    dim: f32,
+    radius: f32,
+) {
+    let fill_color = match tone {
+        Tone::Neutral => Color::rgba(
+            255,
+            255,
+            255,
+            if state.pressed {
+                64
+            } else if state.hover {
+                44
+            } else {
+                26
+            },
+        ),
+        Tone::Destructive => Color::rgba(
+            255,
+            69,
+            58,
+            if state.pressed {
+                112
+            } else if state.hover {
+                84
+            } else {
+                56
+            },
+        ),
+        Tone::Primary => {
+            if state.pressed {
+                Color::rgb(0, 106, 218)
+            } else if state.hover {
+                Color::rgb(56, 156, 255)
+            } else {
+                SYSTEM_BLUE
+            }
+        }
     };
-    let mut rim = PathBuilder::new();
-    rim.push_path(&outer);
-    rim.push_path(&inner);
-    pixels.fill_path(
-        &rim.finish().unwrap(),
-        &paint(RIM),
-        FillRule::EvenOdd,
-        Transform::identity(),
-        None,
+    if let Some(path) = squircle(r, radius) {
+        fill(p, &path, alpha(fill_color, dim));
+    }
+}
+
+pub(super) fn button(p: &mut Pixmap, r: Rect, tone: Tone, state: ButtonState, dim: f32) {
+    button_shape(p, r, tone, state, dim, r.height.min(r.width) as f32 / 2.);
+}
+
+/// Pill glyphs on a 16 LU grid, centered on the given point.
+pub(super) mod glyph {
+    use super::*;
+
+    fn line(p: &mut Pixmap, points: &[(f32, f32)], color: Color, width: f32) {
+        let mut path = PathBuilder::new();
+        path.move_to(points[0].0, points[0].1);
+        for &(x, y) in &points[1..] {
+            path.line_to(x, y);
+        }
+        if let Some(path) = path.finish() {
+            stroke(p, &path, color, width);
+        }
+    }
+
+    pub fn ring(p: &mut Pixmap, (x, y): (f32, f32), s: f32, color: Color) {
+        if let Some(path) = PathBuilder::from_circle(x, y, 5. * s) {
+            stroke(p, &path, color, 1.6 * s);
+        }
+    }
+
+    pub fn stop(p: &mut Pixmap, (x, y): (f32, f32), s: f32, color: Color) {
+        // Snap to whole pixels so the square stays crisp at 1x.
+        let side = (11. * s).round();
+        let r = Rect {
+            x: (x - side / 2.).round() as i32,
+            y: (y - side / 2.).round() as i32,
+            width: side as u32,
+            height: side as u32,
+        };
+        if let Some(path) = squircle(r, 3. * s) {
+            fill(p, &path, color);
+        }
+    }
+
+    pub fn play(p: &mut Pixmap, (x, y): (f32, f32), s: f32, color: Color) {
+        // Optical center: the triangle's centroid sits a third from its base.
+        let (w, h) = (9. * s, 11. * s);
+        let left = x - w * 0.4;
+        let mut path = PathBuilder::new();
+        path.move_to(left, y - h / 2.);
+        path.line_to(left + w, y);
+        path.line_to(left, y + h / 2.);
+        path.close();
+        if let Some(path) = path.finish() {
+            fill(p, &path, color);
+            p.stroke_path(
+                &path,
+                &super::paint(color),
+                &Stroke {
+                    width: 2. * s,
+                    line_join: LineJoin::Round,
+                    ..Default::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    pub fn pause(p: &mut Pixmap, (x, y): (f32, f32), s: f32, color: Color) {
+        for dx in [-2.75, 2.75] {
+            line(
+                p,
+                &[(x + dx * s, y - 5. * s), (x + dx * s, y + 5. * s)],
+                color,
+                3. * s,
+            );
+        }
+    }
+
+    pub fn wave(p: &mut Pixmap, (x, y): (f32, f32), s: f32, color: Color) {
+        for (dx, h) in [(-6.4, 2.5), (-3.2, 5.), (0., 7.), (3.2, 4.5), (6.4, 2.)] {
+            line(
+                p,
+                &[(x + dx * s, y - h * s), (x + dx * s, y + h * s)],
+                color,
+                2.2 * s,
+            );
+        }
+    }
+
+    pub fn mic_off(p: &mut Pixmap, (x, y): (f32, f32), s: f32, color: Color) {
+        line(p, &[(x, y - 5. * s), (x, y - 1. * s)], color, 4.4 * s);
+        line(
+            p,
+            &[
+                (x - 5. * s, y - 1.5 * s),
+                (x - 4. * s, y + 2. * s),
+                (x, y + 4. * s),
+                (x + 4. * s, y + 2. * s),
+                (x + 5. * s, y - 1.5 * s),
+            ],
+            color,
+            1.6 * s,
+        );
+        line(p, &[(x, y + 4. * s), (x, y + 7. * s)], color, 1.6 * s);
+        line(
+            p,
+            &[(x - 6. * s, y - 6. * s), (x + 6. * s, y + 6. * s)],
+            Color::rgb(30, 30, 32),
+            4. * s,
+        );
+        line(
+            p,
+            &[(x - 6. * s, y - 6. * s), (x + 6. * s, y + 6. * s)],
+            TEXT,
+            1.6 * s,
+        );
+    }
+
+    pub fn activity(p: &mut Pixmap, (x, y): (f32, f32), s: f32, color: Color) {
+        if let Some(halo) = PathBuilder::from_circle(x, y, 7.5 * s) {
+            fill(p, &halo, alpha(color, 0.28));
+        }
+        if let Some(dot) = PathBuilder::from_circle(x, y, 4.5 * s) {
+            fill(p, &dot, color);
+        }
+    }
+
+    pub fn alert(p: &mut Pixmap, (x, y): (f32, f32), s: f32, color: Color) {
+        if let Some(dot) = PathBuilder::from_circle(x, y, 7.5 * s) {
+            fill(p, &dot, color);
+        }
+        line(p, &[(x, y - 3.8 * s), (x, y + 0.8 * s)], TEXT, 2. * s);
+        if let Some(dot) = PathBuilder::from_circle(x, y + 3.6 * s, 1.15 * s) {
+            fill(p, &dot, TEXT);
+        }
+    }
+
+    /// A pencil pointing down-left, drawn as body, tip and eraser.
+    pub fn pencil(p: &mut Pixmap, (x, y): (f32, f32), s: f32, color: Color) {
+        let d = (std::f32::consts::FRAC_1_SQRT_2, -std::f32::consts::FRAC_1_SQRT_2);
+        let n = (std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2);
+        let k = 1.15 * s;
+        let at = |t: f32, w: f32| (x + (t * d.0 + w * n.0) * k, y + (t * d.1 + w * n.1) * k);
+        let half = 1.6;
+        let mut body = PathBuilder::new();
+        let pts = [at(-3.4, -half), at(4.2, -half), at(4.2, half), at(-3.4, half), at(-6.6, 0.)];
+        body.move_to(pts[0].0, pts[0].1);
+        for pt in &pts[1..] {
+            body.line_to(pt.0, pt.1);
+        }
+        body.close();
+        if let Some(path) = body.finish() {
+            fill(p, &path, color);
+        }
+        let mut cap = PathBuilder::new();
+        let pts = [at(5.4, -half), at(6.6, -half), at(6.6, half), at(5.4, half)];
+        cap.move_to(pts[0].0, pts[0].1);
+        for pt in &pts[1..] {
+            cap.line_to(pt.0, pt.1);
+        }
+        cap.close();
+        if let Some(path) = cap.finish() {
+            fill(p, &path, color);
+        }
+    }
+}
+
+/// Width of one unwrapped label at `size_pt` points.
+pub(super) fn text_width(fonts: &mut FontSystem, text: &str, size: f32, weight: Weight) -> u32 {
+    let mut buffer = Buffer::new_empty(Metrics::new(size, size * 1.3));
+    buffer.set_size(None, None);
+    buffer.set_wrap(Wrap::None);
+    buffer.set_text(
+        text,
+        &Attrs::new().weight(weight),
+        Shaping::Advanced,
+        Some(Align::Left),
     );
-    fill(pixels, &inner, Color::rgba(20, 21, 24, opacity));
+    buffer.shape_until_scroll(fonts, false);
+    buffer
+        .layout_runs()
+        .map(|r| r.line_w.ceil() as u32)
+        .max()
+        .unwrap_or(0)
+}
+
+/// Pill label size: 13 pt.
+pub(super) const LABEL_PT: f32 = 13.;
+
+pub(super) fn label_width(fonts: &mut FontSystem, text: &str, s: f32, weight: Weight) -> u32 {
+    text_width(fonts, text, LABEL_PT * s, weight)
+}
+
+/// The Pill's running label for each phase.
+pub(super) fn phase_label(phase: Option<HudPhase>) -> MsgKey {
+    use MsgKey::*;
+    match phase {
+        Some(HudPhase::Thinking) => PhaseThinking,
+        Some(HudPhase::Locating) => PhaseLocating,
+        Some(HudPhase::Moving) => PhaseMoving,
+        Some(HudPhase::Clicking) => PhaseClicking,
+        Some(HudPhase::Dragging) => PhaseDragging,
+        Some(HudPhase::Scrolling) => PhaseScrolling,
+        Some(HudPhase::Typing) => PhaseTyping,
+        Some(HudPhase::Checking) => PhaseChecking,
+        None => StatusRunning,
+    }
 }
 
 pub(super) fn label_size(
@@ -127,16 +501,13 @@ pub(super) struct Renderer {
 #[derive(Clone, Copy)]
 struct RecordingType {
     scale: f32,
-    label: &'static str,
-    label_width: u32,
     digit: f32,
     colon: f32,
 }
 
 impl RecordingType {
-    fn measure(fonts: &mut FontSystem, scale: f32, label: &'static str) -> Self {
+    fn measure(fonts: &mut FontSystem, scale: f32) -> Self {
         let size = scale * 12. / 14.;
-        let label_width = measure_text(fonts, label, None, size, Weight::SEMIBOLD).0;
         // Reserve the 00:00 run once. Some system sans faces have proportional
         // figures, so give every digit the widest advance in that face.
         let sample = wrap_text(fonts, "00:00\n0123456789\n:", None, size, Weight::MEDIUM);
@@ -147,8 +518,6 @@ impl RecordingType {
         let digit = digits.fold((width - colon) / 4., |w, g| w.max(g.w));
         Self {
             scale,
-            label,
-            label_width,
             digit,
             colon,
         }
@@ -337,7 +706,8 @@ pub(super) fn draw_buffer(
                     continue;
                 }
                 let i = 4 * (dy as usize * pw as usize + dx as usize);
-                let alpha = u32::from(c.a());
+                // cosmic-text replaces the requested alpha with glyph coverage.
+                let alpha = u32::from(c.a()) * u32::from(color.a()) / 255;
                 for (d, s) in dst[i..i + 4].iter_mut().zip([c.r(), c.g(), c.b(), 255]) {
                     *d = ((u32::from(s) * alpha + u32::from(*d) * (255 - alpha) + 127) / 255) as u8;
                 }
@@ -710,14 +1080,10 @@ impl Renderer {
     ) {
         let s = layout.scale;
         let px = |n: f32| (n * s).round() as u32;
-        let label = I18nCatalog::new(layout.locale)
-            .text(MsgKey::RecActive)
-            .trim_end_matches("{elapsed}")
-            .trim_end();
         let metrics = match self.recording_type {
-            Some(m) if m.scale == s && m.label == label => m,
+            Some(m) if m.scale == s => m,
             _ => {
-                let m = RecordingType::measure(&mut self.fonts, s, label);
+                let m = RecordingType::measure(&mut self.fonts, s);
                 self.recording_type = Some(m);
                 m
             }
@@ -730,43 +1096,29 @@ impl Renderer {
                 (summary.y as f32 + 10. * s).min(bottom - 8. * s),
             )
         } else {
-            (21. * s, p.height() as f32 - 13. * s)
+            // A second line under the status label: a red dot and the time.
+            (layout.status.x as f32 + 3. * s, p.height() as f32 - 13. * s)
         };
         if mark.paused {
-            for dx in [-2., 2.] {
+            for dx in [-1.75, 1.75] {
                 let x = x + dx * s;
                 stroke(
                     p,
                     &line_path((x, y - 3. * s), (x, y + 3. * s)).unwrap(),
-                    AMBER,
-                    2. * s,
+                    SYSTEM_YELLOW,
+                    1.75 * s,
                 );
             }
         } else {
-            fill(p, &PathBuilder::from_circle(x, y, 4. * s).unwrap(), ACCENT);
+            fill(p, &PathBuilder::from_circle(x, y, 3.5 * s).unwrap(), SYSTEM_RED);
         }
         let mut cell = Rect {
-            x: if layout.card.is_some() {
-                (x + 10. * s).round() as i32
-            } else {
-                layout.status.x
-            },
+            x: (x + 8. * s).round() as i32,
             y: (y - 8. * s).round() as i32,
-            width: metrics.label_width,
+            width: 0,
             height: px(16.),
         };
         let mut left = cell.x as f32;
-        if layout.card.is_none() {
-            self.text(
-                p,
-                cell,
-                label,
-                INK,
-                (12. * s, Weight::SEMIBOLD, Align::Left),
-                false,
-            );
-            left += cell.width as f32 + 4. * s;
-        }
         for (i, byte) in mark.elapsed.bytes().enumerate() {
             let advance = if byte == b':' {
                 metrics.colon
@@ -779,7 +1131,7 @@ impl Renderer {
                 p,
                 cell,
                 &mark.elapsed[i..i + 1],
-                MUTED,
+                TEXT_2,
                 (12. * s, Weight::MEDIUM, Align::Center),
                 false,
             );
@@ -794,312 +1146,293 @@ impl Renderer {
         command: &str,
         phase: Option<HudPhase>,
     ) -> Result<Pixmap, OverlayError> {
+        self.pill_with(state, layout, command, phase, PillLook::default())
+    }
+
+    pub(super) fn pill_with(
+        &mut self,
+        state: &PillState,
+        layout: &PillLayout,
+        command: &str,
+        phase: Option<HudPhase>,
+        look: PillLook,
+    ) -> Result<Pixmap, OverlayError> {
         use MsgKey::*;
         let s = layout.scale;
-        let px = |n: f32| (s * n).round() as u32;
         let c = I18nCatalog::new(layout.locale);
         let mut p = raster(layout.bounds)?;
-        let radius = layout.radius();
-        face(
-            &mut p,
-            radius,
-            s,
-            if layout.card.is_some() { 250 } else { 240 },
-        );
+        let Some(shape) = surface(&mut p, layout.radius(), look.material) else {
+            return Ok(p);
+        };
+        let state_of = |part| ButtonState {
+            hover: look.hover == Some(part),
+            pressed: look.pressed == Some(part),
+        };
+        if !look.disabled && layout.card.is_none() {
+            let body = state_of(PillPart::Body);
+            if body.pressed || body.hover || look.lifted {
+                let a = if body.pressed || look.lifted { 22 } else { 12 };
+                fill(&mut p, &shape, Color::rgba(255, 255, 255, a));
+            }
+        }
         if let Some(card) = &layout.card {
-            let b = Rect {
-                x: 0,
-                y: 0,
-                ..layout.bounds
+            self.card(&mut p, state, layout, card, look);
+        } else {
+            let dim = if look.disabled { 0.4 } else { 1. };
+            let ink = alpha(TEXT, dim);
+            let x = 22. * s;
+            let center = p.height() as f32 / 2.;
+            // The leading glyph stays centered when a recording line is below.
+            let y = if layout.recording.is_some() {
+                center
+            } else {
+                layout.status.height as f32 / 2.
             };
-            let pad = px(2.) + px(0.75).max(1);
-            if let Some(path) = rounded(inset(b, pad, pad), radius.saturating_sub(pad) as f32) {
-                stroke(&mut p, &path, ACCENT, 2. * s);
-            }
-            let bottom =
-                (card.summary.y as u32 + card.summary.height).saturating_sub(card.overflow);
-            let pinned = card.summary.y as u32 + px(20.) <= bottom;
-            let mut write = |b: Rect, text: &str, color, weight, size| {
-                let mut buffer = wrap_text(&mut self.fonts, text, Some(b.width), size, weight);
-                let mut viewport = b;
-                if !pinned || b == card.summary {
-                    viewport.y -= card.scroll as i32;
+            let error = look.error && *state == PillState::Paused;
+            let key = match state {
+                PillState::Editing => {
+                    glyph::pencil(&mut p, (x, y), s, ink);
+                    StatusEditing
                 }
-                let top = if pinned && b == card.summary {
-                    card.summary.y
-                } else {
-                    px(14.) as i32
-                };
-                let start = viewport.y.max(top);
-                let end = (viewport.y + viewport.height as i32).min(bottom as i32);
-                if end <= start {
-                    return;
+                PillState::Listening if layout.muted => {
+                    glyph::mic_off(&mut p, (x, y), s, alpha(TEXT_2, dim));
+                    StatusMicMuted
                 }
-                let mut scroll = buffer.scroll();
-                scroll.vertical = (start - viewport.y) as f32;
-                viewport.y = start;
-                viewport.height = (end - start) as u32;
-                buffer.set_size(Some(b.width as f32), Some(viewport.height as f32));
-                buffer.set_scroll(scroll);
-                buffer.shape_until_scroll(&mut self.fonts, false);
-                draw_buffer(
-                    (&mut self.fonts, &mut self.cache),
-                    &mut p,
-                    viewport,
-                    color,
-                    &mut buffer,
-                );
+                PillState::Listening => {
+                    let heard = !command.is_empty();
+                    glyph::wave(&mut p, (x, y), s, alpha(if heard { SYSTEM_GREEN } else { TEXT }, dim));
+                    StatusListening
+                }
+                PillState::Paused if error => {
+                    glyph::alert(&mut p, (x, y), s, alpha(SYSTEM_RED, dim));
+                    CliLabelError
+                }
+                PillState::Paused => {
+                    glyph::pause(&mut p, (x, y), s, alpha(SYSTEM_YELLOW, dim));
+                    StatusPausedShort
+                }
+                PillState::Running => {
+                    glyph::activity(&mut p, (x, y), s, alpha(SYSTEM_ORANGE, dim));
+                    phase_label(phase)
+                }
+                PillState::Ready => {
+                    glyph::ring(&mut p, (x, y), s, alpha(TEXT, 0.85 * dim));
+                    StatusReady
+                }
+                PillState::Terminated => {
+                    glyph::stop(&mut p, (x, y), s, SYSTEM_GRAY);
+                    StatusStopped
+                }
+                PillState::Reviewing(_) => StatusEditing,
             };
-            write(
-                layout.status,
-                &card.title,
-                INK,
-                Weight::SEMIBOLD,
-                s * 16. / 14.,
-            );
-            write(card.summary, &card.detail, MUTED, Weight::NORMAL, s);
-            if card.overflow > 0 {
-                let top = px(54.);
-                let height = (card.summary.y as u32 + card.summary.height)
-                    .saturating_sub(card.overflow + top);
-                let thumb = height as f32 * height as f32 / (height + card.overflow) as f32;
-                let y = top as f32
-                    + (height as f32 - thumb) * card.scroll as f32 / card.overflow as f32;
-                if let Some(r) =
-                    tiny_skia::Rect::from_xywh((b.width - px(9.)) as f32, y, 2. * s, thumb)
-                {
-                    p.fill_rect(r, &paint(MUTED), Transform::identity(), None);
+            let size = LABEL_PT * s;
+            match (state, layout.editor) {
+                (PillState::Editing, Some(r)) => {
+                    let pending = command.is_empty();
+                    // The placeholder starts after the caret, not under it.
+                    let field = if pending {
+                        let inset = (4. * s).round() as i32;
+                        Rect {
+                            x: r.x + inset,
+                            width: r.width.saturating_sub(inset as u32),
+                            ..r
+                        }
+                    } else {
+                        r
+                    };
+                    let width = self.text(
+                        &mut p,
+                        field,
+                        if pending { c.text(PlaceholderInput) } else { command },
+                        if pending { TEXT_2 } else { TEXT },
+                        (size, Weight::NORMAL, Align::Left),
+                        !pending,
+                    );
+                    let caret = r.x + if pending { 0 } else { width.min(r.width as i32) };
+                    if let Some(cursor) = tiny_skia::Rect::from_xywh(
+                        caret as f32,
+                        y - 8. * s,
+                        (1.5 * s).max(1.),
+                        16. * s,
+                    ) {
+                        p.fill_rect(cursor, &paint(SYSTEM_BLUE), Transform::identity(), None);
+                    }
                 }
-            }
-            if let Some(timer) = card.timer
-                && let Some(secs) = state.review_seconds(Instant::now())
-            {
-                self.text(
-                    &mut p,
-                    timer,
-                    &c.format_auto_cancel(secs),
-                    AMBER,
-                    (13. * s, Weight::MEDIUM, Align::Left),
-                    false,
-                );
-            }
-            for (r, label, bg, fg) in [
-                (layout.cancel, card.decline, Color::rgb(53, 53, 57), INK),
-                (layout.confirm, card.accept, INK, COAL),
-            ] {
-                if let Some(r) = r
-                    && let Some(path) = rounded(r, 10. * s)
-                {
-                    fill(&mut p, &path, bg);
+                (PillState::Listening, _) if !layout.muted && !command.is_empty() => {
                     self.text(
                         &mut p,
-                        r,
-                        label,
-                        fg,
-                        (14. * s, Weight::SEMIBOLD, Align::Center),
+                        layout.status,
+                        command,
+                        TEXT,
+                        (size, Weight::MEDIUM, Align::Right),
+                        true,
+                    );
+                }
+                _ => {
+                    self.text(
+                        &mut p,
+                        layout.status,
+                        c.text(key),
+                        if *state == PillState::Terminated { alpha(TEXT, 0.72) } else { ink },
+                        (size, Weight::SEMIBOLD, Align::Left),
                         false,
                     );
                 }
             }
-        } else {
-            let (x, y) = (21. * s, layout.status.height as f32 / 2.);
-            let center = p.height() as f32 / 2.;
-            let segment = |p: &mut Pixmap, a, b, color, width| {
-                if let Some(path) = line_path(a, b) {
-                    stroke(p, &path, color, width * s);
-                }
-            };
-            let pencil = |p: &mut Pixmap, x: f32, y: f32| {
-                segment(
-                    p,
-                    (x - 5. * s, y + 5. * s),
-                    (x + 4. * s, y - 4. * s),
-                    INK,
-                    3.,
-                );
-                segment(
-                    p,
-                    (x + 6. * s, y - 6. * s),
-                    (x + 6.2 * s, y - 6.2 * s),
-                    INK,
-                    3.,
-                );
-            };
-            if let Some(r) = layout.editor {
-                if *state == PillState::Editing {
-                    pencil(&mut p, x, y);
-                    let pending = command.is_empty();
-                    let width = self.text(
-                        &mut p,
-                        r,
-                        if pending {
-                            c.text(PlaceholderInput)
-                        } else {
-                            command
-                        },
-                        if pending { MUTED } else { INK },
-                        (14. * s, Weight::NORMAL, Align::Left),
-                        !pending,
-                    );
-                    let caret = r.x
-                        + if pending {
-                            0
-                        } else {
-                            width.min(r.width as i32)
-                        };
-                    if let Some(cursor) =
-                        tiny_skia::Rect::from_xywh(caret as f32, y - 9. * s, 1.5 * s, 18. * s)
-                    {
-                        p.fill_rect(cursor, &paint(INK), Transform::identity(), None);
-                    }
-                } else {
-                    pencil(&mut p, r.x as f32 + r.width as f32 / 2., center);
-                }
+            if *state != PillState::Editing
+                && let Some(r) = layout.editor
+            {
+                let b = if look.disabled { ButtonState::default() } else { state_of(PillPart::Edit) };
+                button(&mut p, r, Tone::Neutral, b, dim);
+                glyph::pencil(&mut p, mid(r, center), s, ink);
             }
-            let key = match state {
-                PillState::Listening if layout.muted => {
-                    segment(&mut p, (x, y - 6. * s), (x, y + 1. * s), MUTED, 4.);
-                    segment(&mut p, (x, y + 4. * s), (x, y + 7. * s), INK, 1.6);
-                    segment(
+            if let Some(r) = layout.resume {
+                let b = state_of(PillPart::Resume);
+                if *state == PillState::Terminated {
+                    button(&mut p, r, Tone::Primary, b, 1.);
+                    // Glyph and label share the capsule's optical center
+                    // line; the glyph is sized to the label's cap height.
+                    let glyph_x = r.x as f32 + 18. * s;
+                    glyph::play(&mut p, (glyph_x, center), 0.8 * s, TEXT);
+                    let lx = r.x + (29. * s).round() as i32;
+                    let label = Rect {
+                        x: lx,
+                        width: (r.x + r.width as i32 - lx).max(0) as u32,
+                        ..r
+                    };
+                    self.text(
                         &mut p,
-                        (x - 6. * s, y - 6. * s),
-                        (x + 6. * s, y + 6. * s),
-                        COAL,
-                        4.,
+                        label,
+                        c.text(BtnStart),
+                        TEXT,
+                        (size, Weight::SEMIBOLD, Align::Left),
+                        false,
                     );
-                    segment(
-                        &mut p,
-                        (x - 6. * s, y - 6. * s),
-                        (x + 6. * s, y + 6. * s),
-                        INK,
-                        1.6,
-                    );
-                    StatusMicMuted
+                } else {
+                    button(&mut p, r, Tone::Neutral, b, dim);
+                    glyph::play(&mut p, mid(r, center), s, ink);
                 }
-                PillState::Listening => {
-                    for dx in [-5., 0., 5.] {
-                        let h = if dx == 0. { 6. } else { 3. };
-                        let color = if dx == 0. && !command.is_empty() {
-                            ACCENT
-                        } else {
-                            INK
-                        };
-                        segment(
-                            &mut p,
-                            (x + dx * s, y - h * s),
-                            (x + dx * s, y + h * s),
-                            color,
-                            2.4,
-                        );
-                    }
-                    StatusListening
-                }
-                PillState::Paused => {
-                    for dx in [-3., 3.] {
-                        segment(
-                            &mut p,
-                            (x + dx * s, y - 5. * s),
-                            (x + dx * s, y + 5. * s),
-                            AMBER,
-                            3.,
-                        );
-                    }
-                    if let Some(r) = layout.resume {
-                        let cx = r.x as f32 + r.width as f32 / 2.;
-                        let y = center;
-                        let mut triangle = PathBuilder::new();
-                        triangle.move_to(cx - 4. * s, y - 6. * s);
-                        triangle.line_to(cx + 6. * s, y);
-                        triangle.line_to(cx - 4. * s, y + 6. * s);
-                        triangle.close();
-                        fill(&mut p, &triangle.finish().unwrap(), INK);
-                    }
-                    StatusPausedShort
-                }
-                PillState::Running => {
-                    fill(
-                        &mut p,
-                        &PathBuilder::from_circle(x, y, 6. * s).unwrap(),
-                        ACCENT,
-                    );
-                    stroke(
-                        &mut p,
-                        &line_path((x - 2. * s, y), (x + 2. * s, y)).unwrap(),
-                        INK,
-                        2. * s,
-                    );
-                    match phase {
-                        Some(HudPhase::Thinking) => PhaseThinking,
-                        Some(HudPhase::Locating) => PhaseLocating,
-                        Some(HudPhase::Moving) => PhaseMoving,
-                        Some(HudPhase::Clicking) => PhaseClicking,
-                        Some(HudPhase::Dragging) => PhaseDragging,
-                        Some(HudPhase::Scrolling) => PhaseScrolling,
-                        Some(HudPhase::Typing) => PhaseTyping,
-                        Some(HudPhase::Checking) => PhaseChecking,
-                        None => StatusRunning,
-                    }
-                }
-                PillState::Ready | PillState::Terminated => {
-                    let path = PathBuilder::from_circle(x, y, 5. * s).unwrap();
-                    if *state == PillState::Terminated {
-                        fill(&mut p, &path, MUTED);
-                        StatusStopped
-                    } else {
-                        stroke(&mut p, &path, INK, 1.8 * s);
-                        StatusReady
-                    }
-                }
-                PillState::Editing | PillState::Reviewing(_) => StatusEditing,
-            };
-            if *state == PillState::Listening && !layout.muted && !command.is_empty() {
-                self.text(
-                    &mut p,
-                    layout.status,
-                    command,
-                    INK,
-                    (14. * s, Weight::SEMIBOLD, Align::Right),
-                    true,
-                );
-            } else if *state != PillState::Editing {
-                self.wrapped(
-                    &mut p,
-                    layout.status,
-                    c.text(key),
-                    s,
-                    Weight::SEMIBOLD,
-                    Align::Left,
-                );
             }
         }
         if let Some(mark) = &layout.recording {
             self.recording_mark(&mut p, layout, mark);
         }
-        if let Some(b) = layout.stop {
-            let square = Rect {
-                x: b.x + px(8.) as i32,
-                y: b.y + (b.height.saturating_sub(px(10.)) / 2) as i32,
-                width: px(10.),
-                height: px(10.),
-            };
-            if let Some(path) = rounded(square, 2. * s) {
-                fill(&mut p, &path, ACCENT);
+        if let Some(r) = layout.stop {
+            button(&mut p, r, Tone::Destructive, state_of(PillPart::Stop), 1.);
+            glyph::stop(&mut p, mid(r, r.y as f32 + r.height as f32 / 2.), s, STOP_GLYPH);
+        }
+        Ok(p)
+    }
+
+    fn card(
+        &mut self,
+        p: &mut Pixmap,
+        state: &PillState,
+        layout: &PillLayout,
+        card: &layout::CardLayout,
+        look: PillLook,
+    ) {
+        let s = layout.scale;
+        let px = |n: f32| (s * n).round() as u32;
+        let c = I18nCatalog::new(layout.locale);
+        let b = Rect {
+            x: 0,
+            y: 0,
+            ..layout.bounds
+        };
+        let bottom = (card.summary.y as u32 + card.summary.height).saturating_sub(card.overflow);
+        let pinned = card.summary.y as u32 + px(20.) <= bottom;
+        let mut write = |p: &mut Pixmap, b: Rect, text: &str, color, weight, size| {
+            let mut buffer = wrap_text(&mut self.fonts, text, Some(b.width), size, weight);
+            let mut viewport = b;
+            if !pinned || b == card.summary {
+                viewport.y -= card.scroll as i32;
             }
-            let label = Rect {
-                x: b.x + px(26.) as i32,
-                width: b.width.saturating_sub(px(26.)),
-                ..b
+            let top = if pinned && b == card.summary {
+                card.summary.y
+            } else {
+                px(14.) as i32
             };
+            let start = viewport.y.max(top);
+            let end = (viewport.y + viewport.height as i32).min(bottom as i32);
+            if end <= start {
+                return;
+            }
+            let mut scroll = buffer.scroll();
+            scroll.vertical = (start - viewport.y) as f32;
+            viewport.y = start;
+            viewport.height = (end - start) as u32;
+            buffer.set_size(Some(b.width as f32), Some(viewport.height as f32));
+            buffer.set_scroll(scroll);
+            buffer.shape_until_scroll(&mut self.fonts, false);
+            draw_buffer(
+                (&mut self.fonts, &mut self.cache),
+                p,
+                viewport,
+                color,
+                &mut buffer,
+            );
+        };
+        write(
+            p,
+            layout.status,
+            &card.title,
+            TEXT,
+            Weight::SEMIBOLD,
+            s * 16. / 14.,
+        );
+        write(p, card.summary, &card.detail, TEXT_2, Weight::NORMAL, s);
+        if card.overflow > 0 {
+            let top = px(54.);
+            let height =
+                (card.summary.y as u32 + card.summary.height).saturating_sub(card.overflow + top);
+            let thumb = height as f32 * height as f32 / (height + card.overflow) as f32;
+            let y =
+                top as f32 + (height as f32 - thumb) * card.scroll as f32 / card.overflow as f32;
+            if let Some(path) = squircle(
+                Rect {
+                    x: (b.width - px(8.)) as i32,
+                    y: y as i32,
+                    width: px(3.).max(2),
+                    height: thumb.max(1.) as u32,
+                },
+                1.5 * s,
+            ) {
+                fill(p, &path, alpha(TEXT, 0.3));
+            }
+        }
+        if let Some(timer) = card.timer
+            && let Some(secs) = state.review_seconds(Instant::now())
+        {
             self.text(
-                &mut p,
-                label,
-                c.text(BtnStop),
-                Color::rgb(255, 182, 156),
-                (14. * s, Weight::SEMIBOLD, Align::Left),
+                p,
+                timer,
+                &c.format_auto_cancel(secs),
+                TEXT_2,
+                (13. * s, Weight::MEDIUM, Align::Left),
                 false,
             );
         }
-        Ok(p)
+        let state_of = |part| ButtonState {
+            hover: look.hover == Some(part),
+            pressed: look.pressed == Some(part),
+        };
+        for (r, label, tone, part) in [
+            (layout.cancel, card.decline, Tone::Neutral, PillPart::Cancel),
+            (layout.confirm, card.accept, Tone::Primary, PillPart::Confirm),
+        ] {
+            if let Some(r) = r {
+                button_shape(p, r, tone, state_of(part), 1., 10. * s);
+                self.text(
+                    p,
+                    r,
+                    label,
+                    TEXT,
+                    (14. * s, Weight::SEMIBOLD, Align::Center),
+                    false,
+                );
+            }
+        }
     }
 
     fn wrapped(
@@ -1346,6 +1679,70 @@ mod tests {
     use super::*;
     use crate::daemon::{AgentPermissionRequest, JobRef};
 
+    #[test]
+    fn disabled_look_dims_the_pill_ignores_hover_and_keeps_stop_live() {
+        let mut renderer = Renderer::new();
+        let host = Rect {
+            x: 0,
+            y: 0,
+            width: 1512,
+            height: 982,
+        };
+        let scene = Scene {
+            revision: 1,
+            bounds: host,
+            shapes: vec![],
+            pill: PillState::Running,
+        };
+        let layout = PillLayout::live_with_fonts(
+            &scene,
+            host,
+            HudOptions::default(),
+            &HudPresentation::None,
+            &mut renderer.fonts,
+        );
+        let mut paint = |look| {
+            renderer
+                .pill_with(&scene.pill, &layout, "", Some(HudPhase::Thinking), look)
+                .unwrap()
+        };
+        let normal = paint(PillLook::default());
+        let disabled = paint(PillLook {
+            disabled: true,
+            ..Default::default()
+        });
+        let poked = paint(PillLook {
+            disabled: true,
+            hover: Some(PillPart::Edit),
+            ..Default::default()
+        });
+        let stop_hover = paint(PillLook {
+            disabled: true,
+            hover: Some(PillPart::Stop),
+            ..Default::default()
+        });
+        assert!(normal.data() != disabled.data());
+        assert!(disabled.data() == poked.data());
+        let edit = layout.editor.unwrap();
+        let bright = |p: &Pixmap| {
+            let c = p
+                .pixel((edit.x + edit.width as i32 / 2) as u32, (edit.y + 6) as u32)
+                .unwrap();
+            u32::from(c.red()) + u32::from(c.green()) + u32::from(c.blue())
+        };
+        assert!(bright(&disabled) < bright(&normal));
+        // Stop looks and reacts the same.
+        let stop = layout.stop.unwrap();
+        let region = |p: &Pixmap| {
+            (stop.y..stop.y + stop.height as i32)
+                .flat_map(|y| (stop.x..stop.x + stop.width as i32).map(move |x| (x, y)))
+                .map(|(x, y)| p.pixel(x as u32, y as u32).unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(region(&normal), region(&disabled));
+        assert!(region(&stop_hover) != region(&disabled));
+    }
+
     fn cards(summary: &str) -> [(PillState, HudPresentation); 2] {
         let prompt = ReviewPrompt {
             review_id: 1,
@@ -1430,8 +1827,9 @@ mod tests {
                 let mut paint =
                     |text: &str| renderer.pill(&scene.pill, &layout, text, None).unwrap();
                 let short = paint("last");
-                let mic = short.pixel(21, 22).unwrap();
-                assert_eq!([mic.red(), mic.green(), mic.blue()], [217, 78, 40]);
+                // Heard speech turns the waveform green.
+                let mic = short.pixel(22, 22).unwrap();
+                assert!(mic.green() > 150 && mic.red() < 120, "{mic:?}");
                 let text = layout.status;
                 let right = (text.x as u32) + text.width;
                 let has_ink = |x| (3..41).any(|y| short.pixel(x, y).unwrap().red() > 140);
@@ -1467,7 +1865,7 @@ mod tests {
     }
 
     #[test]
-    fn trusted_cards_start_with_text_inside_a_perimeter_halo() {
+    fn trusted_cards_start_with_text_and_have_no_outline() {
         let mut renderer = Renderer::new();
         let host = Rect {
             x: -800,
@@ -1486,14 +1884,12 @@ mod tests {
                 .render(&scene, host, host, &presentation, 0)
                 .unwrap();
             let color = |x, y| frame.pill.pixel(x, y).unwrap();
-            let vermilion = |x, y| {
-                let c = color(x, y);
-                (c.red(), c.green(), c.blue()) == (217, 78, 40)
-            };
-            assert!((0..12).any(|x| vermilion(x, 38)));
+            // One flat material up to the edge: no rim, no halo.
             let (w, h) = (frame.pill.width(), frame.pill.height());
-            assert!((w - 8..w).any(|x| vermilion(x, 38)));
-            assert!((h - 8..h).any(|y| vermilion(40, y)));
+            let fill = color(w / 2, h - 2);
+            for (x, y) in [(1, 38), (w - 2, 38), (40, h - 1), (w / 2, 0)] {
+                assert_eq!(color(x, y), fill, "({x}, {y})");
+            }
             assert!((14..46).any(|y| (18..60).any(|x| color(x, y).green() > 190)));
             assert_eq!(frame.layout.status.x, 18);
         }
@@ -1543,7 +1939,8 @@ mod tests {
                         let buttons = [
                             (layout.confirm.unwrap(), card.accept),
                             (layout.cancel.unwrap(), card.decline),
-                            (stop, I18nCatalog::new(locale).text(MsgKey::BtnStop)),
+                            // Stop is a 32 LU circle with a glyph, no label.
+                            (stop, ""),
                         ];
                         for (r, label) in buttons {
                             assert!(r.x >= 0 && r.x as u32 + r.width <= layout.bounds.width);

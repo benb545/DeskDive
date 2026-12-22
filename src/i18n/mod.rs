@@ -129,6 +129,7 @@ msg_keys! {
     BtnStop,
     BtnPause,
     BtnResume,
+    BtnStart,
     BtnAllowOnce,
     BtnDeny,
     HintDoubleEsc,
@@ -143,6 +144,7 @@ msg_keys! {
     PacingStandard,
     PacingFast,
     PanelResetSession,
+    PanelNewConversation,
     PanelSkin,
     PanelLanguage,
     PanelOpenConsole,
@@ -586,8 +588,8 @@ mod tests {
     }
 
     #[test]
-    fn all_397_keys_have_clean_translations_and_ascii_fallbacks() {
-        assert_eq!(MsgKey::ALL.len(), 397);
+    fn all_399_keys_have_clean_translations_and_ascii_fallbacks() {
+        assert_eq!(MsgKey::ALL.len(), 399);
         for &key in MsgKey::ALL {
             let expected_slots = slots(I18nCatalog::new(Locale::En).text(key));
             for locale in Locale::ALL {

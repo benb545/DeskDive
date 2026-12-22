@@ -414,10 +414,11 @@ async fn overlay_rasterizes_four_shapes_and_hides_nested_captures() {
     }
     assert_eq!(frame.canvas.pixel(160, 210).unwrap().alpha(), 0);
     assert_eq!(frame.pill.pixel(0, 0).unwrap().alpha(), 0);
+    // Running shows an orange activity dot.
     let orb = frame.pill.pixel(21, frame.pill.height() / 2 - 3).unwrap();
     assert_eq!(
         [orb.red(), orb.green(), orb.blue(), orb.alpha()],
-        [217, 78, 40, 255]
+        [255, 159, 10, 255]
     );
     let outline = frame.canvas.pixel(300, 350).unwrap();
     assert_eq!(

@@ -98,6 +98,15 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Retomar",
             "Продолжить",
         ],
+        BtnStart => [
+            "Start",
+            "开始",
+            "開始",
+            "시작",
+            "Iniciar",
+            "Iniciar",
+            "Запустить",
+        ],
         BtnAllowOnce => [
             "Allow once",
             "仅允许这一次",
@@ -223,6 +232,15 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Reiniciar sesión",
             "Reiniciar sessão",
             "Сбросить сеанс",
+        ],
+        PanelNewConversation => [
+            "New conversation",
+            "新对话",
+            "新しい会話",
+            "새 대화",
+            "Nueva conversación",
+            "Nova conversa",
+            "Новый разговор",
         ],
         PanelSkin => [
             "Companion skin",
@@ -3497,6 +3515,15 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Retomar",
             "Prodolzhit",
         ],
+        BtnStart => [
+            "Start",
+            "Kaishi",
+            "Kaishi",
+            "Sijak",
+            "Iniciar",
+            "Iniciar",
+            "Zapustit",
+        ],
         BtnAllowOnce => [
             "Allow once",
             "Yunxu yici",
@@ -3604,6 +3631,15 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Reiniciar sesion",
             "Reiniciar sessao",
             "Sbrosit seans",
+        ],
+        PanelNewConversation => [
+            "New conversation",
+            "Xin duihua",
+            "Atarashii kaiwa",
+            "Sae daehwa",
+            "Nueva conversacion",
+            "Nova conversa",
+            "Novyy razgovor",
         ],
         PanelSkin => [
             "Companion skin",
