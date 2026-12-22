@@ -314,6 +314,40 @@ pub enum HudStyle {
     TrayOnly,
 }
 
+/// Where the user dragged the Pill: a display and the Pill's offset inside
+/// that display's free work area, as fractions from 0 (left, top) to 1
+/// (right, bottom). Fractions survive resolution and scale changes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HudPosition {
+    pub monitor: String,
+    pub x: f32,
+    pub y: f32,
+}
+
+// Every constructor clamps both fractions into [0, 1], so NaN never occurs.
+impl Eq for HudPosition {}
+
+impl HudPosition {
+    pub fn new(monitor: impl Into<String>, x: f32, y: f32) -> Self {
+        let fraction = |v: f32| if v.is_finite() { v.clamp(0., 1.) } else { 0.5 };
+        Self {
+            monitor: monitor.into(),
+            x: fraction(x),
+            y: fraction(y),
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        let fraction = |v: f32| v.is_finite() && (0.0..=1.0).contains(&v);
+        fraction(self.x)
+            && fraction(self.y)
+            && self.monitor.len() <= 64
+            && !self.monitor.contains(char::is_control)
+            && !looks_secret(&self.monitor)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UiSettings {
@@ -323,6 +357,8 @@ pub struct UiSettings {
     pub motion_trail: bool,
     pub hud_anchor: HudAnchor,
     pub hud_style: HudStyle,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hud_position: Option<HudPosition>,
     pub onboarding_completed: bool,
 }
 
@@ -718,6 +754,9 @@ impl AppConfig {
             return Err(invalid(
                 "Verification dimensions and HUD scale must be positive",
             ));
+        }
+        if self.ui.hud_position.as_ref().is_some_and(|p| !p.is_valid()) {
+            return Err(invalid("Invalid HUD position"));
         }
         if self.control.monitor_id.as_deref().is_some_and(looks_secret)
             || self.ui.locale.as_deref().is_some_and(looks_secret)
