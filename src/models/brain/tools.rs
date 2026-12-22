@@ -71,15 +71,16 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
             "properties":{"query":string,"point":point}
         })
     };
-    let signed = json!({"type":"integer","minimum":i32::MIN,"maximum":i32::MAX});
-    let size = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+    // Drawing geometry uses the same space as points: fractions of the screenshot.
     let rect = json!({
         "type":"object",
+        "description":BOX_FORM,
         "properties":{
-            "x":signed, "y":signed, "width":size, "height":size
+            "x":coordinate, "y":coordinate, "width":coordinate, "height":coordinate
         },
         "required":["x","y","width","height"]
     });
+    let radius = json!({"type":"number","minimum":0,"maximum":1,"description":RADIUS_FORM});
     let function = |name: &str, description: &str, properties: Value, required: &[&str]| {
         json!({"name":name,"description":description,"parameters":{
             "type":"object","properties":properties,"required":required
@@ -143,13 +144,17 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
         ),
         function(
             "circle",
-            &drawing("Draw a circle at a point in [0,1] with radius_px > 0."),
-            json!({"center":point,"radius_px":{"type":"number","description":"Radius in pixels, greater than zero."}}),
-            &["center", "radius_px"],
+            &drawing(
+                "Draw a circle around a point. center is a point in [0,1]; radius is a fraction of the screenshot width.",
+            ),
+            json!({"center":point,"radius":radius}),
+            &["center", "radius"],
         ),
         function(
             "box",
-            &drawing("Outline a rectangle in desktop pixels."),
+            &drawing(
+                "Outline a rectangle. bounds are fractions of the screenshot, like points: x and y are the top left corner, width and height the size.",
+            ),
             json!({"bounds":rect}),
             &["bounds"],
         ),
@@ -167,14 +172,14 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
         ),
         function(
             "annotate",
-            "Draw up to 16 shapes in one update. Use at most one drawing tool call per turn. Points use [0,1], boxes use desktop pixels, and radius_px > 0.",
+            "Draw up to 16 shapes in one update. Use at most one drawing tool call per turn. All geometry is fractions of the screenshot, like click points: points and box x, y, width and height in [0,1], circle radius as a fraction of the screenshot width. Never pixels.",
             json!({"shapes":{
                 "type":"array",
                 "description":"1 to 16 overlay shapes; each item supplies one of circle, box, arrow, or label.",
                 "items":{"type":"object","properties":{
                     "circle":{"type":"object","properties":{
-                        "center":point,"radius_px":{"type":"number"}
-                    },"required":["center","radius_px"]},
+                        "center":point,"radius":radius
+                    },"required":["center","radius"]},
                     "box":{"type":"object","properties":{"bounds":rect},"required":["bounds"]},
                     "arrow":{"type":"object","properties":{"from":point,"to":point},"required":["from","to"]},
                     "label":{"type":"object","properties":{"at":point,"text":string},"required":["at","text"]}
@@ -247,6 +252,12 @@ pub(in crate::models) fn strip_additional_properties(value: &mut Value) {
 
 const TARGET_ERROR: &str = r#"TARGET_MODE_MISMATCH: Use query only, e.g. {"query":"Save"}, for each target or drag endpoint. Omit coordinates."#;
 
+const BOX_FORM: &str = r#"Fractions of the screenshot, like click points: x and y are the top left corner, width and height the size, each from 0 to 1 and never pixels. Example: {"x":0.1,"y":0.2,"width":0.3,"height":0.05}."#;
+
+const RADIUS_FORM: &str = "Radius as a fraction of the screenshot width, above 0 and at most 1: 0.05 is 5% of the width. Never pixels.";
+
+const NO_FRAME: &str = "No screenshot to draw on yet. Wait for the next screenshot, then draw.";
+
 const TARGET_MODE_MISMATCH: &str = "TARGET_MODE_MISMATCH";
 
 pub(in crate::models) struct ToolError {
@@ -290,9 +301,10 @@ pub(in crate::models) fn batch<'a>(
     motor: super::MotorMode,
     calls: impl Iterator<Item = &'a super::chat::Call>,
     chat: bool,
+    frame: Option<Rect>,
 ) -> Result<(Vec<Update>, FinishOnSuccess), RejectedBatch> {
     let results: Vec<_> = calls
-        .map(|call| checked(motor, &call.name, call.args()?, chat))
+        .map(|call| checked(motor, &call.name, call.args()?, chat, frame))
         .collect();
     let mut finish = FinishOnSuccess::Never;
     let mut updates = Vec::with_capacity(results.len());
@@ -399,7 +411,7 @@ impl ActionBlock {
             rest = rest.strip_prefix(';').ok_or_else(syntax)?.trim_start();
         }
         let (Update::Block(block), _) =
-            checked(motor, "action_block", json!({"steps":steps}), false)
+            checked(motor, "action_block", json!({"steps":steps}), false, None)
                 .map_err(|failure| failure.error)?
         else {
             unreachable!()
@@ -497,11 +509,16 @@ pub(in crate::models) fn gateway_update(
 }
 
 /// Check the raw object before the permissive legacy target parser can discard fields.
+///
+/// `frame` is the desktop rectangle of the screenshot the model saw, the one
+/// its envelope names. Drawing geometry arrives as fractions of that
+/// screenshot, like points, and leaves as the desktop pixels the canvas uses.
 pub(in crate::models) fn checked(
     motor: super::MotorMode,
     name: &str,
     args: Value,
     chat: bool,
+    frame: Option<Rect>,
 ) -> Result<(Update, FinishOnSuccess), ToolError> {
     let validate = || -> Result<_, ToolError> {
         check_mode(motor, name, &args)?;
@@ -510,7 +527,7 @@ pub(in crate::models) fn checked(
             Some(Value::Bool(true)) => FinishOnSuccess::for_tool(name),
             Some(_) => return Err(invalid("finish_on_success must be a boolean").into()),
         };
-        let update = parse(name, &args).and_then(validated)?;
+        let update = parse(name, &args, frame).and_then(validated)?;
         check_fields(name, &args, chat)?;
         Ok((update, finish))
     };
@@ -560,9 +577,15 @@ pub(in crate::models) fn warn_rejected(name: &str, args: &Value, error: &ModelEr
 
 #[cfg(test)]
 pub(in crate::models) fn update(name: &str, args: Value) -> Result<Update, ModelError> {
-    checked(super::MotorMode::Unspecified, name, args, false)
-        .map(|(update, _)| update)
-        .map_err(|failure| failure.error)
+    checked(
+        super::MotorMode::Unspecified,
+        name,
+        args,
+        false,
+        Some(tests::FRAME),
+    )
+    .map(|(update, _)| update)
+    .map_err(|failure| failure.error)
 }
 
 fn invalid(message: impl Into<String>) -> ModelError {
@@ -596,28 +619,67 @@ fn point(value: &Value, field: &str) -> Result<NormPoint, ModelError> {
     })
 }
 
-fn rect(value: &Value, field: &str) -> Result<Rect, ModelError> {
+fn fraction(value: &Value, field: &str, extent: &str) -> Result<f64, ModelError> {
+    match value.as_f64() {
+        Some(v) if (0.0..=1.0).contains(&v) => Ok(v),
+        got => Err(invalid(format!(
+            "{field} must be a fraction of the screenshot {extent} from 0 to 1{}. {BOX_FORM}",
+            got.map(|v| format!(", not {v}")).unwrap_or_default()
+        ))),
+    }
+}
+
+/// A box in screenshot fractions, as desktop pixels of `frame`.
+fn rect(value: &Value, field: &str, frame: Option<Rect>) -> Result<Rect, ModelError> {
+    let x = fraction(&value["x"], &format!("{field}.x"), "width")?;
+    let y = fraction(&value["y"], &format!("{field}.y"), "height")?;
+    let width = fraction(&value["width"], &format!("{field}.width"), "width")?;
+    let height = fraction(&value["height"], &format!("{field}.height"), "height")?;
+    if width == 0.0 || height == 0.0 {
+        return Err(invalid(format!(
+            "{field}.width and {field}.height must be greater than 0. {BOX_FORM}"
+        )));
+    }
+    let frame = frame.ok_or_else(|| invalid(NO_FRAME))?;
+    let (x, width) = span(frame.x, frame.width, x, width);
+    let (y, height) = span(frame.y, frame.height, y, height);
     Ok(Rect {
-        x: integer(
-            &value["x"],
-            &format!("{field}.x must be a signed 32-bit pixel coordinate"),
-        )?,
-        y: integer(
-            &value["y"],
-            &format!("{field}.y must be a signed 32-bit pixel coordinate"),
-        )?,
-        width: integer(
-            &value["width"],
-            &format!("{field}.width must be a positive 32-bit integer in pixels"),
-        )?,
-        height: integer(
-            &value["height"],
-            &format!("{field}.height must be a positive 32-bit integer in pixels"),
-        )?,
+        x,
+        y,
+        width,
+        height,
     })
 }
 
-fn overlay_shape(value: &Value, index: usize) -> Result<OverlayShape, ModelError> {
+/// One axis of a box. A box that runs past the far edge stops at that edge.
+fn span(start: i32, size: u32, from: f64, length: f64) -> (i32, u32) {
+    let pixel = |v: f64| (v.min(1.0) * f64::from(size)).round() as u32;
+    let first = pixel(from).min(size.saturating_sub(1));
+    let end = pixel(from + length).clamp(first + 1, size.max(first + 1));
+    (start.saturating_add_unsigned(first), end - first)
+}
+
+/// A radius as a fraction of the screenshot width, in desktop pixels of `frame`.
+fn radius(value: &Value, field: &str, frame: Option<Rect>) -> Result<f64, ModelError> {
+    let radius = value
+        .as_f64()
+        .filter(|r| *r > 0.0 && *r <= 1.0)
+        .ok_or_else(|| {
+            let got = value.as_f64().map(|v| format!(", not {v}"));
+            invalid(format!(
+                "{field} must be a fraction of the screenshot width above 0 and at most 1{}. {RADIUS_FORM}",
+                got.unwrap_or_default()
+            ))
+        })?;
+    let frame = frame.ok_or_else(|| invalid(NO_FRAME))?;
+    Ok(radius * f64::from(frame.width))
+}
+
+fn overlay_shape(
+    value: &Value,
+    index: usize,
+    frame: Option<Rect>,
+) -> Result<OverlayShape, ModelError> {
     let prefix = format!("shapes[{index}]");
     let Some(entries) = value.as_object().filter(|entries| entries.len() == 1) else {
         return Err(invalid(format!(
@@ -639,14 +701,10 @@ fn overlay_shape(value: &Value, index: usize) -> Result<OverlayShape, ModelError
     match kind {
         "circle" => Ok(OverlayShape::Circle {
             center: point(&body["center"], &format!("{prefix}.circle.center"))?,
-            radius_px: body["radius_px"].as_f64().ok_or_else(|| {
-                invalid(format!(
-                    "{prefix}.circle.radius_px must be a positive number in pixels"
-                ))
-            })?,
+            radius_px: radius(&body["radius"], &format!("{prefix}.circle.radius"), frame)?,
         }),
         "box" => Ok(OverlayShape::Box {
-            bounds: rect(&body["bounds"], &format!("{prefix}.box.bounds"))?,
+            bounds: rect(&body["bounds"], &format!("{prefix}.box.bounds"), frame)?,
         }),
         "arrow" => Ok(OverlayShape::Arrow {
             from: point(&body["from"], &format!("{prefix}.arrow.from"))?,
@@ -688,7 +746,7 @@ fn target(value: &Value, field: &str) -> Result<Target, ModelError> {
     )))
 }
 
-fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
+fn parse(name: &str, args: &Value, frame: Option<Rect>) -> Result<Update, ModelError> {
     if !args.is_object() {
         return Err(invalid("Tool arguments must be a JSON object"));
     }
@@ -733,7 +791,7 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
             let changes = shapes
                 .iter()
                 .enumerate()
-                .map(|(i, shape)| overlay_shape(shape, i))
+                .map(|(i, shape)| overlay_shape(shape, i, frame))
                 .collect::<Result<Vec<_>, _>>()?;
             return Ok(Update::SceneDelta {
                 base_revision: 0,
@@ -795,12 +853,10 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
         },
         "circle" => Action::Circle {
             center: point(&args["center"], "center")?,
-            radius_px: args["radius_px"]
-                .as_f64()
-                .ok_or_else(|| invalid("radius_px must be a positive number in pixels"))?,
+            radius_px: radius(&args["radius"], "radius", frame)?,
         },
         "box" => Action::Box {
-            bounds: rect(&args["bounds"], "bounds")?,
+            bounds: rect(&args["bounds"], "bounds", frame)?,
         },
         "arrow" => Action::Arrow {
             from: point(&args["from"], "from")?,
@@ -835,6 +891,8 @@ fn validated(update: Update) -> Result<Update, ModelError> {
 pub(in crate::models) struct Scene {
     pub observation_id: Option<u64>,
     pub revision: u64,
+    /// Desktop bounds of that observation: what drawing fractions refer to.
+    pub frame: Option<Rect>,
 }
 
 impl Scene {
@@ -873,7 +931,7 @@ mod tests {
         let steps = json!([{"wait":{"ms":1}},{"move":{"target":{"point":{"x":0.2,"y":0.4}}}}]);
         let args = json!({"steps":steps});
         assert!(
-            checked(mode, "action_block", args.clone(), false)
+            checked(mode, "action_block", args.clone(), false, None)
                 .unwrap_err()
                 .is_target_mismatch()
         );
@@ -893,9 +951,223 @@ mod tests {
         );
     }
 
+    /// A 1x monitor left of and above the desktop origin.
+    pub(super) const FRAME: Rect = Rect {
+        x: -1920,
+        y: -200,
+        width: 1920,
+        height: 1080,
+    };
+
+    fn drawn(name: &str, args: Value, frame: Rect) -> Result<Update, ModelError> {
+        checked(
+            super::super::MotorMode::Unspecified,
+            name,
+            args,
+            false,
+            Some(frame),
+        )
+        .map(|(update, _)| update)
+        .map_err(|failure| failure.error)
+    }
+
+    fn boxed(frame: Rect, bounds: Value) -> Rect {
+        match drawn("box", json!({ "bounds": bounds }), frame).unwrap() {
+            Update::Ready(Action::Box { bounds }) => bounds,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn radius_px(frame: Rect, radius: f64) -> f64 {
+        let args = json!({"center":{"x":0.5,"y":0.5},"radius":radius});
+        match drawn("circle", args, frame).unwrap() {
+            Update::Ready(Action::Circle { radius_px, .. }) => radius_px,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    const RETINA: Rect = Rect {
+        x: 0,
+        y: 0,
+        width: 3600,
+        height: 2338,
+    };
+    const HD: Rect = Rect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    };
+
+    #[test]
+    fn a_box_in_screenshot_fractions_lands_on_the_desktop_pixels_of_that_screenshot() {
+        let quarter = json!({"x":0.25,"y":0.1,"width":0.1,"height":0.05});
+        // A 2x Retina screen: the fractions scale with its 3600 backing pixels.
+        assert_eq!(
+            boxed(RETINA, quarter.clone()),
+            Rect {
+                x: 900,
+                y: 234,
+                width: 360,
+                height: 117,
+            }
+        );
+        assert_eq!(
+            boxed(HD, quarter.clone()),
+            Rect {
+                x: 480,
+                y: 108,
+                width: 192,
+                height: 54,
+            }
+        );
+        // A monitor away from the desktop origin keeps its own offset.
+        assert_eq!(
+            boxed(FRAME, quarter),
+            Rect {
+                x: -1920 + 480,
+                y: -200 + 108,
+                width: 192,
+                height: 54,
+            }
+        );
+        let right_of_retina = Rect {
+            x: 3600,
+            y: 300,
+            ..HD
+        };
+        assert_eq!(
+            boxed(right_of_retina, json!({"x":0,"y":0,"width":1,"height":1})),
+            right_of_retina
+        );
+        // The reported session: Claude saw the 3600x2338 screen as 1568x1018
+        // and framed the logo at 4,104 60x50 of that image.
+        let (w, h) = (1568., 1018.);
+        assert_eq!(
+            boxed(
+                RETINA,
+                json!({"x":4./w,"y":104./h,"width":60./w,"height":50./h})
+            ),
+            Rect {
+                x: 9,
+                y: 239,
+                width: 138,
+                height: 115,
+            }
+        );
+        // A box that runs past an edge stops there and keeps at least a pixel.
+        assert_eq!(
+            boxed(HD, json!({"x":0.9,"y":1,"width":0.5,"height":0.25})),
+            Rect {
+                x: 1728,
+                y: 1079,
+                width: 192,
+                height: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn a_circle_radius_is_the_same_fraction_of_the_screen_at_any_scale() {
+        assert_eq!(radius_px(RETINA, 0.05), 180.);
+        assert_eq!(radius_px(HD, 0.05), 96.);
+        assert_eq!(radius_px(FRAME, 0.05), 96.);
+        // 2x has twice the pixels per point, so this is about the same size to the eye.
+        let points = |frame: Rect, scale: f64| radius_px(frame, 0.05) / scale;
+        assert!((points(RETINA, 2.) - points(HD, 1.)).abs() < 0.1 * points(HD, 1.));
+        let args = json!({"shapes":[{"circle":{"center":{"x":0.5,"y":0.5},"radius":0.25}}]});
+        assert!(matches!(
+            drawn("annotate", args, RETINA).unwrap(),
+            Update::SceneDelta { changes, .. }
+                if changes == [OverlayShape::Circle {
+                    center: NormPoint { x: 0.5, y: 0.5 },
+                    radius_px: 900.,
+                }]
+        ));
+    }
+
+    #[test]
+    fn pixel_sized_drawings_are_rejected_with_the_fraction_form() {
+        let pixels = json!({"x":4,"y":104,"width":60,"height":50});
+        let err = drawn("box", json!({ "bounds": pixels }), RETINA)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("bounds.x must be a fraction of the screenshot width from 0 to 1, not 4")
+                && err.contains(r#"{"x":0.1,"y":0.2,"width":0.3,"height":0.05}"#)
+                && err.contains("never pixels"),
+            "{err}"
+        );
+        let err = drawn(
+            "circle",
+            json!({"center":{"x":0.5,"y":0.5},"radius":200}),
+            RETINA,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains(
+                "radius must be a fraction of the screenshot width above 0 and at most 1, not 200"
+            ) && err.contains("Never pixels"),
+            "{err}"
+        );
+        let legacy = json!({"center":{"x":0.5,"y":0.5},"radius_px":12});
+        let err = drawn("circle", legacy, RETINA).unwrap_err().to_string();
+        assert!(err.contains("radius must be a fraction"), "{err}");
+        for bad in [
+            json!({"x":-0.1,"y":0,"width":0.1,"height":0.1}),
+            json!({"x":0,"y":0,"width":0,"height":0.1}),
+            json!({"x":0,"y":0,"width":0.1}),
+            json!({"x":"0.1","y":0,"width":0.1,"height":0.1}),
+        ] {
+            let err = drawn("box", json!({ "bounds": bad }), RETINA).unwrap_err();
+            assert!(err.to_string().contains(BOX_FORM), "{err}");
+        }
+        for radius in [json!(0), json!(-0.1), json!(1.5), json!(null)] {
+            let args = json!({"center":{"x":0.5,"y":0.5},"radius":radius});
+            assert!(drawn("circle", args, RETINA).is_err());
+        }
+        // Without a screenshot there is nothing to measure against.
+        let err = checked(
+            super::super::MotorMode::Unspecified,
+            "box",
+            json!({"bounds":{"x":0,"y":0,"width":0.5,"height":0.5}}),
+            false,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.error.to_string().contains(NO_FRAME), "{}", err.error);
+    }
+
+    #[test]
+    fn drawing_schemas_describe_fractions_and_no_pixels() {
+        let tools = declarations(super::super::MotorMode::Direct);
+        let tool = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap().clone();
+        let bounds = &tool("box")["parameters"]["properties"]["bounds"];
+        for axis in ["x", "y", "width", "height"] {
+            assert_eq!(bounds["properties"][axis]["type"], "number");
+            assert_eq!(bounds["properties"][axis]["maximum"], 1);
+        }
+        assert_eq!(bounds["description"], BOX_FORM);
+        let circle = &tool("circle")["parameters"];
+        assert_eq!(circle["required"], json!(["center", "radius"]));
+        assert_eq!(circle["properties"]["radius"]["maximum"], 1);
+        let annotate = tool("annotate");
+        let item = &annotate["parameters"]["properties"]["shapes"]["items"]["properties"];
+        assert_eq!(item["circle"]["required"], json!(["center", "radius"]));
+        assert_eq!(item["box"]["properties"]["bounds"], *bounds);
+        for name in ["circle", "box", "annotate"] {
+            let text = tool(name).to_string();
+            assert!(
+                !text.contains("radius_px") && !text.contains("desktop pixels"),
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn annotate_requires_one_to_sixteen_shapes() {
-        let shape = json!({"circle":{"center":{"x":0.5,"y":0.5},"radius_px":0.5}});
+        let shape = json!({"circle":{"center":{"x":0.5,"y":0.5},"radius":0.05}});
         for count in [0, 16, 17] {
             let args = json!({"shapes":vec![shape.clone(); count]});
             assert_eq!(update("annotate", args).is_ok(), count == 16, "{count}");
@@ -910,7 +1182,7 @@ mod tests {
             update(
                 "annotate",
                 json!({"shapes":[
-                    {"box":{"bounds":{"x":-5.0,"y":0,"width":8.0,"height":1}}}
+                    {"box":{"bounds":{"x":0.5,"y":0,"width":0.25,"height":1.0}}}
                 ]})
             )
             .unwrap(),
@@ -918,10 +1190,10 @@ mod tests {
                 base_revision: 0,
                 changes: vec![OverlayShape::Box {
                     bounds: Rect {
-                        x: -5,
-                        y: 0,
-                        width: 8,
-                        height: 1,
+                        x: -960,
+                        y: -200,
+                        width: 480,
+                        height: 1080,
                     },
                 }],
             }
@@ -929,7 +1201,7 @@ mod tests {
 
         let err = update(
             "annotate",
-            json!({"shapes":[{"circle":{"center":[0.5, 0.5],"radius_px":12}}]}),
+            json!({"shapes":[{"circle":{"center":[0.5, 0.5],"radius":0.1}}]}),
         )
         .unwrap_err();
         assert!(
@@ -941,19 +1213,30 @@ mod tests {
             "annotate",
             json!({"shapes":[
                 {"label":{"at":{"x":0.1,"y":0.2},"text":"ok"}},
-                {"circle":{"center":{"x":0.5,"y":0.5},"radius_px":null}}
+                {"circle":{"center":{"x":0.5,"y":0.5},"radius":null}}
+            ]}),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("shapes[1].circle.radius"), "{err}");
+
+        let err = update(
+            "annotate",
+            json!({"shapes":[
+                {"label":{"at":{"x":0.1,"y":0.2},"text":"ok"}},
+                {"box":{"bounds":{"x":12,"y":0,"width":0.1,"height":0.1}}}
             ]}),
         )
         .unwrap_err();
         assert!(
-            err.to_string().contains("shapes[1].circle.radius_px"),
+            err.to_string()
+                .contains("shapes[1].box.bounds.x must be a fraction"),
             "{err}"
         );
 
         let err = update(
             "annotate",
             json!({"shapes":[
-                {"circle":{"center":{"x":0.5,"y":0.5},"radius_px":4},"clear":{}}
+                {"circle":{"center":{"x":0.5,"y":0.5},"radius":0.1},"clear":{}}
             ]}),
         )
         .unwrap_err();
@@ -985,7 +1268,7 @@ mod tests {
                 ]}),
             ),
         ] {
-            let parsed = checked(super::super::MotorMode::Grounded, name, args, true)
+            let parsed = checked(super::super::MotorMode::Grounded, name, args, true, None)
                 .unwrap_or_else(|e| panic!("{name} failed: {}", e.error));
             if name == "action_block"
                 && let (Update::Block(block), _) = parsed
@@ -1009,7 +1292,7 @@ mod tests {
             json!({"target":"{\"point\":{\"x\":0,\"y\":1}}"}),
             json!({"target":{"query":"Save","point":{"x":0,"y":1}}}),
         ] {
-            let err = checked(super::super::MotorMode::Grounded, "click", bad, true)
+            let err = checked(super::super::MotorMode::Grounded, "click", bad, true, None)
                 .expect_err("coordinates must fail TARGET_MODE_MISMATCH");
             assert!(err.is_target_mismatch(), "{}", err.error);
         }
@@ -1020,6 +1303,7 @@ mod tests {
                 "action_block",
                 json!({"steps":[{"click":{"target":"0.2,0.5"}}]}),
                 true,
+                None,
             )
             .is_err()
         );
@@ -1034,6 +1318,7 @@ mod tests {
                     {"type_text":{"text":"4"}}
                 ]}),
                 true,
+                None,
             )
             .is_err()
         );

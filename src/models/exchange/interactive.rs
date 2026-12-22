@@ -431,6 +431,7 @@ impl Live {
                     }
                     next_frame = Instant::now() + Duration::from_secs(1);
                     session.scene.observation_id = Some(id);
+                    session.scene.frame = session.gate.last_sent_bounds();
                     session.scene.revision = revision;
                     // An ambient video frame on its own does not start a response.
                     if session.epoch.is_none() {
@@ -884,6 +885,7 @@ impl Session {
                 if !self.can_upload() {
                     self.scene.revision = scene_revision;
                     self.scene.observation_id = self.gate.last_sent_observation_id();
+                    self.scene.frame = self.gate.last_sent_bounds();
                     return Ok(());
                 }
                 if let Some(next_frame) = next_frame
@@ -1393,7 +1395,9 @@ impl Session {
                 .into())
             } else {
                 args.map_err(tools::ToolError::from)
-                    .and_then(|args| tools::checked(self.motor, tool, args, false))
+                    .and_then(|args| {
+                        tools::checked(self.motor, tool, args, false, self.scene.frame)
+                    })
                     .map(|(update, _)| update)
             };
             batch.push((id, name, update));

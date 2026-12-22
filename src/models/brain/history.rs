@@ -6,7 +6,7 @@ use super::{
 use crate::{
     config::{EpochSnapshot, MemoryProfileId, MemorySnapshot, MemoryStore, ProviderCacheConfig},
     control::{ResultMsg, Update},
-    desktop::Observation,
+    desktop::{Observation, Rect},
     frame::FrameDelivery,
     models::{ConnectionId, Verdict},
 };
@@ -673,6 +673,7 @@ impl HttpEpoch {
         let id = observation.observation_id;
         scene.revision = revision;
         scene.observation_id = Some(id);
+        scene.frame = Some(observation.bounds);
         self.delivery = Some(FrameDelivery::Sent(id));
     }
 
@@ -695,6 +696,7 @@ impl HttpEpoch {
         calls: impl Iterator<Item = &'a Call> + Clone,
         chat: bool,
         blocks: bool,
+        frame: Option<Rect>,
     ) -> Result<(Vec<Update>, tools::FinishOnSuccess), tools::RejectedBatch> {
         let allowed = |call: &Call| tool_allowed(&call.name, self.mode(), blocks);
         if calls.clone().any(|c| !allowed(c)) {
@@ -718,6 +720,6 @@ impl HttpEpoch {
                 responses,
             });
         }
-        tools::batch(motor, calls, chat)
+        tools::batch(motor, calls, chat, frame)
     }
 }
