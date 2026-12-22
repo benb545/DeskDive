@@ -25,6 +25,10 @@
 # These flags apply when the whisper server starts: run `stop`, then `start`.
 # `restart` reloads only the daemon.
 #
+# DESKDIVE_CLAUDE_COMPACT_WINDOW (default 200000 here) is the context size at
+# which Claude's conversation compacts itself; without it a conversation only
+# compacts near the model's full window.
+#
 # DESKDIVE_SAVE_CLIPS=<dir> saves each utterance the daemon cut as a WAV file
 # with its transcript next to it (off by default; for tuning only).
 set -euo pipefail
@@ -70,6 +74,7 @@ case "${1:-start}" in
       # log (~/.config/deskdive/run/daemon.log), with every speech segment, every
       # dropped transcript and the cause of every stop. Override with DESKDIVE_LOG.
       RUST_LOG="${DESKDIVE_LOG:-warn,deskdive::control::owner=info,deskdive::control::owner::dialogue=debug,deskdive::models::brain::claude_agent=info,deskdive::desktop::macos::monitor=info,deskdive::models::speech=info}" \
+        DESKDIVE_CLAUDE_COMPACT_WINDOW="${DESKDIVE_CLAUDE_COMPACT_WINDOW:-200000}" \
         "$deskdive" daemon start
     fi
     ;;
