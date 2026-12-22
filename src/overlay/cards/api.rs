@@ -14,7 +14,9 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Anchor, CardError, CardKind, CardSpec, Content, OpenPrompt, Placement, render};
+use super::{
+    Anchor, CardError, CardKind, CardSpec, Content, MAX_CARDS, OpenPrompt, Placement, render,
+};
 use crate::desktop::{NormPoint, Rect};
 
 /// The tool name. `clear` already belongs to drawings.
@@ -181,10 +183,16 @@ pub mod result {
 }
 
 /// The next user turn when a prompt is answered without a held call, e.g.
-/// `B) Opus`. Claude sees its own question just above in the conversation.
+/// `B) Opus (answer to: Which model?)`. Claude usually sees its question
+/// just above; the question rides along for a conversation that was
+/// compacted or restarted after a long quiet spell.
 pub fn answer_turn(prompt: &OpenPrompt, index: usize) -> Option<String> {
     let option = prompt.options.get(index)?;
-    Some(format!("{}) {option}", render::LETTERS.get(index)?))
+    Some(format!(
+        "{}) {option} (answer to: {})",
+        render::LETTERS.get(index)?,
+        prompt.question.trim()
+    ))
 }
 
 /// How long a prompt stays open for an answer without the wake word.
@@ -231,12 +239,27 @@ fn option_line(line: &str) -> Option<(usize, String)> {
     (!text.is_empty()).then(|| (index, text.to_owned()))
 }
 
+/// A reply that only says the task is done. The screen already shows that,
+/// so it gets no card: the system lines ask for exactly "Done." then.
+pub fn acknowledgment(text: &str) -> bool {
+    let word = text
+        .trim()
+        .trim_end_matches(['.', '!', '。', '！'])
+        .trim()
+        .to_lowercase();
+    matches!(
+        word.as_str(),
+        "done" | "all done" | "בוצע" | "סיימתי" | "הושלם" | "готово" | "完成"
+    )
+}
+
 /// Split a final reply into a message, or a question with lettered options
 /// at its end. Options must run A, B, C… from the first, two to six of them,
-/// with nothing after them, and the text before must ask something.
+/// with nothing after them, and the text before must ask something. None
+/// for nothing to show: empty text, or only "Done.".
 pub fn parse_reply(text: &str) -> Option<Reply> {
     let text = text.trim();
-    if text.is_empty() {
+    if text.is_empty() || acknowledgment(text) {
         return None;
     }
     let lines: Vec<&str> = text.lines().collect();
@@ -277,25 +300,109 @@ pub fn parse_reply(text: &str) -> Option<Reply> {
 }
 
 impl Reply {
-    /// The cards to show for this reply, in order.
+    /// The cards to show for this reply, in order: never more than fit
+    /// at once ([`MAX_CARDS`]).
     pub fn specs(self) -> Vec<CardSpec> {
         match self {
-            Reply::Message(text) => vec![CardSpec::message(text)],
+            Reply::Message(text) => pieces(&text, MAX_CARDS)
+                .into_iter()
+                .map(CardSpec::message)
+                .collect(),
             Reply::Prompt {
                 lead,
                 question,
                 options,
             } => lead
-                .map(CardSpec::message)
+                .map(|lead| pieces(&lead, MAX_CARDS - 1))
+                .unwrap_or_default()
                 .into_iter()
+                .map(CardSpec::message)
                 .chain([CardSpec::prompt(question, options)])
                 .collect(),
         }
     }
 }
 
-/// Lines for the system prompt, always loaded. The skill holds the rest.
-pub const SYSTEM_LINES: &str = "Your final reply appears as an on-screen card: one short sentence, at most 20 words, plain text, the user's language, unless asked for more. To offer a choice, end the reply with the question and lines A) … B) …; the pick comes back as the next message.";
+/// The most text one reading card is given. A reading card holds more
+/// (`render::READING_MAX`); the margin keeps narrow scripts and long words
+/// from reaching its line cap.
+pub const READING_CHUNK: usize = 600;
+
+/// Text for message cards. A glance (`render::BODY_MAX`) is one card. A
+/// longer, detailed answer is split into reading cards at paragraph, then
+/// sentence, then word boundaries. With more than `room` pieces, the last
+/// card shown ends in "…", so a cut is never silent.
+pub fn pieces(text: &str, room: usize) -> Vec<String> {
+    let text = text.trim();
+    let count = |s: &str| s.chars().count();
+    if count(text) <= render::BODY_MAX || room == 0 {
+        return vec![text.to_owned()];
+    }
+    // Units with the separator that joins them to the one before.
+    let mut units: Vec<(&str, &str)> = Vec::new();
+    for paragraph in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let mut sep = "\n";
+        for sentence in sentences(paragraph) {
+            if count(sentence) <= READING_CHUNK {
+                units.push((sep, sentence));
+            } else {
+                for word in sentence.split_whitespace() {
+                    units.push((sep, word));
+                    sep = " ";
+                }
+            }
+            sep = " ";
+        }
+    }
+    let mut chunks: Vec<String> = Vec::new();
+    for (sep, unit) in units {
+        match chunks.last_mut() {
+            Some(chunk) if count(chunk) + sep.len() + count(unit) <= READING_CHUNK => {
+                chunk.push_str(sep);
+                chunk.push_str(unit);
+            }
+            _ => chunks.push(unit.to_owned()),
+        }
+    }
+    if chunks.len() > room {
+        chunks.truncate(room);
+        let last = chunks.last_mut().expect("room > 0");
+        last.push_str(" …");
+    }
+    chunks
+}
+
+/// Sentences with their closing punctuation, split after ". ", "? ", "! "
+/// and their full-width forms.
+fn sentences(paragraph: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut chars = paragraph.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        let end = i + c.len_utf8();
+        let closes = matches!(c, '.' | '?' | '!' | '。' | '？' | '！');
+        if closes && chars.peek().is_none_or(|(_, next)| next.is_whitespace()) {
+            out.push(paragraph[start..end].trim());
+            start = end;
+        }
+    }
+    if !paragraph[start..].trim().is_empty() {
+        out.push(paragraph[start..].trim());
+    }
+    out.retain(|s| !s.is_empty());
+    out
+}
+
+/// Lines for the system prompt, always loaded: the reply rules every turn
+/// needs. The skill holds the card tool's details.
+pub const SYSTEM_LINES: &str = "\
+- Your final reply shows on screen as a card: one plain sentence of at most \
+20 words, in the user's language, giving the outcome or what you need. No \
+narration, no restating the request. Longer only when the user asks for \
+detail. If the screen already shows the result, reply just \"Done.\" (no card).
+- To offer a choice, end with the question, then lines A) … B) …; the pick \
+comes back as the next message. To ask mid-task or keep a card up while \
+working, read the on-screen skill and use the card tool.";
 
 /// Characters of the minified declaration, for token estimates.
 pub fn declaration_chars() -> usize {
@@ -395,9 +502,65 @@ mod tests {
     }
 
     #[test]
+    fn only_done_shows_nothing() {
+        for text in ["Done.", "done", "Done!", "All done.", "בוצע.", "סיימתי"] {
+            assert_eq!(parse_reply(text), None, "{text:?}");
+        }
+        for text in [
+            "Done. The file is in Downloads.",
+            "Not done: the Save button is greyed out.",
+        ] {
+            assert!(
+                matches!(parse_reply(text), Some(Reply::Message(_))),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_detailed_answer_is_split_into_reading_cards_never_cut_silently() {
+        // A glance is one card, as written.
+        assert_eq!(pieces("Saved to Downloads.", 5), vec!["Saved to Downloads."]);
+        let sentence = "The March invoice is the one Acme disputed, so I left it as a draft. ";
+        // Two paragraphs, together longer than a reading card.
+        let first = sentence.repeat(6);
+        let second = sentence.repeat(4);
+        let text = format!("{}\n{}", first.trim(), second.trim());
+        let cards = pieces(&text, 5);
+        assert!(cards.len() >= 2, "{cards:?}");
+        for card in &cards {
+            assert!(card.chars().count() <= READING_CHUNK, "{}", card.len());
+            assert!(!card.ends_with('…'));
+            // Every card ends at a sentence.
+            assert!(card.trim_end().ends_with('.'), "{card:?}");
+        }
+        // Nothing lost: the words come back in order.
+        let words = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(words(&cards.join(" ")), words(&text));
+        // One endless sentence still splits, at words.
+        let endless = "word ".repeat(400);
+        let cards = pieces(&endless, 5);
+        assert!(cards.iter().all(|c| c.chars().count() <= READING_CHUNK + 2));
+        assert_eq!(words(&cards.join(" ")), words(&endless));
+        // More than fits on screen: the last card says it was cut.
+        let cards = pieces(&sentence.repeat(60), 3);
+        assert_eq!(cards.len(), 3);
+        assert!(cards[2].ends_with(" …"));
+        // A prompt keeps one slot for itself.
+        let reply = Reply::Prompt {
+            lead: Some(sentence.repeat(60)),
+            question: "Send it?".into(),
+            options: vec!["Yes".into(), "No".into()],
+        };
+        let specs = reply.specs();
+        assert_eq!(specs.len(), MAX_CARDS);
+        assert!(matches!(specs.last().unwrap().content, Content::Prompt { .. }));
+    }
+
+    #[test]
     fn anything_else_stays_a_message() {
         for text in [
-            "Done.",
+            "Done, and the file is in Downloads.",
             "A) first\nB) second",              // no question
             "Which one?\nA) Work\nC) Personal", // skips B
             "Which one?\nA) Work",              // one option
@@ -419,7 +582,10 @@ mod tests {
             question: "Which model?".into(),
             options: vec!["Haiku".into(), "Opus".into()],
         };
-        assert_eq!(answer_turn(&prompt, 1).as_deref(), Some("B) Opus"));
+        assert_eq!(
+            answer_turn(&prompt, 1).as_deref(),
+            Some("B) Opus (answer to: Which model?)")
+        );
         assert_eq!(answer_turn(&prompt, 2), None);
         assert_eq!(
             result::answered('B', "Opus").to_string(),
@@ -439,7 +605,10 @@ mod tests {
             SYSTEM_LINES.len() / 4
         );
         assert!(chars < 1300, "{chars}");
-        assert!(SYSTEM_LINES.split_whitespace().count() <= 60);
+        assert!(SYSTEM_LINES.split_whitespace().count() <= 100);
+        // The convention the owner relies on to show no card.
+        assert!(SYSTEM_LINES.contains("\"Done.\""));
+        assert!(acknowledgment("Done."));
     }
 
     const SKILL: &str =

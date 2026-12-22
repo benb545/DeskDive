@@ -179,7 +179,10 @@ fn shown(frames: &[CardFrame]) -> Vec<Shown> {
 pub struct CardHost<S> {
     pub(super) deck: Deck,
     pub(super) surfaces: S,
-    hidden: bool,
+    /// Captures under way that want the cards hidden; they can overlap.
+    hides: u32,
+    /// The platform was told to hide: something was on screen at the first.
+    surfaces_hidden: bool,
     shown: Vec<Shown>,
     next_frame: Instant,
     events: broadcast::Sender<CardEvent>,
@@ -211,7 +214,8 @@ impl<S: CardSurfaces> CardHost<S> {
         Self {
             deck,
             surfaces,
-            hidden: false,
+            hides: 0,
+            surfaces_hidden: false,
             shown: Vec::new(),
             next_frame: now,
             events,
@@ -256,24 +260,42 @@ impl<S: CardSurfaces> CardHost<S> {
             Msg::Input(CardInput::Release(x, y)) => {
                 self.deck.release((x, y), now);
             }
-            Msg::Hide(hidden, done) => {
-                let result = self.surfaces.set_hidden(hidden);
-                if result.is_ok() {
-                    self.hidden = hidden;
-                    if !hidden {
-                        // Show the current state at once, not the stale one.
-                        self.shown.clear();
-                    }
-                }
-                let _ = done.send(result);
+            Msg::Hide(hide, done) => {
+                let _ = done.send(self.hide(hide));
             }
         }
+    }
+
+    /// One capture starts (`true`) or ends. With no card on screen at the
+    /// start there is nothing to hide and the platform is not called, so a
+    /// capture with no cards up costs nothing.
+    fn hide(&mut self, hide: bool) -> Result<(), CardError> {
+        if hide {
+            if self.hides == 0 && !self.shown.is_empty() {
+                self.surfaces.set_hidden(true)?;
+                self.surfaces_hidden = true;
+            }
+            self.hides += 1;
+        } else {
+            self.hides = self.hides.saturating_sub(1);
+            if self.hides == 0 && self.surfaces_hidden {
+                self.surfaces.set_hidden(false)?;
+                self.surfaces_hidden = false;
+                // Show the current state at once, not the stale one.
+                self.shown.clear();
+            }
+        }
+        Ok(())
+    }
+
+    fn hidden(&self) -> bool {
+        self.hides > 0
     }
 
     /// Advance the deck and show its new state when it changed.
     pub(super) fn step(&mut self, now: Instant) -> Result<(), CardError> {
         self.deck.tick(now);
-        if self.deck.wants_pointer() && !self.hidden {
+        if self.deck.wants_pointer() && !self.hidden() {
             let at = self.surfaces.pointer();
             self.deck.pointer(at, now);
             self.hovering = true;
@@ -286,7 +308,7 @@ impl<S: CardSurfaces> CardHost<S> {
             self.next_frame = now + timing::FRAME;
         }
         self.publish();
-        if self.hidden {
+        if self.hidden() {
             return Ok(());
         }
         let frames = self.deck.frames(now);
@@ -318,10 +340,10 @@ impl<S: CardSurfaces> CardHost<S> {
             let d = at.saturating_duration_since(now);
             wait = Some(wait.map_or(d, |w| w.min(d)));
         };
-        if self.deck.animating(now) && !self.hidden {
+        if self.deck.animating(now) && !self.hidden() {
             until(self.next_frame.max(now));
         }
-        if self.deck.wants_pointer() && !self.hidden {
+        if self.deck.wants_pointer() && !self.hidden() {
             until(now + timing::POINTER_POLL);
         }
         if let Some(at) = self.deck.deadline() {

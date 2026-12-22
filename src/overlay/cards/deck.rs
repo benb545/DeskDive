@@ -320,10 +320,13 @@ impl Deck {
 
     /// Every card leaves, newest first, a beat apart.
     pub fn clear(&mut self, reason: CloseReason, now: Instant) {
+        // A prompt showing the option just chosen keeps it for its hold and
+        // then leaves as answered: the answer is often what starts the
+        // command that clears.
         let mut keys: Vec<u64> = self
             .cards
             .iter()
-            .filter(|c| c.live())
+            .filter(|c| c.live() && !matches!(c.state, State::Choosing { .. }))
             .map(|c| c.key)
             .collect();
         keys.reverse();
