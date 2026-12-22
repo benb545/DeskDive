@@ -20,12 +20,14 @@ pub(super) mod authority;
 mod compaction;
 mod dialogue;
 use dialogue::{Destination, Dialogue, Microphone, ToolCall, TurnWork, next_work};
+mod early;
 mod feedback;
 pub(super) mod session;
 use feedback::ActionFeedback;
 use session::Step;
 pub(super) mod review;
 use review::Pending;
+mod timeline;
 
 const MAX_AUDIO_CHUNKS: usize = 512;
 const MAX_AUDIO_SAMPLES: usize = 24_000 * 60;
@@ -151,6 +153,8 @@ pub(super) struct Owner {
     last_usage: crate::models::brain::Usage,
     active_step: Option<Step>,
     compaction: Option<compaction::Compacting>,
+    /// Fork: `[control.early_start]` and the voice command timeline.
+    early: early::Early,
 }
 
 impl Owner {
@@ -262,6 +266,7 @@ impl Owner {
             last_usage: crate::models::brain::Usage::default(),
             active_step: None,
             compaction: None,
+            early: early::Early::default(),
         }
     }
 
@@ -714,6 +719,11 @@ impl Owner {
             && self.status.state == Running
         {
             tracing::info!(dx, dy, "Physical pointer motion while running");
+        }
+        // Fork: a click, a key or a scroll may change the screen, so a
+        // screenshot taken early no longer shows it.
+        if !matches!(event.kind, InputKind::Motion { .. }) {
+            self.early_acted();
         }
         let input = match &event.kind {
             InputKind::Motion { .. } => "pointer motion",
@@ -1402,6 +1412,10 @@ impl Owner {
         }
         let entering = self.status.state != Running;
         self.status.state = Running;
+        if gate::acts_on_desktop(&update) {
+            self.early.timeline.action();
+            self.early_acted();
+        }
         if let Some(changes) = canvas::changes(&update) {
             self.annotate(reply, changes, None);
             return;

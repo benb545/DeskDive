@@ -69,7 +69,7 @@ const GREETINGS: [&str; 7] = ["hey", "hi", "hay", "היי", "הי", "האי", "�
 fn by_sound<'a>(words: &[String], text: &'a str) -> Option<&'a str> {
     let names: Vec<Name> = words
         .iter()
-        .filter_map(|w| w.split(other).filter(|t| !t.is_empty()).next_back())
+        .filter_map(|w| w.split(other).rfind(|t| !t.is_empty()))
         .filter_map(Name::new)
         .collect();
     let greetings: Vec<String> = words

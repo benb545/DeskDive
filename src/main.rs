@@ -38,6 +38,8 @@ mod doctor;
 #[cfg(target_os = "linux")]
 mod headless;
 mod interactive;
+mod log_clock;
+use log_clock::LocalClock;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -1213,7 +1215,7 @@ fn dispatch(mut cli: Cli) -> Result<(), Error> {
             tracing_subscriber::fmt::layer()
                 .with_writer(std::io::stderr)
                 .with_ansi(false)
-                .without_time()
+                .with_timer(LocalClock)
                 .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
                     meta.target().starts_with("deskdive")
                 })),

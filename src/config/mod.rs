@@ -215,6 +215,38 @@ pub struct ControlSettings {
     /// to detect speech with a neural voice detector instead.
     #[serde(default, skip_serializing_if = "SpeechSensitivity::is_standard")]
     pub speech_sensitivity: SpeechSensitivity,
+    /// Fork: start work on a spoken command before the utterance has ended.
+    #[serde(default, skip_serializing_if = "EarlyStartSettings::is_off")]
+    pub early_start: EarlyStartSettings,
+}
+
+/// Fork: `[control.early_start]`. Off by default.
+///
+/// `prepare` changes nothing the user sees: it records a timeline line per
+/// voice command, takes the screenshot as soon as an interim transcript is
+/// addressed, and starts the brain's process at the wake word.
+/// `speculate` also starts the brain's turn on an addressed interim
+/// transcript; every desktop action it asks for waits for the final
+/// transcript, which either confirms it or supersedes it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EarlyStartSettings {
+    pub mode: EarlyStartMode,
+}
+
+impl EarlyStartSettings {
+    pub fn is_off(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EarlyStartMode {
+    #[default]
+    Off,
+    Prepare,
+    Speculate,
 }
 
 /// Fork: `high` suits a quiet room where normal-volume speech was missed:
@@ -260,6 +292,7 @@ impl Default for ControlSettings {
             x11_repeat_key_gap_ms: None,
             speech_eot: None,
             speech_sensitivity: SpeechSensitivity::Standard,
+            early_start: EarlyStartSettings::default(),
         }
     }
 }

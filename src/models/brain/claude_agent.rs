@@ -1100,6 +1100,46 @@ impl Brain for ClaudeAgent {
         self.settings.usage.snapshot()
     }
 
+    /// Starts the session's sidecar when none runs, so the first command of a
+    /// conversation does not wait for Node and the SDK to start.
+    fn prewarm(&self, ctx: Ctx) -> futures::future::BoxFuture<'static, ()> {
+        let agent = self.clone();
+        Box::pin(async move {
+            let shared = agent
+                .sessions
+                .lock()
+                .await
+                .entry(ctx.session_id.clone())
+                .or_default()
+                .clone();
+            // A stream follows the conversation: its process is already running.
+            let Ok(mut session) = shared.try_lock() else {
+                return;
+            };
+            if session.expired(agent.settings.idle_limit) {
+                session.end_conversation();
+            }
+            if session.sidecar.is_some() {
+                return;
+            }
+            let started = async {
+                session.epoch.initial(&ctx).await?;
+                let mode = session.epoch.mode();
+                agent.sidecar(&mut session, mode).await.map(|_| ())
+            };
+            match started.await {
+                Ok(()) => {
+                    tracing::info!("Claude agent started early, at the wake word");
+                    // Unused, it ends after the quiet spell like any other.
+                    session.active_at = Some(Instant::now());
+                    drop(session);
+                    agent.expire_later(&shared);
+                }
+                Err(error) => tracing::debug!(%error, "Claude agent could not start early"),
+            }
+        })
+    }
+
     fn open(&self, ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
         let agent = self.clone();
         output(ctx.clone(), move |events| async move {
@@ -1323,6 +1363,28 @@ done
         assert!(said(&command(&agent, 1, "draw a circle").await.unwrap(), "done"));
         assert!(said(&command(&agent, 2, "great, delete it").await.unwrap(), "done"));
         assert!(said(&command(&agent, 3, "and again").await.unwrap(), "done"));
+        assert_eq!(spawns(dir.path()), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_prewarmed_sidecar_serves_the_first_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = fake(dir.path(), SIDECAR_PROTOCOL);
+        agent.prewarm(ctx(1)).await;
+        agent.prewarm(ctx(1)).await;
+        let init = dir.path().join("agent.sh.init");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !std::fs::read_to_string(&init).is_ok_and(|line| line.contains("\"type\":\"init\"")) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the sidecar started before any command");
+        assert_eq!(spawns(dir.path()), 1);
+        assert!(said(&command(&agent, 1, "draw a circle").await.unwrap(), "done"));
+        agent.prewarm(ctx(2)).await;
+        assert!(said(&command(&agent, 2, "and again").await.unwrap(), "done"));
         assert_eq!(spawns(dir.path()), 1);
     }
 

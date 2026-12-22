@@ -365,6 +365,10 @@ impl Brain for RoutedBrain {
         self.client.usage()
     }
 
+    fn prewarm(&self, ctx: Ctx) -> BoxFuture<'static, ()> {
+        self.client.prewarm(ctx)
+    }
+
     fn open(&self, ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
         self.client.open(ctx, input)
     }

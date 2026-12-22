@@ -111,6 +111,8 @@ pub(super) struct CapturePolicy {
     check: Option<TurnCheck>,
     // When wake is required, only a verified local recognizer can take PCM.
     local_only: Option<Input<Pcm>>,
+    /// Fork: the owner's timeline marks.
+    clock: Option<SpeechClock>,
 }
 
 tokio::task_local! {
@@ -123,7 +125,19 @@ pub fn open_controlled(
     pcm: Input<Pcm>,
     config: &crate::control::ControlConfig,
 ) -> Output<SpeechEvent> {
-    open_with_turncheck(speech, ctx, pcm, config, None)
+    open_policy(speech, ctx, pcm, config, None, None)
+}
+
+/// Fork: like `open_controlled`, and the clock learns when voice began and
+/// ended, as the neural detector heard it.
+pub fn open_clocked(
+    speech: &dyn Speech,
+    ctx: Ctx,
+    pcm: Input<Pcm>,
+    config: &crate::control::ControlConfig,
+    clock: SpeechClock,
+) -> Output<SpeechEvent> {
+    open_policy(speech, ctx, pcm, config, None, Some(clock))
 }
 
 /// A local end-of-turn check may extend a pause, never shorten it.
@@ -133,6 +147,52 @@ pub fn open_with_turncheck(
     pcm: Input<Pcm>,
     config: &crate::control::ControlConfig,
     check: Option<TurnCheck>,
+) -> Output<SpeechEvent> {
+    open_policy(speech, ctx, pcm, config, check, None)
+}
+
+/// Fork: when the open utterance's voice began and when the last committed
+/// one's voice ended, for the owner's timeline. Only the neural detector
+/// keeps it. Its onset lags the first sound by the detector's 70-160 ms and
+/// its end follows the last sound by its hangover, about 350 ms.
+#[derive(Clone, Default)]
+pub struct SpeechClock(Arc<std::sync::Mutex<SpeechMarks>>);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpeechMarks {
+    pub onset: Option<tokio::time::Instant>,
+    pub voice_end: Option<tokio::time::Instant>,
+}
+
+impl SpeechClock {
+    pub fn marks(&self) -> SpeechMarks {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn update(&self, change: impl FnOnce(&mut SpeechMarks)) {
+        change(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    /// Voice began `ago` before now.
+    pub(super) fn began(&self, ago: std::time::Duration) {
+        let at = tokio::time::Instant::now().checked_sub(ago);
+        self.update(|marks| marks.onset = at);
+    }
+
+    /// The committed utterance's voice ended `ago` before now.
+    pub(super) fn ended(&self, ago: std::time::Duration) {
+        let at = tokio::time::Instant::now().checked_sub(ago);
+        self.update(|marks| marks.voice_end = at);
+    }
+}
+
+fn open_policy(
+    speech: &dyn Speech,
+    ctx: Ctx,
+    pcm: Input<Pcm>,
+    config: &crate::control::ControlConfig,
+    check: Option<TurnCheck>,
+    clock: Option<SpeechClock>,
 ) -> Output<SpeechEvent> {
     let (pcm, local_only) = if config.wake_enabled {
         (stream::pending().boxed(), Some(pcm))
@@ -149,6 +209,7 @@ pub fn open_with_turncheck(
         check,
         eot: None,
         local_only,
+        clock,
     };
     POLICY.sync_scope(std::cell::RefCell::new(Some(policy)), || {
         speech.open(ctx, pcm)
