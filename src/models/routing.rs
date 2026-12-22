@@ -369,6 +369,10 @@ impl Brain for RoutedBrain {
         self.client.prewarm(ctx)
     }
 
+    fn supports_steer(&self) -> bool {
+        self.client.supports_steer()
+    }
+
     fn open(&self, ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
         self.client.open(ctx, input)
     }

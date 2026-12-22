@@ -440,7 +440,24 @@ impl Dialogue {
         !self.eof && !self.input.is_closed()
     }
 
-    fn enqueue(&mut self, input: BrainInput, latest: Option<&Observation>, revision: u64) {
+    /// Fork: the stream still runs its turn (early start).
+    pub(super) fn live(&self) -> bool {
+        self.connected() && !self.dormant
+    }
+
+    /// Fork: the brain ended the turn and the owner has not finished it yet.
+    pub(super) fn finished(&self) -> bool {
+        self.finishing > 0
+    }
+
+    /// Fork: held steps of a speculative turn, run first and in their order.
+    pub(super) fn release(&mut self, steps: Vec<BrainStep>) {
+        for step in steps.into_iter().rev() {
+            self.deferred.push_front(step);
+        }
+    }
+
+    pub(super) fn enqueue(&mut self, input: BrainInput, latest: Option<&Observation>, revision: u64) {
         self.pending_feedback.push_back(input);
         if let Some(observation) = latest {
             self.frames.offer(observation, revision);
@@ -552,6 +569,16 @@ impl<'a> RememberIntent<'a> {
 
 fn addressed<'a>(config: &ControlConfig, text: &'a str) -> Option<&'a str> {
     crate::control::wake::addressed(config, text)
+}
+
+/// Fork: a spoken stop or cancel, which never starts or steers a turn.
+fn stop_word(command: &str) -> bool {
+    let word = command.trim().trim_end_matches(['.', '!', '。', '！']).to_lowercase();
+    matches!(
+        word.as_str(),
+        "stop" | "emergency stop" | "停止" | "停" | "стоп" | "остановись" | "экстренная остановка"
+            | "cancel" | "取消" | "отмена" | "отмени" | "отменить"
+    )
 }
 
 #[cfg(test)]
@@ -1153,6 +1180,11 @@ impl Owner {
     }
 
     pub(super) async fn brain_event(&mut self, step: Result<BrainStep, String>) {
+        if self.early_speculating() && !matches!(step, Ok(BrainStep::Event(..))) {
+            // Fork: a speculative turn that fails or is cancelled ends unseen.
+            self.early_abandon("the turn failed or was cancelled");
+            return;
+        }
         let (event, origin) = match step {
             Ok(BrainStep::Cancelled) => {
                 self.record_outcome(CommandOutcome::Cancelled);
@@ -1168,7 +1200,7 @@ impl Owner {
                 return;
             }
             Ok(BrainStep::Event(event, origin)) => (event, origin),
-            Ok(BrainStep::Reject(envelope, origin)) => {
+            Ok(BrainStep::Reject(envelope, origin)) if !self.early_speculating() => {
                 self.respond(
                     Destination {
                         tool: Some(envelope.command_id),
@@ -1178,10 +1210,14 @@ impl Owner {
                 );
                 return;
             }
+            Ok(BrainStep::Reject(..)) => return,
             Err(error) => {
                 self.brain_error(error).await;
                 return;
             }
+        };
+        let Some(event) = self.early_hold(event, &origin) else {
+            return;
         };
         if matches!(event, BrainEvent::Update { ref update, .. }
             if !matches!(update, Update::Cancelled(_) | Update::Ready(Action::Stop)))
@@ -1435,6 +1471,10 @@ impl Owner {
     }
 
     pub(super) async fn finish_if_idle(&mut self) -> bool {
+        // Fork: a speculative turn waits for the final transcript.
+        if self.early_speculating() {
+            return false;
+        }
         if let Some(brain) = &self.dialogue
             && !brain.dormant
         {
@@ -1605,8 +1645,24 @@ impl Owner {
                     || self.status.state == Reviewing
                     || (self.voice_grant.is_none() && self.authority.current_owner().is_some())
                 {
+                    self.early_abandon("the final words are not a command");
                     self.early.timeline.dropped();
                     return;
+                }
+                if self.early_speculating() {
+                    let usual = self.status.state == Running
+                        || self.job.is_some()
+                        || stop_word(&text)
+                        || (self.desktop.capabilities().capture && instant::parse(&text).is_some());
+                    if !usual && self.early_commit(&text).await {
+                        self.speech
+                            .as_mut()
+                            .unwrap()
+                            .recent
+                            .append(format!("user: {text}"));
+                        return;
+                    }
+                    self.early_abandon("the final words run as a command of their own");
                 }
                 self.speech
                     .as_mut()
@@ -1685,10 +1741,19 @@ impl Owner {
                     None => "",
                 }
                 .to_owned();
-                self.partial(command);
                 if !text.trim().is_empty() {
                     self.early_interim(heard);
                 }
+                if heard
+                    && RememberIntent::parse(&command).is_none()
+                    && dictation(&command).is_none()
+                    && !super::compaction::compact_request(&command)
+                    && !stop_word(&command)
+                    && instant::parse(&command).is_none()
+                {
+                    self.early_speculate(&command);
+                }
+                self.partial(command);
                 return;
             }
             Some(Ok(SpeechEvent::Final(text))) => {
@@ -1754,6 +1819,8 @@ impl Owner {
                 return;
             }
             Some(Ok(SpeechEvent::SpeechEnded)) => {
+                // Fork: the utterance ended without a command for the interim words.
+                self.early_abandon("the utterance ended without a command");
                 let mic = self.speech.as_mut().unwrap();
                 mic.started_in = None;
                 mic.check = None;

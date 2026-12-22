@@ -55,7 +55,9 @@ const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 /// next one. `DESKDIVE_CLAUDE_IDLE_MINUTES` overrides it; 0 never expires.
 pub(crate) const CONVERSATION_IDLE_LIMIT: Duration = Duration::from_secs(10 * 60);
 /// The version of the sidecar protocol in `sidecar/claude/agent.mjs`.
-const SIDECAR_PROTOCOL: u64 = 2;
+const SIDECAR_PROTOCOL: u64 = 3;
+/// A call Claude made before it read the words the owner steered with.
+const NOT_RUN: &str = "Not run: you planned this before the user finished speaking. Read their final words and do it again if it is still needed.";
 const OUTDATED_SIDECAR: &str = "The Claude agent sidecar is out of date. Run scripts/install-claude-agent.sh again.";
 
 const SYSTEM: &str = "\
@@ -346,6 +348,9 @@ struct Session {
     active_at: Option<Instant>,
     /// Turns in a row that failed.
     failures: u32,
+    /// Fork: words steered into the running turn that Claude has not read
+    /// yet. Its calls until then were planned without them.
+    steering: bool,
 }
 
 impl Session {
@@ -370,6 +375,7 @@ impl Session {
         self.last.clear();
         self.active_at = None;
         self.failures = 0;
+        self.steering = false;
     }
 }
 
@@ -653,6 +659,7 @@ impl ClaudeAgent {
             session.last.clear();
             session.epoch.abort_staged();
         }
+        session.steering = false;
     }
 
     /// Ends the conversation after the idle limit if nothing else did. The next
@@ -824,6 +831,22 @@ impl ClaudeAgent {
                     "Transcribe audio before sending it to the Claude agent".into(),
                 ));
             }
+            BrainInput::Steer(text) => {
+                let Some(sidecar) = session.sidecar.as_mut() else {
+                    return Err(ModelError::Unavailable("Claude agent stopped".into()));
+                };
+                tracing::info!(%text, "Claude steered");
+                sidecar.send(json!({"type":"steer","text":text})).await?;
+                session.steering = true;
+                session.busy = true;
+                session.active_at = Some(Instant::now());
+                if let Some(user) = &mut session.user {
+                    user.push('\n');
+                    user.push_str(&text);
+                } else {
+                    session.user = Some(text);
+                }
+            }
         }
         Ok(())
     }
@@ -931,6 +954,18 @@ impl ClaudeAgent {
                 let name = line["name"].as_str().ok_or_else(invalid)?.to_owned();
                 let args = line["args"].clone();
                 tracing::info!(%id, %name, %args, "Claude step");
+                if !stale && session.steering {
+                    // Sent before the sidecar had the steered words; it answers
+                    // later calls like this itself.
+                    tracing::info!(%id, %name, "Claude step not run: planned before the final words");
+                    let feedback = json!({"status":"not_run","reason":NOT_RUN});
+                    if let Some(sidecar) = session.sidecar.as_mut() {
+                        sidecar
+                            .send(json!({"type":"tool_result","id":id,"result":feedback,"is_error":true}))
+                            .await?;
+                    }
+                    return Ok(());
+                }
                 let checked = if stale {
                     Err(ModelError::Cancelled.into())
                 } else if !tool_allowed(&name, session.epoch.mode(), self.settings.blocks) {
@@ -963,11 +998,25 @@ impl ClaudeAgent {
                 session.interrupts = session.interrupts.saturating_sub(1);
                 tracing::debug!("Claude agent confirmed the interrupt");
             }
+            Some("steered") => {
+                if !stale {
+                    session.steering = false;
+                    tracing::info!("Claude read the steered words");
+                }
+            }
             Some("turn_end") => {
                 self.record_usage(&line);
                 if stale {
                     // It ended before the interrupt arrived. The answer to the
                     // interrupt still follows.
+                    return Ok(());
+                }
+                if session.steering || line["continues"] == true {
+                    // The steered words run next, as part of this turn.
+                    tracing::info!(
+                        cost_usd = line["cost_usd"].as_f64().unwrap_or_default(),
+                        "Claude turn continues with the steered words"
+                    );
                     return Ok(());
                 }
                 tracing::info!(
@@ -1108,6 +1157,10 @@ impl Brain for ClaudeAgent {
 
     /// Starts the session's sidecar when none runs, so the first command of a
     /// conversation does not wait for Node and the SDK to start.
+    fn supports_steer(&self) -> bool {
+        true
+    }
+
     fn prewarm(&self, ctx: Ctx) -> futures::future::BoxFuture<'static, ()> {
         let agent = self.clone();
         Box::pin(async move {
@@ -1272,6 +1325,7 @@ while IFS= read -r line; do
         printf '%s\n' '{"type":"ready","protocol":PROTOCOL,"model":"fake","session":"conversation-1"}'
       fi
       case "$line" in
+        *race*) mode=race; printf '%s\n' '{"type":"tool_call","id":"call_1","name":"wait","args":{"ms":10}}' ;;
         *slow*) ;;
         *fail*) printf '%s\n' '{"type":"turn_end","ok":false,"cost_usd":0,"usage":null,"error":"error_during_execution"}' ;;
         *long*) printf '%s\n' \
@@ -1286,6 +1340,22 @@ while IFS= read -r line; do
     *'"type":"interrupt"'*) echo interrupt >> "$0.interrupts"; printf '%s\n' \
       '{"type":"text","text":"stale"}' \
       '{"type":"interrupted","cost_usd":null,"usage":null}' ;;
+    *'"type":"steer"'*) printf '%s\n' "$line" >> "$0.steers"
+      if [ "$mode" = race ]; then
+        printf '%s\n' '{"type":"tool_call","id":"call_2","name":"wait","args":{"ms":10}}'
+      else printf '%s\n' \
+        '{"type":"text","text":"unread"}' \
+        '{"type":"turn_end","ok":true,"cost_usd":0,"usage":null,"error":null,"continues":true}' \
+        '{"type":"steered"}' \
+        '{"type":"text","text":"steered"}' \
+        '{"type":"turn_end","ok":true,"cost_usd":0,"usage":null,"error":null}'
+      fi ;;
+    *'"type":"tool_result"'*) printf '%s\n' "$line" >> "$0.results"
+      case "$line" in
+        *call_2*) printf '%s\n' '{"type":"steered"}' ;;
+        *call_1*) printf '%s\n' '{"type":"text","text":"after"}' \
+          '{"type":"turn_end","ok":true,"cost_usd":0,"usage":null,"error":null}' ;;
+      esac ;;
     *'"type":"compact"'*) printf '%s\n' \
       '{"type":"compact_start","trigger":"manual"}' \
       '{"type":"compact_end","trigger":"manual","ok":true,"summary":"We drew a circle.","pre_tokens":900,"post_tokens":100,"error":null}' ;;
@@ -1359,6 +1429,72 @@ done
 
     fn said(events: &[BrainEvent], text: &str) -> bool {
         events.contains(&BrainEvent::TextDelta(text.into()))
+    }
+
+    async fn next(output: &mut Output<BrainEvent>) -> BrainEvent {
+        tokio::time::timeout(Duration::from_secs(10), output.next())
+            .await
+            .expect("the fake sidecar answers")
+            .expect("the stream goes on")
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn steered_words_continue_a_turn_that_ended_before_reading_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = fake(dir.path(), SIDECAR_PROTOCOL);
+        assert!(agent.supports_steer());
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        tx.unbounded_send(BrainInput::Text("slow".into())).unwrap();
+        let mut output = agent.open(ctx(1), rx.boxed());
+        tx.unbounded_send(BrainInput::Steer("(final) and save it".into())).unwrap();
+        // The turn_end that continues is not the end; text written before
+        // the words were read reaches the owner as any other text does.
+        let mut events = Vec::new();
+        loop {
+            let event = next(&mut output).await;
+            let finished = event == BrainEvent::Finished;
+            events.push(event);
+            if finished {
+                break;
+            }
+        }
+        assert_eq!(
+            events,
+            [BrainEvent::TextDelta("unread".into()), BrainEvent::TextDelta(" steered".into()), BrainEvent::Finished]
+        );
+        let steers = std::fs::read_to_string(dir.path().join("agent.sh.steers")).unwrap();
+        assert!(steers.contains(r#""text":"(final) and save it""#) && steers.contains(r#""type":"steer""#), "{steers}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_call_sent_before_the_sidecar_had_the_steered_words_is_not_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = fake(dir.path(), SIDECAR_PROTOCOL);
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        tx.unbounded_send(BrainInput::Text("race".into())).unwrap();
+        let mut output = agent.open(ctx(1), rx.boxed());
+        let BrainEvent::Update { envelope, .. } = next(&mut output).await else {
+            panic!("expected the first call");
+        };
+        assert_eq!(envelope.command_id, "call_1");
+        tx.unbounded_send(BrainInput::Steer("(final) more".into())).unwrap();
+        // call_2 crossed the steer: answered here, never reaching the owner.
+        // (The stream runs only while polled.)
+        if let Ok(event) = tokio::time::timeout(Duration::from_millis(500), output.next()).await {
+            panic!("the owner got {event:?}");
+        }
+        let answered = std::fs::read_to_string(dir.path().join("agent.sh.results")).unwrap();
+        assert!(answered.contains(r#""id":"call_2""#) && answered.contains("not_run"), "{answered}");
+        tx.unbounded_send(BrainInput::ToolResult {
+            command_id: "call_1".into(),
+            result: crate::control::ResultMsg::Failed("nothing".into()),
+        })
+        .unwrap();
+        assert_eq!(next(&mut output).await, BrainEvent::TextDelta("after".into()));
+        assert_eq!(next(&mut output).await, BrainEvent::Finished);
     }
 
     #[cfg(unix)]

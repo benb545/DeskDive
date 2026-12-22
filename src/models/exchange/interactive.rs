@@ -1023,6 +1023,11 @@ impl Session {
                     .await?;
                 self.done_while_pending = false;
             }
+            BrainInput::Steer(_) => {
+                return Err(ModelError::Protocol(
+                    "This brain takes no words in the middle of a turn".into(),
+                ));
+            }
         }
         self.awaiting_turn = true;
         Ok(())

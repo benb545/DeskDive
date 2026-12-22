@@ -565,6 +565,11 @@ impl<C: Codec> Brain for Client<C> {
                             "Transcribe audio before sending it to a chat model".into(),
                         ));
                     }
+                    BrainInput::Steer(_) => {
+                        return Err(ModelError::Protocol(
+                            "This brain takes no words in the middle of a turn".into(),
+                        ));
+                    }
                 };
                 let finished = std::mem::take(&mut after_finish);
                 if screen.is_none() || history.pending.len() > 1 || finished || (!C::CHAT && !idle)

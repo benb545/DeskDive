@@ -212,6 +212,7 @@ impl Owner {
     }
 
     pub(super) fn clear_turn(&mut self) {
+        self.early_clear();
         self.partial(String::new());
         self.repeats.reset();
         self.progress = gate::ProgressGuard::default();

@@ -324,6 +324,11 @@ impl Owner {
             tokio::select! {
                 biased;
                 _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
+                    if self.early_speculating() {
+                        // Fork: no final transcript came for the interim words.
+                        self.early_abandon("no final transcript in time");
+                        continue;
+                    }
                     self.pause_with_error(if has_pending {
                         "Confirmation expired. The action was cancelled.".into()
                     } else {
@@ -724,6 +729,8 @@ impl Owner {
         // screenshot taken early no longer shows it.
         if !matches!(event.kind, InputKind::Motion { .. }) {
             self.early_acted();
+            // The speculative turn planned on a screen that may be gone.
+            self.early_abandon("the user clicked, scrolled or pressed a key");
         }
         let input = match &event.kind {
             InputKind::Motion { .. } => "pointer motion",

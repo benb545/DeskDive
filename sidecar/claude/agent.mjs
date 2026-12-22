@@ -8,7 +8,7 @@
 // answers with the result and a fresh screenshot. One process is one
 // conversation: it lives across DeskDive's commands until DeskDive closes it.
 //
-// Protocol version 2.
+// Protocol version 3.
 //
 // DeskDive -> sidecar
 //   {"type":"init","model":"claude-haiku-5-5","effort":"low","system":"...","tools":[{name,description,parameters}],"compact_window":200000?}
@@ -24,6 +24,16 @@
 //   {"type":"compact","instructions":"..."?}
 //       Compact the conversation now. Always answered by "compact_start" and
 //       then "compact_end". Refused (ok false) while a turn is running.
+//   {"type":"steer","text":"..."}
+//       Words for the running turn (early start: the user's final words after
+//       Claude began on the interim ones). Held here, not in the SDK's queue,
+//       which an interrupt does not clear; Claude reads it together with the
+//       next tool result. A tool call Claude makes while it is held is
+//       answered as not run, without reaching DeskDive, since Claude planned
+//       it without these words. If the turn ends first, the words run as a
+//       continuation of it: that turn_end carries "continues":true and
+//       DeskDive keeps waiting. An interrupt drops it. With no turn running
+//       it starts one.
 //
 // sidecar -> DeskDive
 //   {"type":"ready","protocol":2,"model":"...","auth":"...","session":"..."}  once, when the conversation starts
@@ -31,6 +41,7 @@
 //   {"type":"tool_call","id":"call_1","name":"click","args":{...}}
 //   {"type":"turn_end","ok":true,"model":"...","cost_usd":0.001,"session_cost_usd":0.004,"usage":{...},"error":null}
 //   {"type":"interrupted","cost_usd":0.001|null,"usage":{...}|null}
+//   {"type":"steered"}  Claude has read the words of a "steer"
 //   {"type":"compact_start","trigger":"manual"|"auto"}
 //   {"type":"compact_end","trigger":"manual"|"auto","ok":true,"summary":"...","pre_tokens":N|null,
 //    "post_tokens":N|null,"duration_ms":N|null,"cost_usd":N|null,"usage":{...}|null,"error":null}
@@ -48,11 +59,14 @@ import { createInterface } from "node:readline";
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { randomUUID } from "node:crypto";
 import { query, tool, createSdkMcpServer } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 
 const SERVER = "desktop";
-const PROTOCOL = 2;
+const PROTOCOL = 3;
+const NOT_RUN =
+  "Not run: you planned this before the user finished speaking. Read their final words and do it again if it is still needed.";
 const TRACE = /^(1|true|on|yes)$/i.test(process.env.DESKDIVE_CLAUDE_TRACE ?? "");
 
 function send(message) {
@@ -107,7 +121,7 @@ function userMessage(text, image) {
     content.push({ type: "image", source: { type: "base64", media_type: "image/jpeg", data: image } });
   }
   content.push({ type: "text", text });
-  return { type: "user", message: { role: "user", content }, parent_tool_use_id: null };
+  return { type: "user", message: { role: "user", content }, parent_tool_use_id: null, uuid: randomUUID() };
 }
 
 const inbox = new Inbox();
@@ -124,6 +138,16 @@ let running = null; // "user" | "compact" | null
 let interrupting = 0;
 const held = [];
 let compaction = null;
+// A "steer" waiting for Claude's next step, and one handed to the SDK that
+// Claude has not read yet (its uuid). The SDK reports each queued message as
+// "queued" and then "started" in command_lifecycle messages.
+let steering = null;
+let steerUuid = null;
+const queued = new Map();
+// A steer the SDK had queued when DeskDive interrupted: the SDK keeps it and
+// starts it as a turn of its own, which is stopped at once, unseen.
+let staleSteer = null;
+let silentInterrupt = false;
 // Cumulative totals of the previous result, to report what one turn cost.
 let lastCost = 0;
 let lastTokens = null;
@@ -136,6 +160,32 @@ function toolResult(message) {
 
 function cancelled(reason) {
   return { content: [{ type: "text", text: JSON.stringify({ status: "cancelled", reason }) }], isError: true };
+}
+
+function notRun() {
+  return { content: [{ type: "text", text: JSON.stringify({ status: "not_run", reason: NOT_RUN }) }], isError: true };
+}
+
+/**
+ * Hands a held steer to the SDK and waits, briefly, until the SDK has taken
+ * it into its queue, so the model call that follows reads it.
+ */
+async function fold() {
+  if (!steering) return;
+  const message = steering;
+  steering = null;
+  steerUuid = message.uuid;
+  const taken = new Promise((resolve) => queued.set(message.uuid, resolve));
+  inbox.push(message);
+  await Promise.race([taken, new Promise((resolve) => setTimeout(resolve, 250))]);
+  queued.delete(message.uuid);
+}
+
+function steered(uuid) {
+  if (uuid && uuid === steerUuid) {
+    steerUuid = null;
+    send({ type: "steered" });
+  }
 }
 
 function cancelPending(reason) {
@@ -164,6 +214,12 @@ function desktopTools(declarations) {
       tool(name, declaration.description ?? name, shape, async (args) => {
         // A call from a turn DeskDive has stopped never reaches the desktop.
         if (running !== "user" || interrupting) return cancelled("interrupted");
+        // Planned without the words DeskDive is holding for Claude.
+        if (steering) {
+          log(`not running ${name}: planned before the final words`);
+          await fold();
+          return notRun();
+        }
         const id = `call_${++seq}`;
         const answer = new Promise((resolve) => pending.set(id, resolve));
         send({ type: "tool_call", id, name, args });
@@ -188,6 +244,7 @@ function start(item) {
   } else {
     running = "user";
     inbox.push(item.message);
+    if (item.steer) steerUuid = item.message.uuid;
   }
 }
 
@@ -265,10 +322,15 @@ function onResult(message) {
   } else {
     cancelPending("turn ended");
     endCompaction();
-    if (interrupting) {
+    if (interrupting && silentInterrupt) {
+      log("stopped the words DeskDive had steered with before it interrupted");
+    } else if (interrupting) {
       send({ type: "interrupted", cost_usd: cost, usage: message.usage ?? null });
       for (let i = 1; i < interrupting; i++) send({ type: "interrupted", cost_usd: null, usage: null });
     } else {
+      // Words DeskDive steered with that Claude has not read yet: they run
+      // next, as a continuation of this turn.
+      const continues = steering !== null || steerUuid !== null;
       send({
         type: "turn_end",
         ok: !failed,
@@ -277,11 +339,24 @@ function onResult(message) {
         session_cost_usd: message.total_cost_usd ?? null,
         usage: message.usage ?? null,
         error: failed ? message.subtype : null,
+        continues,
       });
+      if (continues) {
+        interrupting = 0;
+        if (steering) {
+          const message = steering;
+          steering = null;
+          start({ kind: "user", message, steer: true });
+        }
+        // Otherwise the SDK already holds them and starts them itself.
+        running = "user";
+        return;
+      }
     }
   }
   running = null;
   interrupting = 0;
+  silentInterrupt = false;
   startNext();
 }
 
@@ -400,11 +475,25 @@ async function run(init) {
         if (running !== "user" || interrupting) break;
         // Claude answers again only once an automatic compaction is over.
         endCompaction();
+        // Written before Claude read the words DeskDive is holding for it.
+        if (steering) break;
         for (const block of message.message.content ?? []) {
           if (block.type === "text" && block.text.trim()) send({ type: "text", text: block.text });
         }
         break;
       }
+      case "command_lifecycle":
+        if (message.state === "queued") queued.get(message.command_uuid)?.();
+        if (message.state === "started" && message.command_uuid === staleSteer) {
+          staleSteer = null;
+          running = "user";
+          interrupting = 1;
+          silentInterrupt = true;
+          session?.interrupt().catch((error) => log(`interrupt failed: ${error.message}`));
+        } else if (message.state === "started") {
+          steered(message.command_uuid);
+        }
+        break;
       case "result":
         onResult(message);
         if (TRACE) {
@@ -451,7 +540,18 @@ lines.on("line", (line) => {
       const resolve = pending.get(message.id);
       if (resolve) {
         pending.delete(message.id);
-        resolve(toolResult(message));
+        // Claude reads held words together with this result.
+        fold().then(() => resolve(toolResult(message)));
+      }
+      break;
+    }
+    case "steer": {
+      const steer = userMessage(String(message.text ?? ""));
+      if (running === "user" && !interrupting) {
+        steering = steer;
+      } else if (!interrupting) {
+        // No turn to steer: the words start one.
+        submit({ kind: "user", message: steer, steer: true });
       }
       break;
     }
@@ -461,6 +561,11 @@ lines.on("line", (line) => {
     case "interrupt": {
       // Messages of the stopped turn that have not started never will.
       for (let i = held.length - 1; i >= 0; i--) if (held[i].kind === "user") held.splice(i, 1);
+      steering = null;
+      if (steerUuid) {
+        staleSteer = steerUuid;
+        steerUuid = null;
+      }
       if (running === "user") {
         if (!interrupting++) {
           cancelPending("interrupted");

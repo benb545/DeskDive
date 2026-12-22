@@ -79,6 +79,11 @@ pub trait Brain: Send + Sync {
         Box::pin(std::future::ready(()))
     }
 
+    /// Fork: the brain takes `BrainInput::Steer` in the middle of a turn.
+    fn supports_steer(&self) -> bool {
+        false
+    }
+
     fn open(&self, ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent>;
 }
 
@@ -236,6 +241,10 @@ pub enum BrainInput {
         command_id: String,
         result: ResultMsg,
     },
+    /// Fork: words for the running turn, read with the next tool result
+    /// rather than after the turn (early start). Only for a brain whose
+    /// `supports_steer` is true.
+    Steer(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
