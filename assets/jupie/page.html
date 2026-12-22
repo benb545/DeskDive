@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-{{NONCE}}'; style-src 'nonce-{{NONCE}}'; img-src 'none'; font-src 'none'; connect-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; manifest-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jupie</title>
+<style nonce="{{NONCE}}">
+html,body{margin:0;width:100%;height:100%;overflow:hidden;background:transparent;-webkit-user-select:none;user-select:none;cursor:default}
+/* The character element and its two layers, as on the prototype's stage. */
+.jupie{position:absolute;inset:0;pointer-events:none;transition:opacity .45s}
+.jupie>canvas,.jupie>svg{position:absolute;inset:0;width:100%;height:100%;display:block}
+.jupie>canvas,.jupie>svg{z-index:1}
+</style>
+</head>
+<body>
+<div class="jupie" id="jupie"></div>
+<script nonce="{{NONCE}}">window.__jupieInit = {{INIT}};</script>
+<script nonce="{{NONCE}}">/*{{CHARACTER}}*/</script>
+<script nonce="{{NONCE}}">/*{{BRIDGE}}*/</script>
+</body>
+</html>
