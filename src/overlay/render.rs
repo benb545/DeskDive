@@ -437,6 +437,8 @@ pub(super) fn text_width(fonts: &mut FontSystem, text: &str, size: f32, weight: 
 
 /// Pill label size: 13 pt.
 pub(super) const LABEL_PT: f32 = 13.;
+/// Space between the Pill's label and a notice after it, in points.
+pub(super) const NOTICE_GAP: f32 = 8.;
 
 pub(super) fn label_width(fonts: &mut FontSystem, text: &str, s: f32, weight: Weight) -> u32 {
     text_width(fonts, text, LABEL_PT * s, weight)
@@ -456,6 +458,26 @@ pub(super) fn phase_label(phase: Option<HudPhase>) -> MsgKey {
         Some(HudPhase::Checking) => PhaseChecking,
         Some(HudPhase::Compacting) => PhaseCompacting,
         None => StatusRunning,
+    }
+}
+
+/// The Pill's label for a state. `error` marks a pause after a failed command.
+pub(super) fn state_label(
+    state: &PillState,
+    phase: Option<HudPhase>,
+    error: bool,
+    muted: bool,
+) -> MsgKey {
+    use MsgKey::*;
+    match state {
+        PillState::Editing | PillState::Reviewing(_) => StatusEditing,
+        PillState::Listening if muted => StatusMicMuted,
+        PillState::Listening => StatusListening,
+        PillState::Paused if error => CliLabelError,
+        PillState::Paused => StatusPausedShort,
+        PillState::Running => phase_label(phase),
+        PillState::Ready => StatusReady,
+        PillState::Terminated => StatusStopped,
     }
 }
 
@@ -1149,15 +1171,19 @@ impl Renderer {
         command: &str,
         phase: Option<HudPhase>,
     ) -> Result<Pixmap, OverlayError> {
-        self.pill_with(state, layout, command, phase, PillLook::default())
+        self.pill_with(state, layout, command, phase, None, PillLook::default())
     }
 
+    /// `command` is the draft while editing and the heard speech while
+    /// listening. `notice` is a line shown after the state label, such as the
+    /// start of a compaction summary.
     pub(super) fn pill_with(
         &mut self,
         state: &PillState,
         layout: &PillLayout,
         command: &str,
         phase: Option<HudPhase>,
+        notice: Option<&str>,
         look: PillLook,
     ) -> Result<Pixmap, OverlayError> {
         use MsgKey::*;
@@ -1192,42 +1218,27 @@ impl Renderer {
                 layout.status.height as f32 / 2.
             };
             let error = look.error && *state == PillState::Paused;
-            let key = match state {
-                PillState::Editing => {
-                    glyph::pencil(&mut p, (x, y), s, ink);
-                    StatusEditing
-                }
+            let key = state_label(state, phase, error, layout.muted);
+            match state {
+                PillState::Editing => glyph::pencil(&mut p, (x, y), s, ink),
                 PillState::Listening if layout.muted => {
                     glyph::mic_off(&mut p, (x, y), s, alpha(TEXT_2, dim));
-                    StatusMicMuted
                 }
                 PillState::Listening => {
                     let heard = !command.is_empty();
                     glyph::wave(&mut p, (x, y), s, alpha(if heard { SYSTEM_GREEN } else { TEXT }, dim));
-                    StatusListening
                 }
                 PillState::Paused if error => {
                     glyph::alert(&mut p, (x, y), s, alpha(SYSTEM_RED, dim));
-                    CliLabelError
                 }
-                PillState::Paused => {
-                    glyph::pause(&mut p, (x, y), s, alpha(SYSTEM_YELLOW, dim));
-                    StatusPausedShort
-                }
+                PillState::Paused => glyph::pause(&mut p, (x, y), s, alpha(SYSTEM_YELLOW, dim)),
                 PillState::Running => {
                     glyph::activity(&mut p, (x, y), s, alpha(SYSTEM_ORANGE, dim));
-                    phase_label(phase)
                 }
-                PillState::Ready => {
-                    glyph::ring(&mut p, (x, y), s, alpha(TEXT, 0.85 * dim));
-                    StatusReady
-                }
-                PillState::Terminated => {
-                    glyph::stop(&mut p, (x, y), s, SYSTEM_GRAY);
-                    StatusStopped
-                }
-                PillState::Reviewing(_) => StatusEditing,
-            };
+                PillState::Ready => glyph::ring(&mut p, (x, y), s, alpha(TEXT, 0.85 * dim)),
+                PillState::Terminated => glyph::stop(&mut p, (x, y), s, SYSTEM_GRAY),
+                PillState::Reviewing(_) => {}
+            }
             let size = LABEL_PT * s;
             match (state, layout.editor) {
                 (PillState::Editing, Some(r)) => {
@@ -1272,7 +1283,7 @@ impl Renderer {
                     );
                 }
                 _ => {
-                    self.text(
+                    let label = self.text(
                         &mut p,
                         layout.status,
                         c.text(key),
@@ -1280,6 +1291,25 @@ impl Renderer {
                         (size, Weight::SEMIBOLD, Align::Left),
                         false,
                     );
+                    // A notice follows the label as secondary text and keeps
+                    // its start; the end gives way to an ellipsis.
+                    if let Some(notice) = notice.filter(|n| !n.trim().is_empty()) {
+                        let r = layout.status;
+                        let x = r.x + label + (NOTICE_GAP * s).round() as i32;
+                        let rest = Rect {
+                            x,
+                            width: (r.x + r.width as i32 - x).max(0) as u32,
+                            ..r
+                        };
+                        self.text(
+                            &mut p,
+                            rest,
+                            notice,
+                            alpha(TEXT_2, dim),
+                            (size, Weight::NORMAL, Align::Left),
+                            false,
+                        );
+                    }
                 }
             }
             if *state != PillState::Editing
@@ -1706,7 +1736,7 @@ mod tests {
         );
         let mut paint = |look| {
             renderer
-                .pill_with(&scene.pill, &layout, "", Some(HudPhase::Thinking), look)
+                .pill_with(&scene.pill, &layout, "", Some(HudPhase::Thinking), None, look)
                 .unwrap()
         };
         let normal = paint(PillLook::default());

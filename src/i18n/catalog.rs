@@ -242,6 +242,15 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Nova conversa",
             "Новый разговор",
         ],
+        PanelCompactConversation => [
+            "Compact conversation",
+            "压缩对话",
+            "会話を圧縮",
+            "대화 압축",
+            "Compactar conversación",
+            "Compactar conversa",
+            "Сжать разговор",
+        ],
         PanelSkin => [
             "Companion skin",
             "伴侣皮肤",
@@ -3649,6 +3658,15 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Nueva conversacion",
             "Nova conversa",
             "Novyy razgovor",
+        ],
+        PanelCompactConversation => [
+            "Compact conversation",
+            "Yasuo duihua",
+            "Kaiwa asshuku",
+            "Daehwa apchuk",
+            "Compactar conversacion",
+            "Compactar conversa",
+            "Szhat razgovor",
         ],
         PanelSkin => [
             "Companion skin",

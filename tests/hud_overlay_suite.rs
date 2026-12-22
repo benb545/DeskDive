@@ -1536,6 +1536,7 @@ async fn reduced_panel_offers_session_controls_only_and_tiles_keep_it_open() {
             Action(PanelAction::ToggleMute),
             Action(PanelAction::Stop),
             Action(PanelAction::ResetSession),
+            Action(PanelAction::CompactConversation),
             Action(PanelAction::Quit),
         ]
     );
@@ -1545,12 +1546,13 @@ async fn reduced_panel_offers_session_controls_only_and_tiles_keep_it_open() {
         assert!(hud.panel_open());
         hud.render().unwrap();
     }
-    gesture(&hud, Action(PanelAction::ResetSession));
-    assert_eq!(
-        actions.next().now_or_never(),
-        Some(Some(PanelAction::ResetSession))
-    );
-    assert!(!hud.panel_open());
+    for row in [PanelAction::ResetSession, PanelAction::CompactConversation] {
+        gesture(&hud, Action(row.clone()));
+        assert_eq!(actions.next().now_or_never(), Some(Some(row)));
+        assert!(!hud.panel_open());
+        hud.toggle_quick_panel();
+        hud.render().unwrap();
+    }
     assert!(actions.next().now_or_never().is_none());
 }
 

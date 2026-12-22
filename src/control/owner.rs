@@ -796,6 +796,7 @@ impl Owner {
         let panel = crate::overlay::panel::QuickPanel {
             session_state: Some(self.status.state),
             settings,
+            compacting: self.compacting(),
             ..Default::default()
         };
         if let Some(tray) = &self.runtime.tray {

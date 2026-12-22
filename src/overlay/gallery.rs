@@ -2,7 +2,7 @@
 //! files for visual review. Run with
 //! `DESKDIVE_HUD_GALLERY=<dir> cargo test --lib overlay::gallery -- --ignored`.
 use super::layout::PillPart;
-use super::render::{PillLook, Renderer, squircle};
+use super::render::{self, PillLook, Renderer, squircle};
 use super::*;
 use crate::control::SessionState;
 use image::{Rgba, RgbaImage};
@@ -20,6 +20,8 @@ struct Case {
     pill: PillState,
     text: &'static str,
     phase: Option<HudPhase>,
+    notice: Option<&'static str>,
+    locale: crate::i18n::Locale,
     muted: bool,
     expand: bool,
     recording: bool,
@@ -32,6 +34,8 @@ fn case(name: &'static str, pill: PillState) -> Case {
         pill,
         text: "",
         phase: None,
+        notice: None,
+        locale: crate::i18n::Locale::En,
         muted: false,
         expand: false,
         recording: false,
@@ -95,6 +99,40 @@ fn cases() -> Vec<Case> {
                 ..Default::default()
             },
             ..case("disabled-phase", PillState::Running)
+        },
+        // A compaction shows as work and dims the Pill; Stop stays live.
+        Case {
+            phase: Some(HudPhase::Compacting),
+            look: PillLook {
+                disabled: true,
+                ..Default::default()
+            },
+            ..case("compacting", PillState::Running)
+        },
+        Case {
+            phase: Some(HudPhase::Compacting),
+            locale: crate::i18n::Locale::Ru,
+            look: PillLook {
+                disabled: true,
+                ..Default::default()
+            },
+            ..case("compacting-ru", PillState::Running)
+        },
+        // Then the start of the summary, after the state label.
+        Case {
+            notice: Some("Draw a circle on the screen."),
+            ..case("notice", PillState::Ready)
+        },
+        Case {
+            notice: Some(
+                "Remember the code word PELICAN-42 and click the middle of the screen. The user \
+                 asked which code word they gave; it was PELICAN-42…",
+            ),
+            ..case("notice-long", PillState::Ready)
+        },
+        Case {
+            notice: Some("Opened the quarterly report and copied the totals into a new email."),
+            ..case("notice-paused", PillState::Paused)
         },
         case("paused", PillState::Paused),
         Case {
@@ -337,6 +375,7 @@ fn render_gallery() {
                 };
                 let options = HudOptions {
                     scale: Some(scale),
+                    locale: c.locale,
                     ..Default::default()
                 };
                 let mut layout = PillLayout::live_with_fonts(
@@ -347,7 +386,13 @@ fn render_gallery() {
                     &mut renderer.fonts,
                 );
                 layout.muted = c.muted;
-                if c.expand {
+                if let Some(notice) = c.notice {
+                    // As the HUD widens for a notice: only as far as it needs.
+                    let key = render::state_label(&c.pill, c.phase, c.look.error, c.muted);
+                    let label = crate::i18n::I18nCatalog::new(c.locale).text(key);
+                    let want = layout.notice_width(&mut renderer.fonts, label, notice);
+                    layout.widen_to(want, 1.);
+                } else if c.expand {
                     layout.speech_width(1.);
                 }
                 if c.recording {
@@ -360,7 +405,7 @@ fn render_gallery() {
                 }
                 let look = PillLook { material, ..c.look };
                 let pill = renderer
-                    .pill_with(&c.pill, &layout, c.text, c.phase, look)
+                    .pill_with(&c.pill, &layout, c.text, c.phase, c.notice, look)
                     .unwrap();
                 let framed = composite(&pill, layout.radius(), scale, material);
                 if material {
@@ -373,16 +418,19 @@ fn render_gallery() {
                 &dir.join(format!("sheet-{kind}pill@{tag}.png")),
             );
             let mut panels = Vec::new();
-            for (name, state, muted, watching) in [
-                ("listening", SessionState::Listening, false, false),
-                ("paused", SessionState::Paused, false, false),
-                ("muted", SessionState::Ready, true, false),
-                ("stopped", SessionState::Terminated, false, false),
-                ("running", SessionState::Running, false, true),
+            for (name, state, muted, watching, compacting) in [
+                ("listening", SessionState::Listening, false, false, false),
+                ("paused", SessionState::Paused, false, false, false),
+                ("muted", SessionState::Ready, true, false, false),
+                ("stopped", SessionState::Terminated, false, false, false),
+                ("running", SessionState::Running, false, true, false),
+                // The HUD shows a requested compaction as Running.
+                ("compacting", SessionState::Running, false, false, true),
             ] {
                 let mut model = panel::QuickPanel {
                     active_route: Some("claude/claude-haiku-5-5".into()),
                     session_state: Some(state),
+                    compacting,
                     ..Default::default()
                 };
                 model.settings.muted = muted;

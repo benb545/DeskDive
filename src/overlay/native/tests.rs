@@ -837,7 +837,7 @@ async fn feedback_rejects_old_generations_and_sequences_and_cannot_edit_a_draft(
         .pill(
             &PillState::Running,
             hud.layout.as_ref().unwrap(),
-            // The pill draws text outside Listening only for a notice.
+            // Outside editing and listening the Pill draws no command text.
             "",
             None,
         )
@@ -1338,16 +1338,164 @@ async fn compacting_lasts_until_a_notice_that_widens_the_pill_for_a_while() {
     show(&mut hud, PillState::Ready);
     tokio::time::advance(FRAME).await;
     hud.poll().unwrap();
-    let narrow = hud.layout.as_ref().unwrap().bounds.width;
+    let narrow = hud.layout.as_ref().unwrap().bounds;
+    let right = narrow.x + narrow.width as i32;
+    let stop_inset = |l: &PillLayout| {
+        let stop = l.stop.unwrap();
+        l.bounds.width as i32 - (stop.x + stop.width as i32)
+    };
+    let inset = stop_inset(hud.layout.as_ref().unwrap());
     feedback(&hud, 7, 2, HudCueKind::Notice("We drew a circle on the screen.".into()));
     tokio::time::advance(FRAME).await;
     hud.poll().unwrap();
     assert_eq!(hud.animation.notice(), Some("We drew a circle on the screen."));
-    assert!(hud.layout.as_ref().unwrap().bounds.width > narrow);
+    // It grows over a few frames like speech, keeping the right edge, and
+    // only as far as the line needs.
+    let mut widths = vec![hud.layout.as_ref().unwrap().bounds.width];
+    for _ in 0..6 {
+        tokio::time::advance(FRAME).await;
+        hud.poll().unwrap();
+        widths.push(hud.layout.as_ref().unwrap().bounds.width);
+    }
+    assert!(widths.windows(2).all(|w| w[0] <= w[1]), "{widths:?}");
+    let wide = hud.layout.as_ref().unwrap().bounds;
+    assert!(wide.width > narrow.width);
+    assert_eq!(wide.x + wide.width as i32, right);
+    let layout = hud.layout.as_ref().unwrap();
+    assert!(wide.width < (448. * layout.scale) as u32);
+    assert_eq!(stop_inset(layout), inset);
+    let expected = hud
+        .renderer
+        .pill_with(
+            &PillState::Ready,
+            layout,
+            "",
+            None,
+            Some("We drew a circle on the screen."),
+            PillLook::default(),
+        )
+        .unwrap();
+    assert_eq!(hud.pill.as_ref().unwrap().data(), expected.data());
     tokio::time::advance(Duration::from_secs(7)).await;
     hud.poll().unwrap();
     assert_eq!(hud.animation.notice(), None);
-    assert_eq!(hud.layout.as_ref().unwrap().bounds.width, narrow);
+    assert_eq!(hud.layout.as_ref().unwrap().bounds, narrow);
+}
+
+fn panel_actions(hud: &Hud<TestSurfaces>) -> Vec<PanelAction> {
+    hud.chrome
+        .view
+        .as_ref()
+        .expect("the panel is open")
+        .targets()
+        .map(|(_, panel::PanelTarget::Action(action))| action.clone())
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn compacting_dims_the_pill_and_leaves_only_stop_live() {
+    assert!(HudPhase::Compacting.disables_pill());
+    assert!(HudPhase::ALL.contains(&HudPhase::Compacting));
+    let mut hud = Hud::new(
+        TestSurfaces {
+            transient: true,
+            pill_drag: true,
+            ..Default::default()
+        },
+        Events::default(),
+    );
+    let mut events = hud.events.stream();
+    show(&mut hud, PillState::Running);
+    feedback(&hud, 7, 1, HudCueKind::Phase(HudPhase::Compacting));
+    tokio::time::advance(FRAME).await;
+    hud.poll().unwrap();
+    assert!(hud.disabled());
+    let layout = hud.layout.clone().unwrap();
+    let dimmed = hud
+        .renderer
+        .pill_with(
+            &PillState::Running,
+            &layout,
+            "",
+            Some(HudPhase::Compacting),
+            None,
+            PillLook {
+                disabled: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(hud.pill.as_ref().unwrap().data(), dimmed.data());
+    // The editor and the body do nothing; the body neither opens the panel
+    // nor drags.
+    hud.windows.inputs = vec![click(layout.editor)];
+    hud.poll().unwrap();
+    let point = body_point(&hud);
+    press(&mut hud, point);
+    hud.windows.inputs = vec![
+        UiInput::Motion(point.0.0 + 40, point.0.1 + 60),
+        UiInput::Release(point.0.0 + 40, point.0.1 + 60),
+    ];
+    hud.poll().unwrap();
+    assert!(!hud.chrome.open);
+    assert_eq!(hud.layout.as_ref().unwrap().bounds, layout.bounds);
+    assert!(events.next().now_or_never().is_none());
+    // Stop stays live.
+    hud.windows.inputs = vec![click(layout.stop)];
+    hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::StopClicked
+    );
+    // Opened another way, such as from the tray, the panel offers no second
+    // compaction.
+    hud.request(Command::TogglePanel).unwrap();
+    hud.poll().unwrap();
+    assert!(hud.chrome.open);
+    assert!(!panel_actions(&hud).contains(&PanelAction::CompactConversation));
+    assert!(panel_actions(&hud).contains(&PanelAction::ResetSession));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_panel_offers_compact_conversation_again_once_compacting_ends() {
+    let mut hud = live_hud();
+    // A daemon's panel model does not know about the compaction.
+    hud.request(Command::Panel(Box::new(QuickPanel {
+        session_state: Some(crate::control::SessionState::Ready),
+        ..Default::default()
+    })))
+    .unwrap();
+    show(&mut hud, PillState::Running);
+    feedback(&hud, 7, 1, HudCueKind::Phase(HudPhase::Compacting));
+    tokio::time::advance(FRAME).await;
+    hud.poll().unwrap();
+    hud.request(Command::TogglePanel).unwrap();
+    hud.poll().unwrap();
+    assert!(!panel_actions(&hud).contains(&PanelAction::CompactConversation));
+    // The owner shows the session's own state again, then the notice.
+    show(&mut hud, PillState::Ready);
+    feedback(&hud, 7, 2, HudCueKind::Notice("Conversation compacted".into()));
+    tokio::time::advance(FRAME).await;
+    hud.poll().unwrap();
+    assert!(hud.chrome.open);
+    assert!(panel_actions(&hud).contains(&PanelAction::CompactConversation));
+    let (r, _) = hud
+        .chrome
+        .view
+        .as_ref()
+        .unwrap()
+        .targets()
+        .find(|(_, t)| **t == panel::PanelTarget::Action(PanelAction::CompactConversation))
+        .unwrap();
+    let mut actions = hud.shared.actions.stream();
+    hud.windows.inputs = vec![UiInput::PanelClick(r.x + 5, r.y + 5)];
+    hud.poll().unwrap();
+    assert_eq!(
+        actions.next().now_or_never(),
+        Some(Some(PanelAction::CompactConversation))
+    );
+    // A row acts and closes the panel.
+    assert!(!hud.chrome.open);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1380,7 +1528,7 @@ async fn drag_is_discrete_on_full_frames_and_expires_with_phase() {
         .pill(
             &PillState::Running,
             hud.layout.as_ref().unwrap(),
-            // The pill draws text outside Listening only for a notice.
+            // Outside editing and listening the Pill draws no command text.
             "",
             None,
         )

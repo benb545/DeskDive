@@ -96,7 +96,6 @@ enum Symbol {
     Stop,
     Start,
     NewConversation,
-    #[allow(dead_code)] // Reserved for the Compact conversation row.
     Compact,
     Quit,
 }
@@ -168,14 +167,30 @@ fn tiles(panel: &QuickPanel) -> [Tile; 3] {
     ]
 }
 
-/// Session rows under the tiles. Each row runs one action and closes the
-/// panel. Add a row here, such as Compact conversation; the sheet grows.
-fn rows(_panel: &QuickPanel) -> Vec<(MsgKey, Symbol, PanelAction)> {
-    vec![(
-        MsgKey::PanelNewConversation,
-        Symbol::NewConversation,
-        PanelAction::ResetSession,
-    )]
+/// A row runs one action and closes the panel. Without an action it is
+/// dimmed and takes no clicks.
+struct Row {
+    label: MsgKey,
+    symbol: Symbol,
+    action: Option<PanelAction>,
+}
+
+/// Session rows under the tiles. Add a row here; the sheet grows.
+fn rows(panel: &QuickPanel) -> Vec<Row> {
+    vec![
+        Row {
+            label: MsgKey::PanelNewConversation,
+            symbol: Symbol::NewConversation,
+            action: Some(PanelAction::ResetSession),
+        },
+        Row {
+            label: MsgKey::PanelCompactConversation,
+            symbol: Symbol::Compact,
+            action: panel
+                .can_compact()
+                .then_some(PanelAction::CompactConversation),
+        },
+    ]
 }
 
 /// Actions that keep the panel open, so the tile shows its new state.
@@ -334,25 +349,36 @@ impl Painter<'_> {
         }
     }
 
-    fn row(&mut self, b: Rect, label: &str, symbol: Symbol, action: PanelAction) {
+    fn row(&mut self, b: Rect, label: &str, symbol: Symbol, action: Option<PanelAction>) {
         let s = self.s;
-        let target = PanelTarget::Action(action);
-        let state = self.interaction(&target);
+        let target = action.map(PanelTarget::Action);
+        let state = target
+            .as_ref()
+            .map_or_else(ButtonState::default, |t| self.interaction(t));
         if (state.hover || state.pressed)
             && let Some(path) = squircle(b, 8. * s)
         {
             let a = if state.pressed { 46 } else { 28 };
             fill(&mut self.pixels, &path, Color::rgba(255, 255, 255, a));
         }
+        // A disabled row dims like a disabled tile.
+        let dim = if target.is_some() { 1. } else { 0.35 };
         let cy = b.y as f32 + b.height as f32 / 2.;
-        symbol.draw(&mut self.pixels, (b.x as f32 + 18. * s, cy), s, TEXT_2);
+        symbol.draw(
+            &mut self.pixels,
+            (b.x as f32 + 18. * s, cy),
+            s,
+            fade(TEXT_2, dim),
+        );
         let text = Rect {
             x: b.x + self.px(38.),
             width: b.width.saturating_sub(self.px(46.) as u32),
             ..b
         };
-        self.text(text, label, TEXT, 13., Weight::NORMAL, Align::Left);
-        self.hits.push((b, target));
+        self.text(text, label, fade(TEXT, dim), 13., Weight::NORMAL, Align::Left);
+        if let Some(target) = target {
+            self.hits.push((b, target));
+        }
     }
 }
 
@@ -477,21 +503,21 @@ impl Popover {
         }
 
         // Rows, then Quit on its own.
-        for (i, (label, symbol, action)) in rows.into_iter().enumerate() {
+        for (i, row) in rows.into_iter().enumerate() {
             let b = painter.rect(
                 ROW_INSET,
                 rows_top + i as f32 * ROW_H,
                 w - 2. * ROW_INSET,
                 ROW_H,
             );
-            painter.row(b, locale.text(label), symbol, action);
+            painter.row(b, locale.text(row.label), row.symbol, row.action);
         }
         let quit = painter.rect(ROW_INSET, quit_top, w - 2. * ROW_INSET, ROW_H);
         painter.row(
             quit,
             locale.text(MsgKey::PanelQuit),
             Symbol::Quit,
-            PanelAction::Quit,
+            Some(PanelAction::Quit),
         );
         let visible = Rect {
             x: 0,
@@ -549,10 +575,13 @@ impl Symbol {
                 line(p, &[(-1.5, 1.5), (5.5, -5.5)], 2.2);
             }
             Self::Compact => {
-                line(p, &[(-6., -6.), (-2., -2.)], 1.6);
-                line(p, &[(-5., -2.), (-2., -2.), (-2., -5.)], 1.6);
-                line(p, &[(6., 6.), (2., 2.)], 1.6);
-                line(p, &[(5., 2.), (2., 2.), (2., 5.)], 1.6);
+                // Two arrows meeting in the middle, on Compose's 12-unit box.
+                // Open quadrants carry less ink, so the stroke is a touch
+                // heavier than the ring's.
+                line(p, &[(-6.5, -6.5), (-1.5, -1.5)], 1.75);
+                line(p, &[(-6., -1.5), (-1.5, -1.5), (-1.5, -6.)], 1.75);
+                line(p, &[(6.5, 6.5), (1.5, 1.5)], 1.75);
+                line(p, &[(6., 1.5), (1.5, 1.5), (1.5, 6.)], 1.75);
             }
             Self::Quit => {
                 // A power symbol: an open ring with a stem.

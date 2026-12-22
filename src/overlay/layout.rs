@@ -501,11 +501,38 @@ impl PillLayout {
         l
     }
 
-    /// Grow into the usable space to the left of Stop. Translate the local
-    /// controls by exactly the same physical pixels, even at fractional DPI.
+    /// Speech grows toward the cap. The HUD calls `widen_to` directly.
+    #[cfg(test)]
     pub(super) fn speech_width(&mut self, fraction: f32) -> bool {
+        self.widen_to(u32::MAX, fraction)
+    }
+
+    /// The width a notice needs after `label`, in device pixels. Wider than
+    /// the speech cap, it ends in an ellipsis there.
+    pub(super) fn notice_width(&self, fonts: &mut FontSystem, label: &str, notice: &str) -> u32 {
+        let s = self.scale;
+        let text = render::label_width(fonts, label, s, Weight::SEMIBOLD)
+            + (render::NOTICE_GAP * s).round() as u32
+            + render::label_width(fonts, notice, s, Weight::NORMAL)
+            // Rounding slack, so a notice that fits is not ellipsized.
+            + (2. * s).ceil() as u32;
+        // The label area at the live width, whatever this layout grew to.
+        let status = self
+            .status
+            .width
+            .saturating_sub(self.bounds.width.saturating_sub(self.live_width));
+        self.live_width + text.saturating_sub(status)
+    }
+
+    /// Grow into the usable space to the left of Stop, from the live width
+    /// toward `want` (at most the speech cap) by `fraction`, keeping the right
+    /// edge. Translate the local controls by exactly the same physical
+    /// pixels, even at fractional DPI. False once fully grown.
+    pub(super) fn widen_to(&mut self, want: u32, fraction: f32) -> bool {
         let available = self.bounds.x.abs_diff(self.host.x) + self.bounds.width;
-        let cap = ((448. * self.scale).round() as u32).min(available);
+        let cap = ((448. * self.scale).round() as u32)
+            .min(available)
+            .min(want.max(self.live_width));
         let extra = cap.saturating_sub(self.live_width);
         let width = self.live_width + (extra as f32 * fraction).round() as u32;
         let delta = width as i32 - self.bounds.width as i32;

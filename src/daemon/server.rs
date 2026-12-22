@@ -477,6 +477,9 @@ impl DaemonServer {
                 recording: s.recording,
                 watch: s.watch,
                 uplink_progress: None,
+                // The status does not carry it. The HUD shows a compaction
+                // as Running, which dims Compact conversation all the same.
+                compacting: false,
             }));
         }
     }

@@ -53,6 +53,10 @@ pub struct QuickPanel {
     pub recording: crate::recording::RecordingStatus,
     pub watch: crate::daemon::WatchStatus,
     pub uplink_progress: Option<String>,
+    /// A compaction is replacing the brain's conversation. A local session's
+    /// owner says so; a daemon's status does not, but the HUD shows the
+    /// compaction as Running, which the panel treats the same way.
+    pub compacting: bool,
 }
 
 impl QuickPanel {
@@ -105,6 +109,16 @@ impl QuickPanel {
             parts.push(&jobs);
         }
         parts.join(" · ")
+    }
+
+    /// A compaction starts between commands, one at a time, in a session
+    /// that has not stopped.
+    fn can_compact(&self) -> bool {
+        !self.compacting
+            && matches!(
+                self.state(),
+                SessionState::Ready | SessionState::Listening | SessionState::Paused
+            )
     }
 
     fn replay_busy(&self) -> bool {
@@ -267,10 +281,10 @@ mod tests {
             let view = render(&model, locale, PILL, SCREEN, 1., &mut fonts).unwrap();
             assert_eq!(
                 actions(&view),
-                [Pause, ToggleMute, Stop, ResetSession, Quit],
+                [Pause, ToggleMute, Stop, ResetSession, CompactConversation, Quit],
                 "{locale:?}"
             );
-            for cmd in [Pause, ToggleMute, Stop, ResetSession, Quit] {
+            for cmd in [Pause, ToggleMute, Stop, ResetSession, CompactConversation, Quit] {
                 assert_eq!(
                     activate(&mut Popover::default(), &view, Action(cmd.clone())),
                     Some(cmd)
@@ -289,7 +303,10 @@ mod tests {
             ..Default::default()
         };
         let paused = render(&model, Locale::En, PILL, SCREEN, 1., &mut fonts).unwrap();
-        assert_eq!(actions(&paused), [Resume, ToggleMute, Stop, ResetSession, Quit]);
+        assert_eq!(
+            actions(&paused),
+            [Resume, ToggleMute, Stop, ResetSession, CompactConversation, Quit]
+        );
         model.session_state = Some(SessionState::Terminated);
         let stopped = render(&model, Locale::En, PILL, SCREEN, 1., &mut fonts).unwrap();
         // Start reuses Resume; the disabled Pause tile has no target.
@@ -308,8 +325,122 @@ mod tests {
         for action in [Pause, Resume, Stop, ToggleMute] {
             assert!(keeps_open(&action));
         }
-        for action in [ResetSession, Quit, OpenConsole, ShowAgentPermission] {
+        for action in [
+            ResetSession,
+            CompactConversation,
+            Quit,
+            OpenConsole,
+            ShowAgentPermission,
+        ] {
             assert!(!keeps_open(&action));
+        }
+    }
+
+    #[test]
+    fn compact_conversation_sits_between_new_conversation_and_quit_in_every_locale() {
+        let mut fonts = font_system();
+        let mut model = QuickPanel {
+            session_state: Some(SessionState::Ready),
+            ..Default::default()
+        };
+        for locale in Locale::ALL {
+            model.settings.locale = locale;
+            for scale in [1., 2.] {
+                let view = render(&model, locale, PILL, SCREEN, scale, &mut fonts).unwrap();
+                let new = target(&view, Action(ResetSession));
+                let compact = target(&view, Action(CompactConversation));
+                let quit = target(&view, Action(Quit));
+                assert_eq!(compact.x, new.x);
+                assert_eq!(compact.width, new.width);
+                assert_eq!(compact.y, new.y + new.height as i32, "{locale:?}");
+                assert!(quit.y > compact.y + compact.height as i32);
+                // The label is translated and fits its row without an ellipsis.
+                let label = I18nCatalog::new(locale).text(MsgKey::PanelCompactConversation);
+                assert!(!label.trim().is_empty());
+                if locale != Locale::En {
+                    assert_ne!(label, "Compact conversation", "{locale:?}");
+                }
+                let room = compact.width - (46. * scale) as u32;
+                let width = crate::overlay::render::text_width(
+                    &mut fonts,
+                    label,
+                    13. * scale,
+                    cosmic_text::Weight::NORMAL,
+                );
+                assert!(width < room, "{locale:?} {width} >= {room}");
+                let mut popover = Popover::default();
+                assert_eq!(
+                    activate(&mut popover, &view, Action(CompactConversation)),
+                    Some(CompactConversation)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compact_conversation_is_dimmed_and_inert_while_compacting_running_or_stopped() {
+        let mut fonts = font_system();
+        let model = |state, compacting| QuickPanel {
+            session_state: Some(state),
+            compacting,
+            ..Default::default()
+        };
+        let enabled = render(
+            &model(SessionState::Ready, false),
+            Locale::En,
+            PILL,
+            SCREEN,
+            1.,
+            &mut fonts,
+        )
+        .unwrap();
+        let row = target(&enabled, Action(CompactConversation));
+        // The brightest pixel of the row's label and glyph.
+        let ink = |view: &PanelView| {
+            (row.y..row.y + row.height as i32)
+                .flat_map(|y| (row.x..row.x + 200).map(move |x| (x, y)))
+                .map(|(x, y)| view.pixels.pixel(x as u32, y as u32).unwrap().red() as u32)
+                .max()
+                .unwrap()
+        };
+        for state in [SessionState::Ready, SessionState::Listening, SessionState::Paused] {
+            let view = render(&model(state, false), Locale::En, PILL, SCREEN, 1., &mut fonts)
+                .unwrap();
+            assert!(actions(&view).contains(&CompactConversation), "{state:?}");
+        }
+        for (state, compacting) in [
+            (SessionState::Ready, true),
+            (SessionState::Listening, true),
+            (SessionState::Paused, true),
+            // The HUD shows a requested compaction as Running.
+            (SessionState::Running, true),
+            // A running command or a stopped session cannot compact either.
+            (SessionState::Running, false),
+            (SessionState::Terminated, false),
+        ] {
+            let view = render(
+                &model(state, compacting),
+                Locale::En,
+                PILL,
+                SCREEN,
+                1.,
+                &mut fonts,
+            )
+            .unwrap();
+            assert!(
+                !actions(&view).contains(&CompactConversation),
+                "{state:?} {compacting}"
+            );
+            // Still drawn in place, dimmed, and a click there does nothing.
+            assert_eq!(view.hit_test(row.x + 20, row.y + row.height as i32 / 2), None);
+            assert!(
+                (ink(&enabled) / 4..ink(&enabled) * 3 / 5).contains(&ink(&view)),
+                "{state:?} {} vs {}",
+                ink(&view),
+                ink(&enabled)
+            );
+            assert_eq!(target(&view, Action(ResetSession)), target(&enabled, Action(ResetSession)));
+            assert_eq!(target(&view, Action(Quit)), target(&enabled, Action(Quit)));
         }
     }
 

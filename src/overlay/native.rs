@@ -19,7 +19,7 @@ use tokio::sync::{broadcast, oneshot};
 
 use super::{
     layout::PillPart,
-    render::{PillLook, Renderer},
+    render::{PillLook, Renderer, state_label},
     *,
 };
 
@@ -43,6 +43,15 @@ const START_ARM: Duration = Duration::from_millis(600);
 const DRAG_SLOP: f32 = 4.;
 /// Cross-fade between Pill states of the same size.
 const PILL_FADE: Duration = Duration::from_millis(160);
+
+/// States whose Pill widens for heard speech or a notice. Editing has its own
+/// width; a stopped Pill shows Start instead.
+fn shows_notice(state: &PillState) -> bool {
+    matches!(
+        state,
+        PillState::Ready | PillState::Listening | PillState::Running | PillState::Paused
+    )
+}
 
 pub(super) use super::{DrawUpdate, Surfaces};
 
@@ -1089,7 +1098,11 @@ impl<S: Surfaces> Hud<S> {
         };
         let mut repaint = false;
         for mut cue in pending {
-            repaint |= match &mut cue.kind {
+            // Speech or a notice widens a narrow Pill, animated like speech.
+            let narrow = self.animation.partial.is_empty()
+                && self.animation.notice().is_none()
+                && !self.chrome.compact;
+            let (paint, widen) = match &mut cue.kind {
                 HudCueKind::Partial(text) => {
                     if scene.pill != PillState::Listening
                         || self.chrome.model.settings.muted
@@ -1103,16 +1116,18 @@ impl<S: Surfaces> Hud<S> {
                     if *text == self.animation.partial {
                         continue;
                     }
-                    if self.animation.partial.is_empty() && !self.chrome.compact {
-                        let now = Instant::now();
-                        self.expanding_since = Some(now);
-                        self.next_frame = now + FRAME;
-                    }
-                    true
+                    (true, true)
                 }
-                HudCueKind::Phase(_) | HudCueKind::ActionFinished | HudCueKind::Notice(_) => true,
-                _ => false,
+                HudCueKind::Notice(_) => (true, shows_notice(&scene.pill)),
+                HudCueKind::Phase(_) | HudCueKind::ActionFinished => (true, false),
+                _ => (false, false),
             };
+            if widen && narrow {
+                let now = Instant::now();
+                self.expanding_since = Some(now);
+                self.next_frame = now + FRAME;
+            }
+            repaint |= paint;
             self.animation.accept(
                 &scene.pill,
                 cue,
@@ -1294,21 +1309,22 @@ impl<S: Surfaces> Hud<S> {
             )?);
         }
         let layout = self.layout.as_mut().unwrap();
-        if self.animation.partial.is_empty() || compact {
+        if (self.animation.partial.is_empty() && self.animation.notice().is_none()) || compact {
             self.expanding_since = None;
         }
         if repaint && !compact {
             layout.muted = self.chrome.model.settings.muted;
             // A notice widens the pill like speech does. Without one the width
             // stays the state's own.
-            let wide = matches!(
-                state,
-                PillState::Ready | PillState::Listening | PillState::Running | PillState::Paused
-            );
-            let notice = wide.then(|| self.animation.notice()).flatten();
+            let wide = shows_notice(state);
             let speech = *state == PillState::Listening
                 && !layout.muted
                 && !self.animation.partial.is_empty();
+            // Heard speech takes the notice's place until it is committed.
+            let notice = wide
+                .then(|| self.animation.notice())
+                .flatten()
+                .filter(|_| !speech);
             if wide && layout.card.is_none() {
                 let fraction = if !speech && notice.is_none() {
                     0.
@@ -1319,7 +1335,14 @@ impl<S: Surfaces> Hud<S> {
                 } else {
                     1.
                 };
-                if !layout.speech_width(fraction) {
+                // Speech grows to the cap; a notice only as far as it needs.
+                let want = notice.map_or(u32::MAX, |text| {
+                    let error = self.failed && *state == PillState::Paused;
+                    let key = state_label(state, self.animation.phase(), error, layout.muted);
+                    let label = I18nCatalog::new(layout.locale).text(key);
+                    layout.notice_width(&mut self.renderer.fonts, label, text)
+                });
+                if !layout.widen_to(want, fraction) {
                     self.expanding_since = None;
                 }
             }
@@ -1334,7 +1357,7 @@ impl<S: Surfaces> Hud<S> {
             let text = match state {
                 PillState::Editing => self.command.as_str(),
                 _ if speech => &self.animation.partial,
-                _ => notice.unwrap_or_default(),
+                _ => "",
             };
             if let Some((x, y)) = self.pointer.at {
                 // The layout may have changed under a still pointer.
@@ -1350,7 +1373,7 @@ impl<S: Surfaces> Hud<S> {
                 lifted: self.pointer.drag.as_ref().is_some_and(|d| d.moved),
                 material,
             };
-            let fresh = self.renderer.pill_with(state, layout, text, phase, look)?;
+            let fresh = self.renderer.pill_with(state, layout, text, phase, notice, look)?;
             let key = (
                 std::mem::discriminant(state),
                 phase.filter(|_| *state == PillState::Running),
