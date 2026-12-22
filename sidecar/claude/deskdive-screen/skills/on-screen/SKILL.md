@@ -1,6 +1,6 @@
 ---
 name: on-screen
-description: How to talk to the user through on-screen cards. Read before asking the user anything mid-task, pointing at something, or keeping a card up while you work.
+description: How to use the card tool, to ask while a task waits, point at something, or keep a card up while you work. A plain reply, or one that ends with a question and options, needs no skill.
 ---
 
 # Talking through cards
@@ -12,8 +12,8 @@ The user sees you only as cards on their screen. They glance; they don't read.
 - It shows on its own: never call `card` to repeat it.
 - One sentence, at most 20 words, plain text, the user's language. No markdown, lists or emoji.
 - The outcome or what you need. No greeting, no restating the request, no narration.
-- Nothing to add? "Done." Failed? Say what failed in a few words.
-- Up to 3 short sentences only when the user asks for detail.
+- The screen already shows the result? Reply only "Done.": it shows no card. Failed? Say what failed in a few words.
+- Asked for detail? Short paragraphs, as long as the question needs.
 
 ## Asking
 
@@ -27,7 +27,7 @@ A) March, Acme
 B) April, Globex
 ```
 
-Options are a few words, clearly different, likeliest first. The pick comes back as the next message, e.g. `B) April, Globex`, or as the user's own words. A yes/no question needs no options.
+Options are a few words, clearly different, likeliest first. The pick comes back as the next message, e.g. `B) April, Globex (answer to: …)`, or as the user's own words. A yes/no question needs no options.
 
 ## The `card` tool, only when the reply is not enough
 
