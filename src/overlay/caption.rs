@@ -52,8 +52,8 @@ const BEAT: f32 = 0.085;
 const MIN_BEAT: f32 = 0.045;
 /// A large batch is compressed to reveal within about this long.
 const BATCH: f32 = 0.34;
-/// The first word waits for the Pill to start widening.
-const FIRST_DELAY: f32 = 0.06;
+/// The first word waits for the label to clear and the Pill to start widening.
+const FIRST_DELAY: f32 = 0.08;
 // Motion.
 const SLIDE: f32 = 0.32;
 const POP_FROM: f32 = 0.6;
@@ -75,7 +75,7 @@ const WIDTH: f32 = 0.38;
 /// gone, and the Pill narrows after them, so nothing overlaps or travels.
 const LABEL_DELAY: f32 = 0.14;
 const WIDTH_DELAY: f32 = 0.2;
-const PRESENCE_IN: f32 = 0.18;
+const PRESENCE_IN: f32 = 0.1;
 const PRESENCE_OUT: f32 = 0.22;
 // Holds.
 /// The final caption stays readable this long after the last word.
@@ -1050,7 +1050,31 @@ impl Captions {
             .collect();
         let snap = std::mem::take(&mut self.snap);
         let dissolve = std::mem::take(&mut self.flip) || self.reduce_motion;
+        // Words already drawn head for their places first...
         for (k, &i) in window.iter().enumerate() {
+            let target = targets[k];
+            let word = &mut self.words[i];
+            let (Some((x, _)), Some(spring)) = (current[k], word.x.as_mut()) else {
+                continue;
+            };
+            word.exit = None;
+            if snap {
+                *spring = Spring::rest(target, t, SLIDE);
+                word.jump = None;
+            } else if dissolve {
+                if (x - target).abs() > 0.5 {
+                    word.jump = Some((x, t));
+                }
+                *spring = Spring::rest(target, t, SLIDE);
+            } else {
+                spring.retarget(target, t);
+            }
+        }
+        // ...then new words enter, each once its place is free.
+        for (k, &i) in window.iter().enumerate() {
+            if current[k].is_some() && self.words[i].x.is_some() {
+                continue;
+            }
             let target = targets[k];
             // A new word rides with its neighbour on the start side.
             let neighbour = if self.rtl {
@@ -1062,36 +1086,29 @@ impl Captions {
                 .and_then(|&n| current[n].map(|(x, v)| (x - targets[n], v)))
                 .filter(|_| !snap && !dissolve)
                 .unwrap_or((0., 0.));
+            let pop = !self.words[i].popped;
+            let wait = if snap || dissolve {
+                0.
+            } else {
+                let others: Vec<(Spring, f32)> = window
+                    .iter()
+                    .filter(|&&o| o != i)
+                    .filter_map(|&o| Some((self.words[o].x?, width(&self.words[o]))))
+                    .collect();
+                entry_wait(target, width(&self.words[i]), pop, &others, t)
+            };
             let word = &mut self.words[i];
-            match (current[k], word.x.as_mut()) {
-                (Some((x, _)), Some(spring)) => {
-                    word.exit = None;
-                    if snap {
-                        *spring = Spring::rest(target, t, SLIDE);
-                        word.jump = None;
-                    } else if dissolve {
-                        if (x - target).abs() > 0.5 {
-                            word.jump = Some((x, t));
-                        }
-                        *spring = Spring::rest(target, t, SLIDE);
-                    } else {
-                        spring.retarget(target, t);
-                    }
-                }
-                _ => {
-                    word.x = Some(Spring {
-                        from: target + ride.0,
-                        velocity: ride.1,
-                        to: target,
-                        start: t,
-                        omega: TAU / SLIDE,
-                    });
-                    word.enter = Some((t, !word.popped));
-                    word.popped = true;
-                    word.exit = None;
-                    word.jump = None;
-                }
-            }
+            word.x = Some(Spring {
+                from: target + ride.0,
+                velocity: ride.1,
+                to: target,
+                start: t,
+                omega: TAU / SLIDE,
+            });
+            word.enter = Some((t + secs(wait), pop));
+            word.popped = true;
+            word.exit = None;
+            word.jump = None;
         }
         // Words that left the window keep moving with the row, past the
         // start edge, newest nearest.
@@ -1208,8 +1225,10 @@ impl Captions {
                 .as_ref()
                 .filter(|(_, at)| since(*at, now) < REVISE)
                 .map(|(text, at)| {
+                    // The old text leaves a little later than the new one
+                    // arrives, so what they share never dims.
                     let p = smooth(progress(*at, now, REVISE));
-                    (text.clone(), alpha * (1. - p))
+                    (text.clone(), alpha * (1. - p * p))
                 });
             if let Some((_, at)) = &w.revision {
                 alpha *= smooth(progress(*at, now, REVISE));
@@ -1273,6 +1292,27 @@ impl Captions {
             .map(|w| w.text.as_str())
             .collect()
     }
+}
+
+/// How long a word entering at `x` must wait until the words around it,
+/// still sliding, leave room for it as it pops to full size.
+fn entry_wait(x: f32, width: f32, pop: bool, others: &[(Spring, f32)], now: Instant) -> f32 {
+    let centre = x + width / 2.;
+    let fits = |wait: f32| {
+        (0..20).all(|step| {
+            let age = step as f32 * 0.02;
+            let half = width / 2. * if pop { pop_scale(age) } else { 1. };
+            let at = now + secs(wait + age);
+            others.iter().all(|(spring, w)| {
+                let left = spring.state(at).0;
+                left + w <= centre - half + 0.5 || centre + half <= left + 0.5
+            })
+        })
+    };
+    (0..30)
+        .map(|n| n as f32 * 0.01)
+        .find(|&wait| fits(wait))
+        .unwrap_or(0.3)
 }
 
 /// The icon pulse of the wake ripple: up and back over its first third.

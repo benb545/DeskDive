@@ -208,10 +208,13 @@ impl Renderer {
         for w in &frame.words {
             let a = opacity(w.ink);
             if let Some((text, fading)) = &w.previous {
-                // Centred on the slot, which settles to the new width.
-                let old = self.caption_width(text, s);
-                let left = origin + w.x + (w.width - old) / 2.;
-                self.blit_word(p, text, (s, status), left.round(), old, 1., a * fading, &mask);
+                // Kept at the word's start edge: "to" growing into "tomorrow"
+                // keeps its first letters where they were.
+                let old = self
+                    .word_raster(text, s, status.height)
+                    .map_or(0., |r| r.advance);
+                let left = if frame.rtl { origin + w.x + w.width - old } else { origin + w.x };
+                self.blit_word(p, text, (s, status), left, old, 1., a * fading, &mask);
             }
             if let Some((x, fading)) = w.ghost {
                 self.blit_word(p, &w.text, (s, status), origin + x, w.width, 1., a * fading, &mask);

@@ -114,8 +114,8 @@ fn appended_words_pop_in_one_at_a_time_and_old_words_do_not_pop_again() {
     let mut rig = Rig::new();
     rig.update(0, "open", 0, Unaddressed, false);
     assert!(rig.visible(0).is_empty(), "the first word waits for the Pill to widen");
-    assert_eq!(rig.visible(60), words(&["open"]));
-    let first = rig.frame(60).unwrap();
+    assert_eq!(rig.visible(80), words(&["open"]));
+    let first = rig.frame(80).unwrap();
     assert!(Rig::word(&first, "open").scale < 0.7 && Rig::word(&first, "open").alpha < 0.05);
     let settled = rig.frame(700).unwrap();
     assert_eq!(Rig::word(&settled, "open").scale, 1.);
@@ -143,20 +143,20 @@ fn a_batch_is_revealed_a_beat_apart_never_as_a_block() {
     }
     assert!(counts.windows(2).all(|w| w[1] <= w[0] + 1), "{counts:?}");
     assert_eq!(*counts.last().unwrap(), 4);
-    // 60 ms to widen, then 85 ms apart.
+    // 80 ms for the label to clear, then 85 ms apart.
     let mut rig = Rig::new();
     rig.update(0, "open Chrome and search", 0, Addressed, false);
-    assert_eq!(rig.visible(59).len(), 0);
-    assert_eq!(rig.visible(60).len(), 1);
-    assert_eq!(rig.visible(144).len(), 1);
-    assert_eq!(rig.visible(145).len(), 2);
-    assert_eq!(rig.visible(315).len(), 4);
+    assert_eq!(rig.visible(79).len(), 0);
+    assert_eq!(rig.visible(80).len(), 1);
+    assert_eq!(rig.visible(164).len(), 1);
+    assert_eq!(rig.visible(165).len(), 2);
+    assert_eq!(rig.visible(335).len(), 4);
     // The next update continues after the last reveal, not on top of it.
-    rig.update(320, "open Chrome and search for flights", 0, Addressed, false);
-    assert_eq!(rig.visible(320).len(), 4);
-    assert_eq!(rig.visible(400).len(), 5);
-    assert_eq!(rig.visible(485).len(), 5, "window of five: one in, one out");
-    assert_eq!(rig.visible(485), words(&["Chrome", "and", "search", "for", "flights"]));
+    rig.update(340, "open Chrome and search for flights", 0, Addressed, false);
+    assert_eq!(rig.visible(340).len(), 4);
+    assert_eq!(rig.visible(420).len(), 5);
+    assert_eq!(rig.visible(505).len(), 5, "window of five: one in, one out");
+    assert_eq!(rig.visible(505), words(&["Chrome", "and", "search", "for", "flights"]));
 }
 
 #[test]
@@ -171,8 +171,8 @@ fn a_huge_batch_skips_what_the_window_could_never_show() {
     // Five words in 0.34 s: 68 ms apart.
     let mut rig = Rig::new();
     rig.update(0, "a b c d e f g h", 0, Addressed, false);
-    assert_eq!(rig.visible(60 + 4 * 68 - 1).len(), 4);
-    assert_eq!(rig.visible(60 + 4 * 68), words(&["d", "e", "f", "g", "h"]));
+    assert_eq!(rig.visible(80 + 4 * 68 - 1).len(), 4);
+    assert_eq!(rig.visible(80 + 4 * 68), words(&["d", "e", "f", "g", "h"]));
 }
 
 #[test]
@@ -368,14 +368,14 @@ fn the_final_caption_holds_without_redrawing_then_leaves() {
     let mut rig = Rig::new();
     rig.update(0, "open Chrome", 0, Addressed, false);
     rig.update(200, "open Chrome now", 3, Addressed, true);
-    // The last word is revealed at 230 ms, a beat after the one before;
+    // The last word is revealed at 250 ms, a beat after the one before;
     // it holds 1.5 s from then.
-    assert_eq!(rig.captions.next_event(), Some(rig.at(230)));
+    assert_eq!(rig.captions.next_event(), Some(rig.at(250)));
     rig.frame(900);
-    assert_eq!(rig.captions.next_event(), Some(rig.at(230) + secs(HOLD)));
+    assert_eq!(rig.captions.next_event(), Some(rig.at(250) + secs(HOLD)));
     assert!(!rig.captions.animating(rig.at(900)), "an idle hold requests no frames");
-    assert_eq!(rig.visible(1729).len(), 3);
-    let leaving = rig.frame(1731).unwrap();
+    assert_eq!(rig.visible(1749).len(), 3);
+    let leaving = rig.frame(1751).unwrap();
     assert!(rig.captions.visible_text().is_empty());
     assert!(leaving.words.iter().all(|w| w.alpha <= 1.));
     assert!(rig.captions.animating(rig.at(1800)));
@@ -563,4 +563,37 @@ fn springs_retarget_without_losing_velocity() {
     assert_eq!(s.value(start + Duration::from_secs(2), 0.05), 50.);
     assert_eq!(pop_scale(0.), POP_FROM);
     assert_eq!(pop_scale(POP_SETTLE), 1.);
+}
+
+/// No two visible words overlap at any frame between `from` and `to`.
+fn assert_no_overlap(rig: &mut Rig, from: u64, to: u64) {
+    for ms in (from..to).step_by(4) {
+        let frame = rig.frame(ms).unwrap();
+        let mut row: Vec<&WordFrame> = frame.words.iter().filter(|w| w.alpha > 0.04).collect();
+        row.sort_by(|a, b| a.x.total_cmp(&b.x));
+        for pair in row.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let right = a.x + a.width * (1. + (a.scale - 1.) / 2.);
+            let left = b.x + b.width * (1. - b.scale) / 2.;
+            assert!(right <= left + 1., "{ms} ms: {:?} overlaps {:?}", a.text, b.text);
+        }
+    }
+}
+
+#[test]
+fn a_word_inserted_mid_row_waits_for_its_neighbours_to_make_room() {
+    let mut rig = Rig::new();
+    rig.update(0, "open Chrome search", 3, Addressed, false);
+    rig.frame(1000);
+    rig.update(1000, "open Chrome and search", 4, Addressed, false);
+    assert_no_overlap(&mut rig, 1000, 1800);
+    assert_eq!(rig.visible(1800), words(&["open", "Chrome", "and", "search"]));
+    // A Latin island growing inside a Hebrew line.
+    let mut rig = Rig::new();
+    rig.update(0, "תפתח את Google", 3, Addressed, false);
+    rig.frame(1000);
+    rig.update(1000, "תפתח את Google Chrome", 4, Addressed, false);
+    assert_no_overlap(&mut rig, 1000, 1800);
+    let frame = rig.frame(1800).unwrap();
+    assert!(Rig::word(&frame, "Google").x < Rig::word(&frame, "Chrome").x);
 }
