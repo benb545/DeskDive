@@ -35,6 +35,7 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
+    fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
     fn pthread_main_np() -> i32;
     fn objc_allocateClassPair(parent: Id, name: *const c_char, extra: usize) -> Id;
     fn objc_registerClassPair(class: Id);
@@ -458,6 +459,37 @@ fn tracking(view: Id) -> Result<(), OverlayError> {
     Ok(())
 }
 
+/// A dark HUD material behind the bitmap, masked to the surface shape that
+/// the renderer fills. The bitmap's translucent tint sits on top.
+fn material_view(size: CGSize, mask: &Pixmap) -> Result<Id, OverlayError> {
+    unsafe {
+        let frame = rect(0., 0., size.width, size.height);
+        let view = msg!(msg!(class(c"NSVisualEffectView"), c"alloc", Id), c"initWithFrame:", Id, CGRect => frame);
+        require(msg!(view, c"autorelease", Id), "NSVisualEffectView")?;
+        msg!(view, c"setMaterial:", (), isize => 13); // NSVisualEffectMaterialHUDWindow
+        msg!(view, c"setBlendingMode:", (), isize => 0); // behindWindow
+        msg!(view, c"setState:", (), isize => 1); // active, even though DeskDive never activates
+        let name = msg!(class(c"NSString"), c"stringWithUTF8String:", Id,
+            *const c_char => c"NSAppearanceNameDarkAqua".as_ptr());
+        let dark = msg!(class(c"NSAppearance"), c"appearanceNamed:", Id, Id => name);
+        if !dark.is_null() {
+            msg!(view, c"setAppearance:", (), Id => dark);
+        }
+        let rep = require(rgba_bitmap(mask.width(), mask.height()), "NSBitmapImageRep")?;
+        let dst = msg!(rep, c"bitmapData", *mut u8);
+        if dst.is_null() {
+            return Err(OverlayError::Backend("NSBitmapImageRep data".into()));
+        }
+        std::ptr::copy_nonoverlapping(mask.data().as_ptr(), dst, mask.data().len());
+        msg!(rep, c"setSize:", (), CGSize => size);
+        let image = msg!(msg!(class(c"NSImage"), c"alloc", Id), c"initWithSize:", Id, CGSize => size);
+        require(msg!(image, c"autorelease", Id), "NSImage")?;
+        msg!(image, c"addRepresentation:", (), Id => rep);
+        msg!(view, c"setMaskImage:", (), Id => image);
+        Ok(view)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Placement {
     viewport: Viewport,
@@ -471,6 +503,8 @@ struct Surface {
     bitmap: Option<Bitmap>,
     input: Option<InputShape>,
     ignoring: bool,
+    /// Corner radius of the material behind the bitmap, if any.
+    material: Option<u32>,
 }
 impl Surface {
     fn hover(&mut self, cursor: Option<CGPoint>, dragging: bool) {
@@ -513,6 +547,7 @@ impl Surface {
             bitmap: None,
             input: None,
             ignoring: false,
+            material: None,
         })
     }
     fn draw(
@@ -523,6 +558,7 @@ impl Surface {
         primary_height: f64,
         dirty: bool,
         input: Option<InputShape>,
+        material: Option<u32>,
     ) -> Result<(), OverlayError> {
         let Display {
             screen: display,
@@ -556,20 +592,59 @@ impl Surface {
             y: 0,
             ..requested
         };
-        let moved = self
-            .placement
-            .is_none_or(|old| old.viewport != viewport || old.scale != scale);
-        if moved {
-            let bitmap = Bitmap::new(crop, rect(0., 0., frame.size.width, frame.size.height))?;
+        // A drag moves the same pixels: keep the views and move the window.
+        let rebuilt = self.bitmap.is_none()
+            || self.material != material
+            || self.placement.is_none_or(|old| {
+                old.scale != scale
+                    || old.viewport.crop_offset != viewport.crop_offset
+                    || (old.viewport.screen.width, old.viewport.screen.height)
+                        != (viewport.screen.width, viewport.screen.height)
+            });
+        let moved = rebuilt
+            || self
+                .placement
+                .is_some_and(|old| old.viewport != viewport);
+        if rebuilt {
+            let size = frame.size;
+            let bitmap = Bitmap::new(crop, rect(0., 0., size.width, size.height))?;
             bitmap.upload(area, pixels)?;
             tracking(bitmap.view)?;
-            self.window.place(frame, bitmap.view);
+            let mask = material.and_then(|radius| {
+                let full = crate::overlay::render::surface_mask(area.width, area.height, radius)?;
+                full.clone_rect(tiny_skia::IntRect::from_xywh(
+                    crop.x,
+                    crop.y,
+                    crop.width,
+                    crop.height,
+                )?)
+            });
+            let content = match mask {
+                Some(mask) => unsafe {
+                    let container = msg!(msg!(class(c"NSView"), c"alloc", Id), c"initWithFrame:", Id,
+                        CGRect => rect(0., 0., size.width, size.height));
+                    require(msg!(container, c"autorelease", Id), "NSView")?;
+                    msg!(container, c"addSubview:", (), Id => material_view(size, &mask)?);
+                    msg!(container, c"addSubview:", (), Id => bitmap.view);
+                    container
+                },
+                None => bitmap.view,
+            };
+            self.window.place(frame, content);
             self.bitmap = Some(bitmap);
-        } else if dirty && let Some(bitmap) = &self.bitmap {
-            // Keep the tracking area stable through pulses and hover repaints.
-            bitmap.upload(area, pixels)?;
+            self.material = material;
+        } else {
+            if moved {
+                unsafe {
+                    msg!(self.window.0, c"setFrame:display:", (), CGRect => frame, ObjcBool => NO);
+                }
+            }
+            if dirty && let Some(bitmap) = &self.bitmap {
+                // Keep the tracking area stable through pulses and hover repaints.
+                bitmap.upload(area, pixels)?;
+            }
         }
-        if changed || moved {
+        if changed || rebuilt {
             unsafe {
                 msg!(self.window.0,c"setHasShadow:",(),ObjcBool=>if input.is_some(){YES}else{NO});
                 msg!(self.window.0, c"invalidateShadow", ());
@@ -622,6 +697,7 @@ pub(super) struct Windows {
     editing: bool,
     pub(super) excluded: bool,
     pub(super) events: Vec<UiInput>,
+    screens: Vec<Screen>,
     signal: Arc<Signal>,
     pub(super) wake: Option<Wake>,
 }
@@ -640,6 +716,7 @@ impl Windows {
             editing: false,
             excluded: capture_capabilities().1,
             events: vec![],
+            screens: vec![],
             signal,
             wake: None,
         })
@@ -731,6 +808,11 @@ impl Windows {
     pub(super) fn draw(&mut self, f: Frame) -> Result<(), OverlayError> {
         self.canvas(&f)?;
         let height = f.screens[0].points.size.height;
+        // The standalone Pill and the card sit on the native material.
+        let pill_material = f
+            .pill_input
+            .filter(|_| f.face != FaceKind::Companion)
+            .map(|s| s.radius_px);
         self.pill.draw(
             &f.pill,
             f.pill_bounds,
@@ -738,7 +820,9 @@ impl Windows {
             height,
             f.pill_dirty,
             f.pill_input,
+            pill_material,
         )?;
+        self.screens.clone_from(&f.screens);
         self.face = f.face;
         self.pointer.region = f.pill_input.map(|s| s.rect);
         if let Some((pixels, bounds)) = f.panel {
@@ -749,6 +833,7 @@ impl Windows {
                 height,
                 f.panel_dirty,
                 f.panel_input,
+                f.panel_input.map(|s| s.radius_px),
             )?;
         } else {
             self.panel.placement = None;
@@ -840,6 +925,30 @@ impl Windows {
         Ok(())
     }
 
+    pub(super) fn set_cursor(&mut self, cursor: PillCursor) {
+        unsafe {
+            let class = class(c"NSCursor");
+            let shape = match cursor {
+                PillCursor::Arrow => msg!(class, c"arrowCursor", Id),
+                PillCursor::OpenHand => msg!(class, c"openHandCursor", Id),
+                PillCursor::ClosedHand => msg!(class, c"closedHandCursor", Id),
+            };
+            if !shape.is_null() {
+                msg!(shape, c"set", ());
+            }
+        }
+    }
+
+    /// Global top-left display points to DeskDive's physical pixels. Unlike
+    /// locationInWindow, this does not move with a window being dragged.
+    fn global_pixels(&self, p: CGPoint) -> Option<(i32, i32)> {
+        let screen = self.screens.iter().find(|s| s.points.contains(&p))?;
+        Some((
+            screen.pixels.x + ((p.x - screen.points.origin.x) * screen.scale).floor() as i32,
+            screen.pixels.y + ((p.y - screen.points.origin.y) * screen.scale).floor() as i32,
+        ))
+    }
+
     fn handle(&mut self, event: Id) -> bool {
         unsafe {
             if !self.visible {
@@ -872,6 +981,10 @@ impl Windows {
                     } else {
                         false
                     };
+                    let cg = msg!(event, c"CGEvent", CGEventRef);
+                    let screen_point = (!cg.is_null())
+                        .then(|| CGEventGetLocation(cg))
+                        .and_then(|p| self.global_pixels(p));
                     let p = msg!(event, c"locationInWindow", CGPoint);
                     let local = appkit_geometry::local_pixel(
                         p.x,
@@ -918,6 +1031,8 @@ impl Windows {
                     if !self.pointer.accepts(kind, (lx, ly), physical) {
                         return false;
                     }
+                    // Press, Motion and Release drive the drag in global pixels.
+                    let (gx, gy) = screen_point.unwrap_or((gx, gy));
                     match kind {
                         1 => {
                             let process = msg!(class(c"NSProcessInfo"), c"processInfo", Id);
