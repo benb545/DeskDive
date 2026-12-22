@@ -210,23 +210,7 @@ async fn live_rejects_out_of_range_click_then_runs_a_correction_on_the_same_sock
 async fn live_accepts_exact_integral_numbers_and_unambiguous_queries() {
     let mut live = Live::open().await;
     assert_eq!(
-        live.accepted(
-            "box",
-            json!({"bounds":{"x":-5.0,"y":0,"width":8.0,"height":1}}),
-            1
-        )
-        .await,
-        Update::Ready(Action::Box {
-            bounds: Rect {
-                x: -5,
-                y: 0,
-                width: 8,
-                height: 1
-            }
-        })
-    );
-    assert_eq!(
-        live.accepted("scroll", json!({"target":"Confirm","delta":-2.0}), 2)
+        live.accepted("scroll", json!({"target":"Confirm","delta":-2.0}), 1)
             .await,
         Update::Ready(Action::Scroll {
             target: Target::Query("Confirm".into()),
@@ -234,14 +218,14 @@ async fn live_accepts_exact_integral_numbers_and_unambiguous_queries() {
         })
     );
     assert_eq!(
-        live.accepted("wait", json!({"ms":10.0}), 3).await,
+        live.accepted("wait", json!({"ms":10.0}), 2).await,
         Update::Ready(Action::Wait(Duration::from_millis(10)))
     );
     assert_eq!(
         live.accepted(
             "click",
             json!({"target":{"query":"Ok"},"button":null,"count":null}),
-            4
+            3
         )
         .await,
         Update::Ready(Action::Click {
@@ -251,13 +235,73 @@ async fn live_accepts_exact_integral_numbers_and_unambiguous_queries() {
         })
     );
     assert_eq!(
-        live.accepted("inspect", json!({"target":null}), 5).await,
+        live.accepted("inspect", json!({"target":null}), 4).await,
         Update::Ready(Action::Inspect { target: None })
     );
 }
 
+/// Drawing sizes are fractions of the last screenshot sent, which here shows
+/// a monitor right of a 3600 px wide Retina screen.
 #[tokio::test]
-async fn live_declares_normalized_points_pixel_bounds_and_integer_constraints() {
+async fn live_draws_in_fractions_of_the_screenshot_it_last_sent() {
+    let mut live = Live::open().await;
+    let monitor = Rect {
+        x: 3600,
+        y: 300,
+        width: 1920,
+        height: 1080,
+    };
+    live.input
+        .unbounded_send(BrainInput::Observation {
+            observation: deskdive::desktop::Observation {
+                observation_id: 7,
+                captured_at: Instant::now(),
+                bounds: monitor,
+                frame: Arc::new(image::RgbaImage::new(96, 54)),
+                monitors: vec![],
+                active_window: None,
+                pointer: None,
+            },
+            scene_revision: 0,
+        })
+        .unwrap();
+    live.input
+        .unbounded_send(BrainInput::Audio(vec![1]))
+        .unwrap();
+    assert!(receive(&mut live.socket).await["realtimeInput"]["audio"].is_object());
+    assert!(receive(&mut live.socket).await["realtimeInput"]["video"].is_object());
+    assert_eq!(
+        live.accepted(
+            "box",
+            json!({"bounds":{"x":0.25,"y":0.1,"width":0.1,"height":0.05}}),
+            1
+        )
+        .await,
+        Update::Ready(Action::Box {
+            bounds: Rect {
+                x: 3600 + 480,
+                y: 300 + 108,
+                width: 192,
+                height: 54
+            }
+        })
+    );
+    assert_eq!(
+        live.accepted(
+            "circle",
+            json!({"center":{"x":0.5,"y":0.5},"radius":0.05}),
+            2
+        )
+        .await,
+        Update::Ready(Action::Circle {
+            center: NormPoint { x: 0.5, y: 0.5 },
+            radius_px: 96.
+        })
+    );
+}
+
+#[tokio::test]
+async fn live_declares_normalized_points_fractional_drawings_and_integer_constraints() {
     let live = Live::open().await;
     let properties = |name: &str| {
         &live
@@ -279,10 +323,14 @@ async fn live_declares_normalized_points_pixel_bounds_and_integer_constraints() 
         assert_eq!(point["properties"][axis]["maximum"], 1);
     }
     assert_eq!(point, &properties("circle")["center"]);
-    assert_eq!(
-        properties("box")["bounds"]["properties"]["width"]["minimum"],
-        1
-    );
+    for axis in ["x", "y", "width", "height"] {
+        let fraction = &properties("box")["bounds"]["properties"][axis];
+        assert_eq!(
+            (&fraction["minimum"], &fraction["maximum"]),
+            (&json!(0), &json!(1))
+        );
+    }
+    assert_eq!(properties("circle")["radius"]["maximum"], 1);
     assert_eq!(properties("wait")["ms"]["minimum"], 0);
     assert!(properties("key")["chord"].get("minItems").is_none());
     assert!(
@@ -484,17 +532,17 @@ async fn malformed_arguments_point_to_the_field_and_never_consume_a_sequence_num
         ("wait", json!({"ms":"123"}), "ms"),
         (
             "circle",
-            json!({"center":{"x":0,"y":0},"radius_px":0}),
-            "radius_px",
+            json!({"center":{"x":0,"y":0},"radius":0}),
+            "radius",
         ),
         (
             "box",
-            json!({"bounds":{"x":-1,"y":0,"width":0,"height":2}}),
+            json!({"bounds":{"x":0,"y":0,"width":0,"height":0.5}}),
             "width",
         ),
         (
             "box",
-            json!({"bounds":{"x":0.3,"y":0,"width":1,"height":2}}),
+            json!({"bounds":{"x":30,"y":0,"width":0.1,"height":0.2}}),
             "bounds.x",
         ),
         (

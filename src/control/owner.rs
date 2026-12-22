@@ -20,12 +20,14 @@ pub(super) mod authority;
 mod compaction;
 mod dialogue;
 use dialogue::{Destination, Dialogue, Microphone, ToolCall, TurnWork, next_work};
+mod early;
 mod feedback;
 pub(super) mod session;
 use feedback::ActionFeedback;
 use session::Step;
 pub(super) mod review;
 use review::Pending;
+mod timeline;
 
 const MAX_AUDIO_CHUNKS: usize = 512;
 const MAX_AUDIO_SAMPLES: usize = 24_000 * 60;
@@ -54,7 +56,7 @@ enum Completion {
     Observed(Reply<Observation>, Result<Observation, ControlError>),
     Annotated(
         Destination,
-        Result<Vec<OverlayShape>, ControlError>,
+        Result<canvas::Sketch, ControlError>,
         Option<ResultMsg>,
     ),
 }
@@ -110,7 +112,7 @@ pub(super) struct Owner {
     overlay: Arc<dyn Overlay>,
     audio: Option<Arc<dyn AudioBackend>>,
     models: ModelBundle,
-    shapes: Vec<OverlayShape>,
+    shapes: canvas::Sketch,
     last_escape: Option<InputEvent>,
     takeover_until: Option<Instant>,
     progress: gate::ProgressGuard,
@@ -151,6 +153,8 @@ pub(super) struct Owner {
     last_usage: crate::models::brain::Usage,
     active_step: Option<Step>,
     compaction: Option<compaction::Compacting>,
+    /// Fork: `[control.early_start]` and the voice command timeline.
+    early: early::Early,
 }
 
 impl Owner {
@@ -221,7 +225,7 @@ impl Owner {
             overlay,
             audio,
             models,
-            shapes: Vec::new(),
+            shapes: Default::default(),
             last_escape: None,
             takeover_until: None,
             progress: gate::ProgressGuard::default(),
@@ -262,6 +266,7 @@ impl Owner {
             last_usage: crate::models::brain::Usage::default(),
             active_step: None,
             compaction: None,
+            early: early::Early::default(),
         }
     }
 
@@ -343,7 +348,10 @@ impl Owner {
                 },
                 Some(event) = hud.next() => match event {
                     Ok(event) => self.overlay_event(event, &mut inputs).await,
-                    Err(_) => { let _ = self.interrupt(Terminated).await; }
+                    Err(_) => {
+                        tracing::info!("Session stopped: the overlay connection failed");
+                        let _ = self.interrupt(Terminated).await;
+                    }
                 },
                 control = controls.recv() => match control {
                     Some(control) => self.control(control, &mut inputs).await,
@@ -509,6 +517,7 @@ impl Owner {
                 _ = tokio::time::sleep(Duration::from_millis(50)), if draining_audio => {}
             }
         }
+        tracing::info!("Session stopped: the control channel closed");
         let _ = self.interrupt(Terminated).await;
     }
 
@@ -551,6 +560,7 @@ impl Owner {
                 let _ = reply.send(Ok(self.events.subscribe()));
             }
             Control::Stop(reply) => {
+                tracing::info!("Session stopped by a stop request (CLI, MCP or API)");
                 let _ = reply.send(self.interrupt(Terminated).await);
             }
             Control::BeginEdit(reply) => {
@@ -584,6 +594,7 @@ impl Owner {
                 let result = if self.status.state == Terminated {
                     Err(ControlError::Blocked(Terminated))
                 } else {
+                    tracing::info!("Session paused by a pause request (CLI, MCP or API)");
                     self.interrupt(Paused).await
                 };
                 let _ = reply.send(result);
@@ -640,6 +651,7 @@ impl Owner {
     ) {
         match event {
             OverlayEvent::StopClicked => {
+                tracing::info!("Session stopped from the overlay's stop button");
                 let _ = self.interrupt(Terminated).await;
             }
             OverlayEvent::BeginEdit => {
@@ -707,6 +719,11 @@ impl Owner {
             && self.status.state == Running
         {
             tracing::info!(dx, dy, "Physical pointer motion while running");
+        }
+        // Fork: a click, a key or a scroll may change the screen, so a
+        // screenshot taken early no longer shows it.
+        if !matches!(event.kind, InputKind::Motion { .. }) {
+            self.early_acted();
         }
         let input = match &event.kind {
             InputKind::Motion { .. } => "pointer motion",
@@ -814,6 +831,7 @@ impl Owner {
             }
             Pause => {
                 if self.status.state != Terminated {
+                    tracing::info!("Session paused from the quick panel or tray");
                     let _ = self.interrupt(Paused).await;
                 }
             }
@@ -822,6 +840,7 @@ impl Owner {
                 let _ = self.resume().await;
             }
             Stop | Quit => {
+                tracing::info!(?action, "Session stopped from the quick panel or tray");
                 let _ = self.interrupt(Terminated).await;
             }
             ToggleMute => {
@@ -887,17 +906,19 @@ impl Owner {
             Reviewing => PillState::Reviewing(self.pending.as_ref().unwrap().prompt.clone()),
             Terminated => PillState::Terminated,
         };
-        // The reference rectangle is only used by canvas shapes after a capture.
-        let bounds = self.last.as_ref().map(|o| o.bounds).unwrap_or(Rect {
-            x: 0,
-            y: 0,
-            width: 1,
-            height: 1,
+        // Shapes keep the reference rectangle they were drawn against.
+        let bounds = self.shapes.bounds().unwrap_or_else(|| {
+            self.last.as_ref().map(|o| o.bounds).unwrap_or(Rect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            })
         });
         Scene {
             revision: self.status.scene_revision,
             bounds,
-            shapes: self.shapes.clone(),
+            shapes: self.shapes.shapes().to_vec(),
             pill,
         }
     }
@@ -1393,6 +1414,10 @@ impl Owner {
         }
         let entering = self.status.state != Running;
         self.status.state = Running;
+        if gate::acts_on_desktop(&update) {
+            self.early.timeline.action();
+            self.early_acted();
+        }
         if let Some(changes) = canvas::changes(&update) {
             self.annotate(reply, changes, None);
             return;
@@ -1498,20 +1523,24 @@ impl Owner {
         let mut scene = self.scene();
         let context = self.hud_context();
         scene.revision += 1;
-        if changes.is_empty() {
-            scene.shapes.clear();
-        }
-        scene.shapes.extend(changes);
+        let sketch = self.shapes.clone();
         let mut work = self.work_for(&reply);
         self.active_command = reply.active_tool();
         self.job = Some(Box::pin(async move {
             let result = async {
-                if !scene.shapes.is_empty() {
-                    scene.bounds = work.before().await?.bounds;
+                // Points refer to the capture this update was drawn on.
+                let sketch = if changes.is_empty() {
+                    canvas::Sketch::default()
+                } else {
+                    sketch.with(&work.before().await?, changes)?
+                };
+                if let Some(bounds) = sketch.bounds() {
+                    scene.bounds = bounds;
                 }
+                scene.shapes = sketch.shapes().to_vec();
                 work.wait(work.overlay.present_hud(scene.clone(), context))
                     .await?;
-                Ok(scene.shapes)
+                Ok(sketch)
             }
             .await;
             (work, Completion::Annotated(reply, result, receipt))

@@ -19,7 +19,7 @@ use crate::models::exchange::{
     usage::Billing,
 };
 
-const RATE: usize = 16_000;
+pub(super) const RATE: usize = 16_000;
 const BLOCK: usize = RATE / 50;
 const PRE_ROLL: usize = 4 * BLOCK; // 80 ms, including the first loud block
 const MIN_FLOOR: f32 = 160.0;
@@ -274,11 +274,32 @@ impl VoiceGate {
     }
 }
 
-enum Segment {
+pub(super) enum Segment {
     Start,
     Early(Pcm),
     Retract,
-    Upload { samples: Pcm, finish: bool },
+    /// `speech` counts the samples the detector judged to be voice.
+    Upload {
+        samples: Pcm,
+        finish: bool,
+        speech: usize,
+    },
+    /// Fork: audio the detector opened and then judged not worth uploading.
+    Discard { samples: Pcm, reason: String },
+}
+
+/// Fork: one line per utterance, with its place in the stream, so every
+/// upload and every discarded sound can be explained from the log.
+pub(super) fn log_segment(outcome: &str, start: usize, end: usize, speech: usize, reason: &str) {
+    let ms = |samples: usize| samples / (RATE / 1000);
+    tracing::info!(
+        outcome,
+        start_ms = ms(start),
+        end_ms = ms(end),
+        speech_ms = ms(speech),
+        reason,
+        "Speech segment"
+    );
 }
 
 fn segments(
@@ -286,7 +307,11 @@ fn segments(
     mut pcm: Input<Pcm>,
     mut policy: Option<super::CapturePolicy>,
     local: bool,
+    hint: super::neural::Hint,
 ) -> Output<Segment> {
+    if let Some(policy) = policy.take_if(|p| p.neural) {
+        return super::neural::segments(ctx, pcm, policy, local, hint);
+    }
     output(ctx, move |events| async move {
         let mut gate = VoiceGate::new();
         gate.controlled = policy.is_some();
@@ -307,6 +332,9 @@ fn segments(
         let mut rolled = false;
         let mut voiced = 0;
         let mut frame = Vec::new().into_iter();
+        // Stream positions, for the log only.
+        let mut consumed = 0;
+        let mut began = 0;
         loop {
             let mut eof = false;
             while block.len() < BLOCK {
@@ -338,6 +366,8 @@ fn segments(
                 }
             }
             let (level, padding) = block_level(&block);
+            let at = consumed;
+            consumed += block.len();
             if !gate.in_speech {
                 let pending = gate.pending_samples;
                 if !gate.starts(&block, level) {
@@ -356,6 +386,7 @@ fn segments(
                     floor = gate.floor.round(),
                     "Speech started"
                 );
+                began = at.saturating_sub(gate.pre_roll.len());
                 gate.samples.extend(gate.pre_roll.drain(..));
                 if voiced >= minimum {
                     events.emit(Segment::Start).await?;
@@ -397,10 +428,13 @@ fn segments(
                     previous_tail =
                         gate.samples[MAX_SAMPLES - crate::models::wire::turn::WINDOW..].to_vec();
                 }
+                log_segment("rolled", began, consumed, voiced, "30 s limit");
+                began = consumed;
                 events
                     .emit(Segment::Upload {
                         samples: std::mem::take(&mut gate.samples),
                         finish: false,
+                        speech: voiced,
                     })
                     .await?;
                 rolled = true;
@@ -418,14 +452,26 @@ fn segments(
                     if !has_voice {
                         gate.samples.clear();
                     }
+                    log_segment("committed", began, consumed, voiced, "pause");
                     events
                         .emit(Segment::Upload {
                             samples: std::mem::take(&mut gate.samples),
                             finish: true,
+                            speech: voiced,
                         })
                         .await?;
-                } else if speculative || rolled {
-                    events.emit(Segment::Retract).await?;
+                } else {
+                    let reason = if voiced < minimum {
+                        "shorter than min_speech_ms"
+                    } else if pause || full {
+                        "no voice"
+                    } else {
+                        "end of stream"
+                    };
+                    log_segment("discarded", began, consumed, voiced, reason);
+                    if speculative || rolled {
+                        events.emit(Segment::Retract).await?;
+                    }
                 }
                 gate.samples.clear();
                 speculative = false;
@@ -485,18 +531,21 @@ impl Transcriber {
         policy: Option<super::CapturePolicy>,
     ) -> Output<SpeechEvent> {
         let controlled = policy.is_some();
+        let neural = policy.as_ref().is_some_and(|p| p.neural);
         let free = self.local
             && self
                 .billing
                 .route()
                 .is_none_or(|r| matches!(r.tariff, None | Some(crate::models::Tariff::FreeLocal)));
-        let chunks = segments(ctx.clone(), pcm, policy, free);
+        let hint = super::neural::Hint::default();
+        let chunks = segments(ctx.clone(), pcm, policy, free, hint.clone());
         let mut chunks = if controlled {
             continuous(chunks)
         } else {
             chunks
         };
         let client = self.clone();
+        let mut clips = controlled.then(super::neural::Clips::from_env).flatten();
         output(ctx.clone(), move |events| async move {
             let request = |samples, preview: bool| {
                 client
@@ -508,6 +557,10 @@ impl Transcriber {
             let mut text: Option<String> = None;
             let mut prefix = String::new();
             let mut discard = false;
+            let mut epoch = 0;
+            // Neural mode: speech went on after the pause the active request
+            // covers, so its result is an interim transcript, not reusable.
+            let mut interim = false;
             loop {
                 tokio::select! {
                     biased;
@@ -515,14 +568,33 @@ impl Transcriber {
                         None => return Ok(()),
                         Some(Segment::Start) => events.emit(SpeechEvent::SpeechStarted).await?,
                         Some(Segment::Early(samples)) => {
-                            if !discard { active = Some(request(samples, prefix.is_empty())); }
+                            if !discard {
+                                epoch = hint.epoch();
+                                interim = false;
+                                active = Some(request(samples, prefix.is_empty()));
+                            }
                         }
                         Some(Segment::Retract) => {
-                            active = None;
+                            if neural && active.is_some() {
+                                interim = true;
+                            } else {
+                                active = None;
+                            }
                             text = None;
                             events.emit(SpeechEvent::Partial(String::new())).await?;
                         }
-                        Some(Segment::Upload { samples, finish }) => {
+                        Some(Segment::Discard { samples, reason }) => {
+                            if let Some(clips) = &mut clips {
+                                clips.save(&samples, &format!("discarded: {reason}"));
+                            }
+                        }
+                        Some(Segment::Upload { samples, finish, speech }) => {
+                            if let Some(clips) = &mut clips {
+                                clips.extend(&samples);
+                            }
+                            if std::mem::take(&mut interim) {
+                                active = None;
+                            }
                             if let Some(done) = text.take() {
                                 append_segment(&mut prefix, &done);
                             } else if !discard && !samples.is_empty() {
@@ -541,8 +613,28 @@ impl Transcriber {
                                 }
                             }
                             if finish {
-                                if !discard {
-                                    events.emit(SpeechEvent::Final(std::mem::take(&mut prefix))).await?;
+                                let heard = std::mem::take(&mut prefix);
+                                let dropped = if discard {
+                                    Some("upload timed out")
+                                } else if neural {
+                                    super::neural::phantom(&heard, speech)
+                                } else {
+                                    None
+                                };
+                                let speech_ms = speech / (RATE / 1000);
+                                if let Some(reason) = dropped {
+                                    tracing::info!(heard = %heard.trim(), speech_ms, reason, "Transcript dropped");
+                                } else {
+                                    tracing::debug!(heard = %heard.trim(), speech_ms, "Transcript");
+                                }
+                                if let Some(clips) = &mut clips {
+                                    clips.finish(&match dropped {
+                                        Some(reason) => format!("dropped: {reason}\n{heard}"),
+                                        None => heard.clone(),
+                                    });
+                                }
+                                if dropped.is_none() {
+                                    events.emit(SpeechEvent::Final(heard)).await?;
                                 }
                                 discard = false;
                                 events.emit(SpeechEvent::SpeechEnded).await?;
@@ -552,11 +644,21 @@ impl Transcriber {
                     result = async { active.as_mut().unwrap().await }, if active.is_some() => {
                         active = None;
                         // Retry a failed speculative upload only at commit.
-                        if let Ok(done) = result {
-                            let mut hypothesis = preview(&prefix);
-                            append_segment(&mut hypothesis, &done);
-                            events.emit(SpeechEvent::Partial(preview(&hypothesis))).await?;
-                            text = Some(done);
+                        match result {
+                            Ok(done) => {
+                                let mut hypothesis = preview(&prefix);
+                                append_segment(&mut hypothesis, &done);
+                                if std::mem::take(&mut interim) {
+                                    // The utterance so far, after its retraction.
+                                    events.emit(SpeechEvent::Partial(preview(&hypothesis))).await?;
+                                } else {
+                                    hint.offer(epoch, &hypothesis);
+                                    events.emit(SpeechEvent::Partial(preview(&hypothesis))).await?;
+                                    text = Some(done);
+                                }
+                            }
+                            Err(_) if std::mem::take(&mut interim) => {}
+                            Err(_) => hint.offer_failure(epoch),
                         }
                     }
                 }

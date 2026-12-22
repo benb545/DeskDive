@@ -6,7 +6,7 @@ use super::{
 use crate::{
     config::{EpochSnapshot, MemoryProfileId, MemorySnapshot, MemoryStore, ProviderCacheConfig},
     control::{ResultMsg, Update},
-    desktop::Observation,
+    desktop::{Observation, Rect},
     frame::FrameDelivery,
     models::{ConnectionId, Verdict},
 };
@@ -543,6 +543,21 @@ impl HttpEpoch {
         self.number += 1;
     }
 
+    /// Fork: installs the first snapshot before any input, as the first
+    /// `prepare` would, so a process can start with the right instructions.
+    pub async fn initial(&mut self, ctx: &Ctx) -> Result<(), ModelError> {
+        if self.snapshot.is_none() {
+            let initial = Arc::new(EpochSnapshot {
+                execution_mode: ctx.execution_mode,
+                anchors: Default::default(),
+                summary: String::new(),
+                memory: load_memory(ctx).await?,
+            });
+            self.install(ctx, initial, SessionMemory::default());
+        }
+        Ok(())
+    }
+
     /// Returns true when the caller must discard the retired transcript.
     pub async fn prepare(
         &mut self,
@@ -673,6 +688,7 @@ impl HttpEpoch {
         let id = observation.observation_id;
         scene.revision = revision;
         scene.observation_id = Some(id);
+        scene.frame = Some(observation.bounds);
         self.delivery = Some(FrameDelivery::Sent(id));
     }
 
@@ -695,6 +711,7 @@ impl HttpEpoch {
         calls: impl Iterator<Item = &'a Call> + Clone,
         chat: bool,
         blocks: bool,
+        frame: Option<Rect>,
     ) -> Result<(Vec<Update>, tools::FinishOnSuccess), tools::RejectedBatch> {
         let allowed = |call: &Call| tool_allowed(&call.name, self.mode(), blocks);
         if calls.clone().any(|c| !allowed(c)) {
@@ -718,6 +735,6 @@ impl HttpEpoch {
                 responses,
             });
         }
-        tools::batch(motor, calls, chat)
+        tools::batch(motor, calls, chat, frame)
     }
 }

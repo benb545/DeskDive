@@ -244,6 +244,14 @@ impl FrameGate {
         self.last_sent
     }
 
+    /// Desktop bounds of the last upload, when it is still the baseline.
+    pub fn last_sent_bounds(&self) -> Option<Rect> {
+        self.committed
+            .as_ref()
+            .filter(|s| Some(s.id) == self.last_sent)
+            .map(|s| s.bounds)
+    }
+
     pub fn observe(&mut self, observation: &Observation) -> FrameDecision {
         let next = self.pending.insert(Scene {
             id: observation.observation_id,

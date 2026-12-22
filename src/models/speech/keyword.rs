@@ -11,6 +11,10 @@ struct Detector {
     loud: usize,
     quiet: usize,
     claps: u8,
+    /// Fork: peak RMS and the quiet before each counted clap, for the log.
+    peak: u64,
+    heard: Vec<(u32, usize)>,
+    gap: usize,
 }
 
 impl Detector {
@@ -28,12 +32,21 @@ impl Detector {
                     if self.loud == 0 && !(8..=45).contains(&self.quiet) {
                         self.claps = 0;
                     }
+                    if self.loud == 0 {
+                        self.gap = self.quiet * 10;
+                        self.peak = 0;
+                    }
+                    self.peak = self.peak.max(power);
                     self.quiet = 0;
                     self.loud += 1;
                 } else if power <= 500 * 500 {
                     self.quiet += 1;
                     if self.quiet == 1 {
                         if (1..=6).contains(&self.loud) {
+                            if self.claps == 0 {
+                                self.heard.clear();
+                            }
+                            self.heard.push(((self.peak as f64).sqrt() as u32, self.gap));
                             self.claps += 1;
                             if self.claps == 3 {
                                 stop = true;
@@ -83,6 +96,13 @@ pub(super) fn monitor(
                         return;
                     };
                     if detector.push(&frame) {
+                        // Fork: name the sound behind every stop. Gaps are the
+                        // quiet before the second and third clap.
+                        tracing::info!(
+                            peak_rms = ?detector.heard.iter().map(|h| h.0).collect::<Vec<_>>(),
+                            gaps_ms = ?detector.heard.iter().skip(1).map(|h| h.1).collect::<Vec<_>>(),
+                            "Three claps heard: emergency stop"
+                        );
                         let _ = stop.try_send(Ok(SpeechEvent::EmergencyStop));
                     }
                     // Coalesce bursts by sample count. Packet sizes vary by device.

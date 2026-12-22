@@ -551,44 +551,7 @@ impl<'a> RememberIntent<'a> {
 }
 
 fn addressed<'a>(config: &ControlConfig, text: &'a str) -> Option<&'a str> {
-    if !config.wake_enabled {
-        return Some(text);
-    }
-    let text = text.trim_start();
-    let separator = |c: char| c.is_whitespace() || ",:，：!！.。?？".contains(c);
-    config
-        .wake_words
-        .iter()
-        .map(|w| w.trim())
-        .filter(|w| !w.is_empty())
-        .filter_map(|word| {
-            let exact = text.get(..word.len()).and_then(|prefix| {
-                let rest = &text[word.len()..];
-                (prefix.eq_ignore_ascii_case(word)
-                    && (!word.is_ascii() || rest.starts_with(separator) || rest.is_empty()))
-                .then(|| rest.trim_start_matches(separator))
-            });
-            exact.or_else(|| wake_by_words(word, text))
-        })
-        .min_by_key(|s| s.len())
-}
-
-/// Matches a wake word word by word and ignores the punctuation a transcriber
-/// puts between them, so "Hey, Claude. Open" is addressed by "hey claude".
-fn wake_by_words<'a>(word: &str, text: &'a str) -> Option<&'a str> {
-    let other = |c: char| !c.is_alphanumeric();
-    let mut tokens = word.split(other).filter(|t| !t.is_empty()).peekable();
-    tokens.peek()?;
-    let mut rest = text;
-    for token in tokens {
-        rest = rest.trim_start_matches(other);
-        let end = rest.find(other).unwrap_or(rest.len());
-        if rest[..end].to_lowercase() != token.to_lowercase() {
-            return None;
-        }
-        rest = &rest[end..];
-    }
-    Some(rest.trim_start_matches(other))
+    crate::control::wake::addressed(config, text)
 }
 
 #[cfg(test)]
@@ -644,6 +607,8 @@ pub(super) struct Microphone {
     onset: SpeechOnset,
     /// A wake word said on its own addresses the next utterance until then.
     armed_until: Option<Instant>,
+    /// Fork: when the detector heard voice begin and end, for the timeline.
+    clock: crate::models::speech::SpeechClock,
     _cancel: tokio_util::sync::DropGuard,
 }
 
@@ -853,6 +818,9 @@ impl Owner {
             }
             return;
         }
+        if origin == CommandOrigin::CommittedSpeech {
+            self.early.timeline.command_started();
+        }
         self.begin_turn();
         self.command_origin = Some(origin);
         self.command_acted = false;
@@ -908,12 +876,22 @@ impl Owner {
         let cues = self.feedback();
         self.active_command = None;
         let origin = self.proposal_origin();
+        let prefetch = self.take_prefetch();
         self.job = Some(Box::pin(async move {
             let result = async {
                 work.wait(work.overlay.present_hud(scene, context)).await?;
                 cues.send(HudCueKind::Phase(HudPhase::Thinking));
                 if work.desktop.capabilities().capture {
-                    work.capture(request).await?;
+                    // Fork: the screenshot taken while the user was still speaking.
+                    match super::early::prefetched(prefetch).await {
+                        Some(frame) => {
+                            work.capture_request = request;
+                            work.last = Some(frame);
+                        }
+                        None => {
+                            work.capture(request).await?;
+                        }
+                    }
                 }
                 Ok(input)
             }
@@ -951,6 +929,7 @@ impl Owner {
             self.last.as_ref(),
             self.status.scene_revision,
         );
+        self.early.timeline.turn_started();
     }
 
     fn open_brain(&mut self) -> Dialogue {
@@ -1300,6 +1279,9 @@ impl Owner {
                     Update::Begin(_) | Update::Delta(_) | Update::Cancelled(_)
                 ))
                 .then(|| envelope.command_id.clone());
+                if tool.is_some() {
+                    self.early.timeline.tool_call();
+                }
                 self.submit(
                     envelope,
                     update,
@@ -1540,6 +1522,7 @@ impl Owner {
             .boxed();
         let ctx = self.context(CancellationToken::new());
         let (signal, stop) = mpsc::channel(1);
+        let clock = crate::models::speech::SpeechClock::default();
         self.speech = Some(Microphone {
             _cancel: ctx.cancellation_token.clone().drop_guard(),
             started_in: None,
@@ -1547,13 +1530,15 @@ impl Owner {
             recent: SessionMemory::default(),
             onset: SpeechOnset::default(),
             armed_until: None,
+            clock: clock.clone(),
             stop,
             events: SPEECH_STOP.sync_scope(signal, || {
-                crate::models::speech::open_controlled(
+                crate::models::speech::open_clocked(
                     self.models.speech.as_ref(),
                     ctx,
                     pcm,
                     &self.config,
+                    clock,
                 )
             }),
         });
@@ -1605,6 +1590,7 @@ impl Owner {
     pub(super) async fn speech_event(&mut self, input: VoiceInput) {
         let event = match input {
             VoiceInput::Raw(Some(Ok(SpeechEvent::EmergencyStop))) => {
+                tracing::info!(state = ?self.status.state, "Session stopped by three claps");
                 let _ = self.interrupt(Terminated).await;
                 return;
             }
@@ -1619,6 +1605,7 @@ impl Owner {
                     || self.status.state == Reviewing
                     || (self.voice_grant.is_none() && self.authority.current_owner().is_some())
                 {
+                    self.early.timeline.dropped();
                     return;
                 }
                 self.speech
@@ -1634,8 +1621,10 @@ impl Owner {
                         .await;
                 } else {
                     if self.acquire_voice_grant().is_err() {
+                        self.early.timeline.dropped();
                         return;
                     }
+                    self.early.timeline.command_started();
                     self.begin_turn();
                     self.command_acted = false;
                     self.command_origin = Some(CommandOrigin::CommittedSpeech);
@@ -1664,10 +1653,12 @@ impl Owner {
                     | "стоп"
                     | "остановись"
                     | "экстренная остановка" => {
+                        tracing::info!(heard = %text.trim(), "Session stopped by a spoken stop");
                         let _ = self.interrupt(Terminated).await;
                         return;
                     }
                     "cancel" | "取消" | "отмена" | "отмени" | "отменить" => {
+                        tracing::info!(heard = %text.trim(), "Session paused by a spoken cancel");
                         let _ = self.interrupt(Paused).await;
                         return;
                     }
@@ -1686,13 +1677,18 @@ impl Owner {
                 if *mic.started_in.get_or_insert(generation) != generation {
                     return;
                 }
-                let command = match addressed(&self.config, &text) {
+                let wake = addressed(&self.config, &text);
+                let heard = !text.trim().is_empty() && (wake.is_some() || mic.armed());
+                let command = match wake {
                     Some(command) => command,
                     None if mic.armed() => text.trim(),
                     None => "",
                 }
                 .to_owned();
                 self.partial(command);
+                if !text.trim().is_empty() {
+                    self.early_interim(heard);
+                }
                 return;
             }
             Some(Ok(SpeechEvent::Final(text))) => {
@@ -1706,6 +1702,9 @@ impl Owner {
                     mic.check = None;
                     return;
                 }
+                let voice_end = mic.clock.marks().voice_end;
+                self.early.timeline.final_transcript(voice_end);
+                let mic = self.speech.as_mut().unwrap();
                 let armed = mic
                     .armed_until
                     .take()
@@ -1717,6 +1716,9 @@ impl Owner {
                     armed,
                     "Voice transcript"
                 );
+                if wake.is_none() && !armed && self.config.wake_enabled && !text.trim().is_empty() {
+                    tracing::info!(heard = %text.trim(), "Transcript ignored: it does not start with a wake word");
+                }
                 let (check_text, command) = match wake {
                     Some(rest) if self.config.wake_enabled && rest.trim().is_empty() => {
                         // "Claude." alone: the command follows in the next utterance.
@@ -1756,6 +1758,8 @@ impl Owner {
                 mic.started_in = None;
                 mic.check = None;
                 self.partial(String::new());
+                // Whatever this utterance led to has started by now.
+                self.early.timeline.dropped();
                 return;
             }
             Some(Ok(SpeechEvent::Audio(pcm)))
@@ -1823,6 +1827,8 @@ impl Owner {
                 }
                 if let Some(mic) = &mut self.speech {
                     mic.started_in = Some(self.status.generation_id);
+                    let onset = mic.clock.marks().onset;
+                    self.early.timeline.speech_started(onset);
                 }
                 return;
             }

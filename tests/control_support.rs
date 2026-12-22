@@ -65,6 +65,8 @@ pub struct Harness {
     /// Requested compactions, answered by the test.
     pub compactions: Mutex<Vec<futures::channel::oneshot::Sender<Result<Compaction, ModelError>>>>,
     pub brain_inputs: Arc<Mutex<Vec<BrainInput>>>,
+    /// Fork: Brain::prewarm calls (early start).
+    pub prewarms: AtomicU64,
     pub goals: Mutex<Vec<MotorGoal>>,
     pub motor_events: Mutex<Option<Vec<MotorEvent>>>,
     pub checks: Mutex<Vec<Check>>,
@@ -83,6 +85,8 @@ pub struct Harness {
     pub applied: Mutex<Vec<(u64, Primitive)>>,
     pub scenes: Mutex<Vec<Scene>>,
     pub trace: Mutex<Vec<&'static str>>,
+    /// The captured monitor and every display, instead of one fixed screen.
+    pub screen: Mutex<Option<(Rect, Vec<MonitorInfo>)>>,
 }
 
 pub fn config() -> ControlConfig {
@@ -190,18 +194,21 @@ impl DesktopBackend for Harness {
             }
             let mut frame = RgbaImage::new(64, 48);
             frame.get_pixel_mut(31, 23).0[1] = self.pixel.load(Ordering::Relaxed);
-            let bounds = Rect {
-                x: -20,
-                y: 10,
-                width: 640,
-                height: 480,
-            };
+            let (bounds, monitors) = self.screen.lock().unwrap().clone().unwrap_or((
+                Rect {
+                    x: -20,
+                    y: 10,
+                    width: 640,
+                    height: 480,
+                },
+                vec![],
+            ));
             Ok(Observation {
                 observation_id: self.captures.fetch_add(1, Ordering::Relaxed) + 1,
                 captured_at: Instant::now(),
                 bounds,
                 frame: Arc::new(frame),
-                monitors: vec![],
+                monitors,
                 active_window: Some(WindowInfo {
                     editable: Some(true),
                     id: self.window.load(Ordering::Relaxed).to_string(),
@@ -402,6 +409,11 @@ impl Brain for Harness {
         let (tx, rx) = futures::channel::oneshot::channel();
         self.compactions.lock().unwrap().push(tx);
         Box::pin(async move { rx.await.unwrap_or(Err(ModelError::Cancelled)) })
+    }
+
+    fn prewarm(&self, _ctx: Ctx) -> BoxFuture<'static, ()> {
+        self.prewarms.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async {})
     }
 
     fn open(&self, ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
