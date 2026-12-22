@@ -107,7 +107,7 @@ model = "whisper-1"
 
 Under `[control]`:
 - `execution_mode`:
-  - `"yolo"` (fork addition, alias `"no_confirm"`): runs every action directly, including the ones `standard` always confirms (Enter, Delete, Cmd+Q, "send", "delete", shell words). No `Confirm` card appears. Physical takeover, double `Escape`, `Stop` and the repeat guard still interrupt. It can only be chosen locally (settings file, `deskdive ui`, HUD panel); MCP clients and models cannot switch into it.
+  - `"yolo"` (fork addition, alias `"no_confirm"`): runs every action directly, including the ones `standard` always confirms (Enter, Delete, Cmd+Q, "send", "delete", shell words). No `Confirm` card appears. Physical takeover, double `Escape`, `Stop` and the repeat guard still interrupt. It can only be chosen locally (settings file or `deskdive ui`); MCP clients and models cannot switch into it.
   - `"standard"` (default): runs routine actions directly and pauses risky actions at the local `Confirm` card.
   - `"confirm_all"`: asks for local confirmation before every action.
   - `"dry_run"`: plans and reports actions without touching the desktop (`executed = false`).
@@ -119,10 +119,13 @@ Under `[control]`:
 Under `[ui]`:
 - `locale`: `"en"`, `"zh-cn"`, `"ja"`, `"ko"`, `"es"`, `"pt-br"`, `"ru"`
 - `hud_style`: `"pill"`, `"companion"`, `"tray_only"`
-- `hud_anchor`: `"top_left"`, `"top_right"`, `"middle_left"`, `"middle_right"`, `"bottom_left"`, `"bottom_right"`
+- `hud_anchor`: `"top_left"`, `"top_right"`, `"middle_left"`, `"middle_right"`, `"bottom_left"`, `"bottom_right"`. Places the `companion` style; the `pill` style uses `hud_position`.
+- `hud_position`: where the Pill was last dropped, for example `{ monitor = "69733382", x = 0.5, y = 0.0 }`. On macOS, drag the Pill by its body to move it; DeskDive daemon sessions save the drop here. `x` and `y` are fractions (`0.0` to `1.0`) of the free room on that monitor's work area. If the monitor is gone, the same fractions apply on `monitor_id` or the primary monitor. Remove the line to put the Pill back at the top center.
 - `hud_scale`: `0.5` to `3.0`
 
 These preferences can be changed persistently in `deskdive ui` (`4 System`) or by editing `deskdive.toml`, and temporarily overridden per command via `--locale`, `--hud-style`, `--hud-anchor`, `--hud-scale`, and `--skin`.
+
+The Pill's quick panel (click the Pill's body) shows the session status and model route, Pause or Resume, Mic on or off, Stop or Start, New conversation, and Quit. A stopped Pill shows Start, which brings the session back to listening.
 
 ## Optional local recording, watch, EOT, and provider timeouts
 
