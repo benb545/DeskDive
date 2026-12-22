@@ -98,9 +98,21 @@ model = "whisper-1"
 - Credentials are whatever Claude Code resolves on the machine: `ANTHROPIC_API_KEY` when set, otherwise the local Claude Code login. Anthropic's terms allow the claude.ai login for your own use; a product offered to other people must use an API key.
 - The sidecar loads no Claude Code settings, hooks, skills, plugins, built-in tools or MCP servers other than the desktop tools, and keeps no transcripts on disk.
 - Replies are not spoken by default. `DESKDIVE_CLAUDE_SPEAK=1` speaks them with macOS `say` through DeskDive's own audio output, so the microphone ignores them; `DESKDIVE_CLAUDE_VOICE` picks a voice, and Hebrew replies use Carmit.
-- `scripts/claude-voice.sh` starts the whisper.cpp server and the daemon (`stop` and `status` too). With an always-on microphone and the `yolo` mode, keep `wake_enabled = true` so that only speech starting with a wake word is acted on.
+- `scripts/claude-voice.sh` starts the whisper.cpp server and the daemon (`stop` and `status` too). It runs whisper with Hebrew forced, a list of names as the prompt, non-speech tokens suppressed and Silero's voice check when `~/models/vad/ggml-silero-v6.2.0.bin` exists; `WHISPER_LANG`, `WHISPER_PROMPT` and `WHISPER_VAD_MODEL` override them (see the script header). With an always-on microphone and the `yolo` mode, keep `wake_enabled = true` so that only speech starting with a wake word is acted on.
 - With wake words on, the microphone stays open while the session is paused or stopped. A command that starts with a wake word resumes the session and runs as a new turn; other speech leaves it paused. The daemon log names the cause of every pause.
 - In a quiet room where speech at normal volume is missed or its first word is clipped, `speech_sensitivity = "high"` under `[control]` lowers the energy gate's onset to twice the learned floor, lets speech raise that floor more slowly and keeps 400 ms of audio from before the onset. The default `standard` keeps the upstream tuning, which also suits noisy microphones. The daemon log shows each onset's level and floor.
+- `speech_sensitivity = "neural"` (fork) replaces the energy gate with a small neural voice detector built into DeskDive (Earshot, no download). It tells speech from a fan, a cough or a click by its sound rather than its loudness, so the macOS input volume no longer decides what is heard, and it keeps 600 ms of audio from before the onset. An utterance ends after `min_silence_ms` without voice; when the interim transcript at that pause stops mid-phrase ("open Chrome and", "תפתח את"), it waits that long once more. Less than 350 ms of voice is dropped as a sound, and so are transcripts that are only a sound annotation ("*cough*", "[Music]") or a phrase whisper invents for noise ("Thank you.", "תודה") on under 2 s of voice. Suggested lines, measured in `tools/voice-eval/README.md`:
+
+  ```toml
+  [control]
+  speech_sensitivity = "neural"
+  min_silence_ms = 1000
+  early_asr_ms = 300
+  ```
+- At each pause of `early_asr_ms` the daemon transcribes the utterance so far and offers it as a preview (`Partial`); the final transcript reuses it when no speech followed.
+- The last word of a wake word that has at least four letters also matches spellings that sound like it, at the start of a transcript only: "Claude" matches "Clod", "Cloud", "Clawed", "Klaud", "Clause", "קלאוד", "כלוד", "ל-קלוד" and "לוד" (its first consonant clipped), but not "Cloudy", "Closed", "Cold" or "כלומר". A sentence that starts with "Cloud" is therefore addressed. Other wake words keep their exact spelling.
+- The daemon log explains every lost command: each speech segment with its outcome (`committed`, `discarded` and why, `rolled` at 30 s), each dropped transcript with its reason, each transcript ignored for lacking a wake word, and the source of every stop or pause (spoken stop, three claps with their peaks and gaps, overlay button, panel, CLI or MCP request, closed channel).
+- `DESKDIVE_SAVE_CLIPS=<dir>` in the daemon's environment saves each utterance it cut as a WAV file with its transcript in a `.txt` file next to it, including discarded ones and why. Off by default; the files hold your voice, so delete them after tuning.
 - On several monitors, `follow_active_monitor = true` under `[control]` shows the Brain only the monitor holding the active window, checked again on every screenshot, instead of all displays squeezed into one image. `monitor_id`, when set, takes precedence.
 
 ## Execution modes, pacing, and HUD settings
