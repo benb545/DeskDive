@@ -558,6 +558,9 @@ impl Transcriber {
             let mut prefix = String::new();
             let mut discard = false;
             let mut epoch = 0;
+            // Neural mode: speech went on after the pause the active request
+            // covers, so its result is an interim transcript, not reusable.
+            let mut interim = false;
             loop {
                 tokio::select! {
                     biased;
@@ -567,11 +570,16 @@ impl Transcriber {
                         Some(Segment::Early(samples)) => {
                             if !discard {
                                 epoch = hint.epoch();
+                                interim = false;
                                 active = Some(request(samples, prefix.is_empty()));
                             }
                         }
                         Some(Segment::Retract) => {
-                            active = None;
+                            if neural && active.is_some() {
+                                interim = true;
+                            } else {
+                                active = None;
+                            }
                             text = None;
                             events.emit(SpeechEvent::Partial(String::new())).await?;
                         }
@@ -583,6 +591,9 @@ impl Transcriber {
                         Some(Segment::Upload { samples, finish, speech }) => {
                             if let Some(clips) = &mut clips {
                                 clips.extend(&samples);
+                            }
+                            if std::mem::take(&mut interim) {
+                                active = None;
                             }
                             if let Some(done) = text.take() {
                                 append_segment(&mut prefix, &done);
@@ -637,10 +648,16 @@ impl Transcriber {
                             Ok(done) => {
                                 let mut hypothesis = preview(&prefix);
                                 append_segment(&mut hypothesis, &done);
-                                hint.offer(epoch, &hypothesis);
-                                events.emit(SpeechEvent::Partial(preview(&hypothesis))).await?;
-                                text = Some(done);
+                                if std::mem::take(&mut interim) {
+                                    // The utterance so far, after its retraction.
+                                    events.emit(SpeechEvent::Partial(preview(&hypothesis))).await?;
+                                } else {
+                                    hint.offer(epoch, &hypothesis);
+                                    events.emit(SpeechEvent::Partial(preview(&hypothesis))).await?;
+                                    text = Some(done);
+                                }
                             }
+                            Err(_) if std::mem::take(&mut interim) => {}
                             Err(_) => hint.offer_failure(epoch),
                         }
                     }

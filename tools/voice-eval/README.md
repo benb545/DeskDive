@@ -107,6 +107,13 @@ installed here; SpeechTranscriber has no Hebrew, so it was not compared.
 |---|---|---|---|
 | Request time (median of 5, two sessions) | 0.57-0.67 s | 0.62-0.69 s | 0.71-0.77 s |
 
+Through the pipeline in real time (`gate --speed 1`, 27 quiet scenes), a
+cumulative interim transcript reached the dialogue before the final one in 8
+scenes with `early_asr_ms = 300` and in 12 with `100`, with no change in
+missed, clipped or cut commands or the 1.4 s median end. The pause rule that
+waits longer for an unfinished phrase never fired here: whisper ends nearly
+every phrase of this corpus with a full stop.
+
 Between consecutive interim transcripts of the same command (15 pairs, 56
 earlier words), 38% of the earlier words came back as an unchanged prefix,
 64% came back in order, and 3 pairs kept the whole earlier transcript. Most

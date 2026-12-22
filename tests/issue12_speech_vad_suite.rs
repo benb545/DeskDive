@@ -1183,3 +1183,46 @@ async fn neural_drops_recognizer_phantoms() {
         server.await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn neural_offers_the_utterance_so_far_after_speech_resumes() {
+    // The interim transcript of a short pause arrives after the speaker went
+    // on: it is still offered as the cumulative transcript so far, after the
+    // retraction, and the final transcript comes from a fresh request.
+    let (stt, listener) = local_base().await;
+    let (mic, rx) = unbounded();
+    let mut events = speech::open_controlled(stt.as_ref(), context(), rx.boxed(), &neural(1000, 300));
+    let mut next = async || tokio::time::timeout(Duration::from_secs(5), events.try_next()).await.unwrap().unwrap();
+    // The detector lingers about 800 ms on this synthetic voice: a 1.5 s
+    // pause passes early_asr_ms but not min_silence_ms.
+    mic.unbounded_send([hiss(1.0, 180.0, 13), voice(1.0, 450.0), hiss(1.5, 180.0, 14)].concat()).unwrap();
+    assert_eq!(next().await, Some(SpeechEvent::SpeechStarted));
+    // The pause's request is in flight, unanswered, when speech resumes.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    mic.unbounded_send(voice(1.0, 450.0)).unwrap();
+    assert_eq!(next().await, Some(SpeechEvent::Partial(String::new())));
+    let first = reply(&listener, true, "200 OK", r#"{"text":"Claude, open Chrome"}"#);
+    tokio::time::timeout(Duration::from_secs(5), first).await.expect("no request at the pause");
+    assert_eq!(next().await, Some(SpeechEvent::Partial("Claude, open Chrome".into())));
+    let server = tokio::spawn(async move {
+        reply(&listener, true, "200 OK", r#"{"text":"Claude, open Chrome and go to kela.com."}"#).await
+    });
+    mic.unbounded_send(hiss(3.0, 180.0, 15)).unwrap();
+    let mut rest = Vec::new();
+    while let Some(event) = next().await {
+        let ended = event == SpeechEvent::SpeechEnded;
+        rest.push(event);
+        if ended {
+            break;
+        }
+    }
+    assert!(
+        rest.ends_with(&[
+            SpeechEvent::Final("Claude, open Chrome and go to kela.com.".into()),
+            SpeechEvent::SpeechEnded
+        ]),
+        "{rest:?}"
+    );
+    let wav = server.await.unwrap();
+    assert!(wav.len() > 2 * 16_000 + 12_800, "the final request lacks the second phrase");
+}
