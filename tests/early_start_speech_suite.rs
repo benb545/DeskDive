@@ -126,6 +126,14 @@ fn split(seen: &[Seen]) -> (&[Seen], &Seen) {
 /// A local recognizer answering every request with the number of samples it
 /// carried, after `delay`, any number at a time.
 async fn recognizer(delay: Duration) -> (Arc<dyn Speech>, Arc<Mutex<Vec<Seen>>>) {
+    recognizer_saying(delay, "").await
+}
+
+/// The same, each answer starting with `prefix`.
+async fn recognizer_saying(
+    delay: Duration,
+    prefix: &'static str,
+) -> (Arc<dyn Speech>, Arc<Mutex<Vec<Seen>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let profile = ProfileConfig {
         adapter: "openai-stt".into(),
@@ -178,7 +186,7 @@ async fn recognizer(delay: Duration) -> (Arc<dyn Speech>, Arc<Mutex<Vec<Seen>>>)
                     log.len() - 1
                 };
                 tokio::time::sleep(delay).await;
-                let json = format!(r#"{{"text":"heard {samples}"}}"#);
+                let json = format!(r#"{{"text":"{prefix}heard {samples}"}}"#);
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
                     json.len()
@@ -401,5 +409,93 @@ async fn no_interim_is_taken_once_the_voice_has_stopped() {
     assert!(
         matches!(events[events.len() - 2], SpeechEvent::Final(_)),
         "{events:?}"
+    );
+}
+
+// ---------------------------------------------------------------- captions
+
+#[path = "control_support.rs"]
+#[allow(dead_code, unused_imports)]
+mod support;
+
+/// The whole path, as the daemon runs it: microphone audio through the
+/// neural detector and the recognizer to the owner's captions. With
+/// interims on, the Pill shows words while the user is still speaking.
+#[tokio::test]
+async fn captions_show_words_while_the_user_is_still_speaking() {
+    use deskdive::control::start_control;
+    use deskdive::models::{LocalDecider, ModelBundle};
+    use deskdive::overlay::HudCueKind;
+    let (stt, _) = recognizer_saying(Duration::from_millis(50), "Claude, ").await;
+    let recorder = support::Recorder::listening(false);
+    let io = &recorder.io;
+    let _control = start_control(
+        ControlConfig {
+            wake_enabled: true,
+            wake_words: vec!["claude".into()],
+            speech_sensitivity: SpeechSensitivity::Neural,
+            min_silence_ms: 1000,
+            early_asr_ms: 300,
+            interim_ms: 500,
+            ..support::config()
+        },
+        io.clone(),
+        recorder.clone(),
+        Some(io.clone()),
+        ModelBundle {
+            decider: Arc::new(LocalDecider {
+                wake_words: vec!["claude".into()],
+            }),
+            speech: stt,
+            brain: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+    let mic = io.microphones.lock().unwrap()[0].clone();
+    // 1 s of room, 4 s of voice, then quiet, at four times real time.
+    let (before, voiced, after) = (
+        hiss(1.0, 180.0, 21),
+        voice(4.0, 450.0),
+        hiss(3.0, 180.0, 22),
+    );
+    let mut voice_ended = None;
+    for (part, audio) in [before, voiced, after].iter().enumerate() {
+        for chunk in audio.chunks(320) {
+            mic.unbounded_send(chunk.to_vec()).unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        if part == 1 {
+            voice_ended = Some(Instant::now());
+        }
+    }
+    let voice_ended = voice_ended.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while io.brain_inputs.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the command reached the brain");
+    let cues = recorder.cues.lock().unwrap().clone();
+    let captions: Vec<_> = cues
+        .iter()
+        .filter_map(|cue| match &cue.kind {
+            HudCueKind::Caption(update) => Some((cue.at, update.clone())),
+            _ => None,
+        })
+        .collect();
+    let early = captions
+        .iter()
+        .filter(|(at, u)| !u.is_final && *at < voice_ended)
+        .count();
+    assert!(early >= 2, "{captions:?}");
+    assert!(captions.last().unwrap().1.is_final, "{captions:?}");
+    assert!(
+        recorder.partials().is_empty(),
+        "never both partials and captions"
     );
 }

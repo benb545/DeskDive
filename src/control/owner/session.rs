@@ -182,7 +182,7 @@ impl Owner {
     pub(super) async fn set_muted(&mut self, muted: bool) {
         self.muted = muted;
         if muted {
-            self.partial(String::new());
+            self.partial_over();
             self.speech = None;
             if self.status.state == Listening {
                 self.status.state = Ready;
@@ -213,7 +213,8 @@ impl Owner {
 
     pub(super) fn clear_turn(&mut self) {
         self.early_clear();
-        self.partial(String::new());
+        self.partial_over();
+        self.caption_forget();
         self.repeats.reset();
         self.progress = gate::ProgressGuard::default();
         self.cancel_work();

@@ -407,7 +407,10 @@ impl Brain for Harness {
         })
     }
 
-    fn compact<'a>(&'a self, _session_id: &'a str) -> BoxFuture<'a, Result<Compaction, ModelError>> {
+    fn compact<'a>(
+        &'a self,
+        _session_id: &'a str,
+    ) -> BoxFuture<'a, Result<Compaction, ModelError>> {
         let (tx, rx) = futures::channel::oneshot::channel();
         self.compactions.lock().unwrap().push(tx);
         Box::pin(async move { rx.await.unwrap_or(Err(ModelError::Cancelled)) })
@@ -633,6 +636,33 @@ impl Recorder {
             .filter_map(|cue| match &cue.kind {
                 HudCueKind::Partial(text) => Some(text.clone()),
                 _ => None,
+            })
+            .collect()
+    }
+
+    /// Fork: the live captions sent, `None` for a cleared one.
+    pub fn caption_updates(&self) -> Vec<Option<deskdive::overlay::CaptionUpdate>> {
+        self.cues
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|cue| match &cue.kind {
+                HudCueKind::Caption(update) => Some(Some(update.clone())),
+                HudCueKind::CaptionCleared => Some(None),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Fork: the captions sent as text: an interim as heard, a final one
+    /// after "final: ", and "cleared".
+    pub fn captions(&self) -> Vec<String> {
+        self.caption_updates()
+            .into_iter()
+            .map(|update| match update {
+                Some(u) if u.is_final => format!("final: {}", u.text),
+                Some(u) => u.text,
+                None => "cleared".into(),
             })
             .collect()
     }

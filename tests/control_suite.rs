@@ -5901,7 +5901,7 @@ async fn wake_filters_pcm_and_background_before_provisional_and_committed_comman
         .push(Ok(Final("Diver in the room".into())));
     recorder.recognition.push(Ok(Partial("Dive, draft".into())));
     timeout(Duration::from_secs(1), async {
-        while recorder.partials().is_empty() {
+        while !recorder.captions().contains(&"Dive, draft".to_string()) {
             tokio::task::yield_now().await;
         }
     })
@@ -5910,7 +5910,11 @@ async fn wake_filters_pcm_and_background_before_provisional_and_committed_comman
     assert!(io.brains.lock().unwrap().is_empty());
     recorder.recognition.push(Ok(Final("Dive, draft".into())));
     until_inputs(io, 2).await;
-    assert_eq!(recorder.partials(), ["draft", ""]);
+    // Unaddressed speech is captioned too; nothing retracts a caption.
+    assert_eq!(
+        recorder.captions(),
+        ["final: Diver in the room", "Dive, draft", "final: Dive, draft"]
+    );
     assert!(matches!(&io.brain_inputs.lock().unwrap()[0],BrainInput::Text(t) if t=="draft"));
     assert_eq!(control.status().await.unwrap().state, SessionState::Running);
     recorder.recognition.push(Ok(Partial("Dive, stop".into())));
@@ -6132,7 +6136,7 @@ async fn streaming_previews_skip_addressability_and_only_finals_reach_the_decide
             .await
             .unwrap();
         timeout(Duration::from_secs(2), async {
-            while recorder.partials().len() <= index {
+            while recorder.captions().len() <= index {
                 tokio::task::yield_now().await;
             }
         })
@@ -6140,7 +6144,7 @@ async fn streaming_previews_skip_addressability_and_only_finals_reach_the_decide
         .unwrap();
         assert!(rx.try_recv().is_err(), "preview triggered addressability");
     }
-    let previews = recorder.partials();
+    let previews = recorder.captions();
     assert_eq!(previews[0], "draft");
     assert!(previews[1].ends_with('词') && previews[1].chars().count() <= 512);
     let committed = "final ".repeat(100);
@@ -6156,7 +6160,7 @@ async fn streaming_previews_skip_addressability_and_only_finals_reach_the_decide
     assert_eq!(ctx.command_origin, Some(CommandOrigin::CommittedSpeech));
     assert_eq!(text, committed);
     assert!(recent.is_empty() && rx.try_recv().is_err());
-    assert_eq!(recorder.partials().last().unwrap(), "");
+    assert_eq!(recorder.captions().last().unwrap(), &format!("final: {}", committed.trim()));
     io.brains.lock().unwrap()[0]
         .1
         .unbounded_send(BrainEvent::Finished)
@@ -6185,7 +6189,7 @@ async fn replaced_utterance_cannot_commit_after_a_local_command() {
     recorder.recognition.push(Ok(SpeechStarted));
     recorder.recognition.push(Ok(Partial("type stale".into())));
     timeout(Duration::from_secs(2), async {
-        while recorder.partials().is_empty() {
+        while recorder.captions().is_empty() {
             tokio::task::yield_now().await;
         }
     })
@@ -6201,6 +6205,8 @@ async fn replaced_utterance_cannot_commit_after_a_local_command() {
         .await
         .unwrap();
     assert!(recorder.io.applied.lock().unwrap().is_empty());
+    // Its final transcript belongs to the turn it was replaced in: no caption.
+    assert_eq!(recorder.captions(), ["type stale"]);
     assert_eq!(control.status().await.unwrap().state, SessionState::Running);
     control.stop().await.unwrap();
 }
@@ -7398,4 +7404,222 @@ async fn stopping_ends_the_brains_conversation_and_pausing_keeps_it() {
     assert!(io.ended.lock().unwrap().is_empty());
     control.stop().await.unwrap();
     assert_eq!(*io.ended.lock().unwrap(), [session]);
+}
+
+// ---------------------------------------------------------------- captions
+
+use deskdive::overlay::{CaptionAddress, CaptionUpdate};
+
+/// Lets the owner handle what was queued.
+async fn settle() {
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+}
+
+fn caption(text: &str, stable_words: usize, address: CaptionAddress, is_final: bool) -> Option<CaptionUpdate> {
+    Some(CaptionUpdate {
+        text: text.into(),
+        stable_words,
+        address,
+        is_final,
+    })
+}
+
+async fn until_captions(recorder: &Recorder, count: usize) -> Vec<Option<CaptionUpdate>> {
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let updates = recorder.caption_updates();
+            if updates.len() >= count {
+                break updates;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn an_addressed_utterance_is_captioned_as_it_grows() {
+    use deskdive::models::SpeechEvent::*;
+    let recorder = Recorder::listening(false);
+    let io = &recorder.io;
+    let _control = wake_control(&recorder).await;
+    recorder.recognition.push(Ok(SpeechStarted));
+    for heard in [" Claude, open", "", " Claude, open the", " Claude, open the file"] {
+        recorder.recognition.push(Ok(Partial(heard.into())));
+    }
+    recorder.recognition.push(Ok(Final(" Claude, open the file.".into())));
+    until_inputs(io, 2).await;
+    recorder.recognition.push(Ok(SpeechEnded));
+    settle().await;
+    use CaptionAddress::Addressed;
+    // The whole utterance with its wake word; the words two interims agree
+    // on are stable; the retraction changes nothing; all of the final is.
+    assert_eq!(
+        recorder.caption_updates(),
+        [
+            caption("Claude, open", 0, Addressed, false),
+            caption("Claude, open the", 2, Addressed, false),
+            caption("Claude, open the file", 3, Addressed, false),
+            caption("Claude, open the file.", 4, Addressed, true),
+        ]
+    );
+    assert!(recorder.partials().is_empty(), "never both partials and captions");
+    assert!(matches!(&io.brain_inputs.lock().unwrap()[0], BrainInput::Text(t) if t == "open the file."));
+}
+
+#[tokio::test]
+async fn unaddressed_speech_is_captioned_and_left_alone() {
+    use deskdive::models::SpeechEvent::*;
+    let recorder = Recorder::listening(false);
+    let io = &recorder.io;
+    let control = wake_control(&recorder).await;
+    recorder.recognition.push(Ok(SpeechStarted));
+    recorder.recognition.push(Ok(Partial(" I think we".into())));
+    recorder.recognition.push(Ok(Partial(" I think we should go".into())));
+    recorder.recognition.push(Ok(Final(" I think we should go.".into())));
+    recorder.recognition.push(Ok(SpeechEnded));
+    until_captions(&recorder, 3).await;
+    settle().await;
+    use CaptionAddress::Unaddressed;
+    assert_eq!(
+        recorder.caption_updates(),
+        [
+            caption("I think we", 0, Unaddressed, false),
+            caption("I think we should go", 3, Unaddressed, false),
+            caption("I think we should go.", 5, Unaddressed, true),
+        ]
+    );
+    assert!(io.brains.lock().unwrap().is_empty());
+    assert_eq!(control.status().await.unwrap().state, SessionState::Listening);
+}
+
+#[tokio::test]
+async fn a_lone_wake_word_arms_the_caption_of_the_next_utterance() {
+    use deskdive::models::SpeechEvent::*;
+    let recorder = Recorder::listening(false);
+    let io = &recorder.io;
+    let _control = wake_control(&recorder).await;
+    recorder.recognition.push(Ok(SpeechStarted));
+    recorder.recognition.push(Ok(Partial(" Claude".into())));
+    recorder.recognition.push(Ok(Final(" Claude.".into())));
+    recorder.recognition.push(Ok(SpeechEnded));
+    recorder.recognition.push(Ok(SpeechStarted));
+    recorder.recognition.push(Ok(Partial(" open mail".into())));
+    recorder.recognition.push(Ok(Final(" open mail.".into())));
+    until_inputs(io, 2).await;
+    use CaptionAddress::{Addressed, Armed};
+    assert_eq!(
+        recorder.caption_updates(),
+        [
+            caption("Claude", 0, Addressed, false),
+            caption("Claude.", 1, Armed, true),
+            // Its own words: nothing from the wake word's utterance is stable.
+            caption("open mail", 0, Armed, false),
+            caption("open mail.", 2, Addressed, true),
+        ]
+    );
+    assert!(matches!(&io.brain_inputs.lock().unwrap()[0], BrainInput::Text(t) if t == "open mail."));
+}
+
+#[tokio::test]
+async fn a_caption_clears_when_the_decider_turns_it_down_or_no_final_comes() {
+    use deskdive::models::{SpeechEvent::*, decider::*};
+    struct Refuses;
+    impl Decider for Refuses {
+        fn addressability(&self, _: Ctx, _: String) -> Decision<AddressabilityVerdict> {
+            Box::pin(async { Ok(AddressabilityVerdict::Ignore) })
+        }
+        fn addressability_with_context(&self, _: Ctx, _: String, _: Vec<String>) -> Decision<AddressabilityVerdict> {
+            Box::pin(async { Ok(AddressabilityVerdict::Ignore) })
+        }
+        fn verify_frames(&self, ctx: Ctx, input: VerifyFramesInput) -> Decision<Verdict> {
+            NoopDecider.verify_frames(ctx, input)
+        }
+        fn risk_escalation(&self, ctx: Ctx, input: RiskInput) -> Decision<RiskEscalation> {
+            NoopDecider.risk_escalation(ctx, input)
+        }
+        fn rerank_candidates(&self, ctx: Ctx, input: RerankInput) -> Decision<RerankVerdict> {
+            NoopDecider.rerank_candidates(ctx, input)
+        }
+    }
+    let recorder = Recorder::listening(false);
+    let io = &recorder.io;
+    let _control = start_control(
+        ControlConfig {
+            wake_enabled: true,
+            wake_words: vec!["claude".into()],
+            ..config()
+        },
+        io.clone(),
+        recorder.clone(),
+        Some(io.clone()),
+        ModelBundle {
+            decider: Arc::new(Refuses),
+            speech: recorder.clone(),
+            brain: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+    recorder.recognition.push(Ok(SpeechStarted));
+    recorder.recognition.push(Ok(Partial(" Claude is a nice".into())));
+    recorder.recognition.push(Ok(Final(" Claude is a nice name.".into())));
+    recorder.recognition.push(Ok(SpeechEnded));
+    until_captions(&recorder, 3).await;
+    // An utterance the recognizer dropped: no final transcript at all.
+    recorder.recognition.push(Ok(SpeechStarted));
+    recorder.recognition.push(Ok(Partial(" Claude, op".into())));
+    recorder.recognition.push(Ok(SpeechEnded));
+    until_captions(&recorder, 5).await;
+    settle().await;
+    use CaptionAddress::Addressed;
+    assert_eq!(
+        recorder.caption_updates(),
+        [
+            caption("Claude is a nice", 0, Addressed, false),
+            caption("Claude is a nice name.", 5, Addressed, true),
+            None,
+            caption("Claude, op", 0, Addressed, false),
+            None,
+        ]
+    );
+    assert!(io.brains.lock().unwrap().is_empty());
+}
+
+/// Live timing from the daemon log: the pause's interim transcript arrived
+/// 2 ms before the final one, and the command started at once. The final
+/// caption goes out before the turn's first cue, in the generation the
+/// running command is shown in, so the overlay can keep it on show.
+#[tokio::test]
+async fn the_final_caption_precedes_the_running_command_in_its_generation() {
+    use deskdive::models::SpeechEvent::*;
+    let recorder = Recorder::listening(false);
+    let io = &recorder.io;
+    let _control = wake_control(&recorder).await;
+    recorder.recognition.push(Ok(SpeechStarted));
+    recorder.recognition.push(Ok(Partial(" Claude, open the file".into())));
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    recorder.recognition.push(Ok(Final(" Claude, open the file.".into())));
+    until_inputs(io, 2).await;
+    let cues = recorder.cues.lock().unwrap().clone();
+    let (running_scene, running) = recorder.last();
+    assert_eq!(running_scene.pill, deskdive::overlay::PillState::Running);
+    let final_caption = cues
+        .iter()
+        .find(|cue| matches!(&cue.kind, HudCueKind::Caption(u) if u.is_final))
+        .expect("a final caption");
+    assert_eq!(final_caption.generation_id, running.generation_id);
+    assert!(cues.iter().all(|cue| cue.generation_id == running.generation_id));
+    let thinking = cues
+        .iter()
+        .find(|cue| matches!(cue.kind, HudCueKind::Phase(_)))
+        .expect("the turn's phase");
+    assert!(final_caption.seq < thinking.seq && final_caption.at <= thinking.at);
 }

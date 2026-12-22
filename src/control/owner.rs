@@ -17,6 +17,7 @@ use SessionState::*;
 
 pub(super) mod admission;
 pub(super) mod authority;
+mod caption;
 mod compaction;
 mod dialogue;
 use dialogue::{Destination, Dialogue, Microphone, ToolCall, TurnWork, next_work};
@@ -126,6 +127,8 @@ pub(super) struct Owner {
     hud_command: Option<Arc<str>>,
     hud_seq: Arc<AtomicU64>,
     has_partial: bool,
+    /// Fork: the live caption of the utterance being heard.
+    caption: caption::Captions,
     review_observation: Option<u64>,
     instant_turn: bool,
     command_origin: Option<CommandOrigin>,
@@ -239,6 +242,7 @@ impl Owner {
             hud_command: None,
             hud_seq: Arc::default(),
             has_partial: false,
+            caption: Default::default(),
             review_observation: None,
             instant_turn: false,
             command_origin: None,
