@@ -1560,6 +1560,8 @@ impl Owner {
         }
         let duplex = self.models.capabilities.brain_audio_input;
         let events = self.events.clone();
+        // Fork: how loud it is, for Jupie's aura, from these same packets.
+        let mut level = super::voice::VoiceLevel::new(self.overlay.clone());
         let pcm = audio
             .capture_16k()
             .inspect(move |chunk| {
@@ -1571,7 +1573,12 @@ impl Owner {
             .take_while(|chunk| futures::future::ready(chunk.is_ok()))
             .filter_map(move |chunk| {
                 // A duplex adapter distinguishes speaker echo from near-end speech.
-                futures::future::ready(chunk.ok().filter(|_| duplex || !audio.is_playing()))
+                let echo = !duplex && audio.is_playing();
+                let pcm = chunk.ok();
+                if let Some(pcm) = &pcm {
+                    level.heard(pcm, echo);
+                }
+                futures::future::ready(pcm.filter(|_| !echo))
             })
             .boxed();
         let ctx = self.context(CancellationToken::new());

@@ -170,6 +170,8 @@ struct Shared {
     trail: Arc<Mutex<MotionTrail>>,
     diagnostics: Arc<Mutex<Option<(f32, CaptureStrategy)>>>,
     character: Arc<Mutex<super::jupie::Inputs>>,
+    /// Jupie shows on screen: the owner measures the microphone for it.
+    voice_wanted: Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub struct NativeOverlay {
@@ -343,6 +345,7 @@ impl NativeOverlay {
                             done(Ok(()));
                         }
                     }
+                    hud.jupie_listens();
                 }
                 let _ = hud.windows.set_editing(false);
             })
@@ -501,6 +504,9 @@ impl Overlay for NativeOverlay {
             i.level = level;
             moved
         });
+    }
+    fn wants_voice_level(&self) -> bool {
+        self.shared.voice_wanted.load(Ordering::Relaxed)
     }
     fn card_told(&self, chars: usize) {
         self.character(|i| {

@@ -76,6 +76,9 @@ pub struct Harness {
     pub checks: Mutex<Vec<Check>>,
     pub capabilities: ModelCapabilities,
     pub microphones: Mutex<Vec<UnboundedSender<Pcm>>>,
+    /// Fork: the overlay shows the microphone level (Jupie), and the levels.
+    pub voice_wanted: AtomicBool,
+    pub voice_levels: Mutex<Vec<f32>>,
     pub speech_tokens: Mutex<Vec<CancellationToken>>,
     pub captures: AtomicU64,
     pub pixel: AtomicU8,
@@ -287,6 +290,14 @@ impl DesktopBackend for Harness {
 impl Overlay for Harness {
     fn presentation_slot(&self) -> &PresentationSlot {
         self.preview_surface.presentation_slot()
+    }
+
+    fn wants_voice_level(&self) -> bool {
+        self.voice_wanted.load(Ordering::Relaxed)
+    }
+
+    fn set_voice_level(&self, level: f32) {
+        self.voice_levels.lock().unwrap().push(level);
     }
 
     fn supports_confirmation(&self) -> bool {

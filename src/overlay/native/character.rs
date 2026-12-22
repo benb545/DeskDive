@@ -127,6 +127,15 @@ impl<S: Surfaces> Hud<S> {
         }
     }
 
+    /// Tell the owner whether to measure the microphone: only while the
+    /// Jupie face is on screen, not hidden for a capture.
+    pub(super) fn jupie_listens(&self) {
+        let on = self.layout.as_ref().is_some_and(|l| l.jupie.is_some())
+            && self.mapped
+            && self.hidden == 0;
+        self.shared.voice_wanted.store(on, Ordering::Relaxed);
+    }
+
     /// Something for the Jupie face to show: owner input or a timed change.
     pub(super) fn jupie_due(&self, now: Instant) -> bool {
         self.layout.as_ref().is_some_and(|l| l.jupie.is_some())
@@ -653,6 +662,29 @@ mod tests {
         pill.poll().unwrap();
         assert!(pill.windows.frames.is_empty());
         assert_eq!(pill.shared.character.lock().unwrap().reply, 0);
+    }
+
+    #[test]
+    fn the_owner_measures_the_microphone_only_while_jupie_is_on_screen() {
+        let mut h = hud(true, None);
+        let owner = overlay(&h);
+        h.jupie_listens();
+        assert!(!owner.wants_voice_level(), "nothing shown yet");
+        show(&mut h, PillState::Listening);
+        h.jupie_listens();
+        assert!(owner.wants_voice_level());
+        // Hidden for a capture, then back.
+        h.request(Command::Hide).unwrap();
+        h.jupie_listens();
+        assert!(!owner.wants_voice_level());
+        h.request(Command::Restore).unwrap();
+        h.jupie_listens();
+        assert!(owner.wants_voice_level());
+        // The Pill never asks.
+        let mut pill = hud(false, None);
+        show(&mut pill, PillState::Listening);
+        pill.jupie_listens();
+        assert!(!overlay(&pill).wants_voice_level());
     }
 
     #[test]

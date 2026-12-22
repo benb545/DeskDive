@@ -1534,6 +1534,68 @@ async fn final_speech_starts_brain_and_review_returns_only_the_confirmed_tool_re
     );
 }
 
+/// Fork: Jupie's aura hears the microphone through the owner's own capture
+/// stream, about 15 levels a second, and falls to zero as the microphone
+/// closes. Nothing is measured while the overlay does not ask.
+#[tokio::test]
+async fn the_microphone_level_reaches_the_overlay_that_asks_for_it() {
+    // A second of a 440 Hz tone at -25 dBFS RMS: conversational speech.
+    let tone: Pcm = (0..16_000)
+        .map(|i| (2_530.0 * (i as f32 * 0.1728).sin()) as i16)
+        .collect();
+    for wanted in [false, true] {
+        let io = Arc::new(Harness {
+            capabilities: ModelCapabilities {
+                speech_input: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        io.voice_wanted.store(wanted, Ordering::Relaxed);
+        let control = io.start().await;
+        let mic = io.microphones.lock().unwrap()[0].clone();
+        for packet in tone.chunks(320) {
+            mic.unbounded_send(packet.to_vec()).unwrap();
+        }
+        // The recognizer got every packet either way.
+        timeout(Duration::from_secs(2), async {
+            while io.speech_tokens.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        if !wanted {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            control.set_muted(true).await.unwrap();
+            assert!(io.voice_levels.lock().unwrap().is_empty());
+            continue;
+        }
+        timeout(Duration::from_secs(2), async {
+            while io.voice_levels.lock().unwrap().len() < 15 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("levels for a second of audio");
+        let levels = io.voice_levels.lock().unwrap().clone();
+        assert_eq!(levels.len(), 15, "{levels:?}");
+        assert!(levels.iter().all(|l| (0.0..=1.0).contains(l)), "{levels:?}");
+        // Rising at once; the first second assumes a quiet room.
+        assert!(levels[0] > 0.3 && levels[3] > 0.6, "{levels:?}");
+        // Muted: the microphone closes and the aura falls quiet.
+        control.set_muted(true).await.unwrap();
+        timeout(Duration::from_secs(2), async {
+            while io.voice_levels.lock().unwrap().last() != Some(&0.0) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("zero when the microphone closes");
+        assert_eq!(io.voice_levels.lock().unwrap().len(), 16);
+    }
+}
+
 #[tokio::test]
 async fn duplex_speech_forwards_pcm_and_barge_in_flushes_playback() {
     let io = duplex_harness();

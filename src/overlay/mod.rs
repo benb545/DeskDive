@@ -668,6 +668,11 @@ pub trait Overlay: Send + Sync {
     /// The microphone level, 0 to 1, about 15 times a second while the
     /// microphone is open. Moves Jupie's aura and mouth; other faces ignore it.
     fn set_voice_level(&self, _level: f32) {}
+    /// Whether a face on screen shows the microphone level: the owner
+    /// measures it only then.
+    fn wants_voice_level(&self) -> bool {
+        false
+    }
     /// Claude showed a card with this much text (see [`jupie::told`]).
     /// Jupie speaks for as long as it takes to read; other faces ignore it.
     fn card_told(&self, _chars: usize) {}

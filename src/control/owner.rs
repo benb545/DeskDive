@@ -31,6 +31,7 @@ pub(super) mod review;
 use review::Pending;
 mod takeover;
 mod timeline;
+mod voice;
 
 const MAX_AUDIO_CHUNKS: usize = 512;
 const MAX_AUDIO_SAMPLES: usize = 24_000 * 60;
