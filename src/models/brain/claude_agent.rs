@@ -9,7 +9,8 @@
 //! a command: it outlives each opened stream, so a pause, an interrupted command
 //! or the end of a turn keep what Claude has seen and done. A new conversation
 //! starts when the user stops or resets the session, the tool set changes, the
-//! sidecar fails, or no command came for [`CONVERSATION_IDLE_LIMIT`].
+//! sidecar stops, two turns in a row fail, or no command came for
+//! [`CONVERSATION_IDLE_LIMIT`].
 use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
@@ -337,6 +338,8 @@ struct Session {
     last: String,
     /// When the conversation last heard a command or finished one.
     active_at: Option<Instant>,
+    /// Turns in a row that failed.
+    failures: u32,
 }
 
 impl Session {
@@ -360,6 +363,7 @@ impl Session {
         self.answer.clear();
         self.last.clear();
         self.active_at = None;
+        self.failures = 0;
     }
 }
 
@@ -971,13 +975,20 @@ impl ClaudeAgent {
                 session.active_at = Some(Instant::now());
                 if line["ok"] != true {
                     session.epoch.abort_staged();
-                    // The SDK retries what can be retried. Start the next command afresh.
-                    session.end_conversation();
+                    session.user = None;
+                    session.failures += 1;
+                    // One failure, such as the API being down, leaves the
+                    // conversation usable. A second in a row starts afresh.
+                    if session.failures >= 2 {
+                        tracing::info!("Claude turns keep failing; starting a new conversation");
+                        session.end_conversation();
+                    }
                     return Err(ModelError::Unavailable(format!(
                         "Claude agent turn failed: {}",
                         line["error"].as_str().unwrap_or("unknown error")
                     )));
                 }
+                session.failures = 0;
                 let answer = std::mem::take(&mut session.answer);
                 let last = std::mem::take(&mut session.last);
                 if let Some(user) = session.user.take() {
@@ -1216,6 +1227,7 @@ while IFS= read -r line; do
       fi
       case "$line" in
         *slow*) ;;
+        *fail*) printf '%s\n' '{"type":"turn_end","ok":false,"cost_usd":0,"usage":null,"error":"error_during_execution"}' ;;
         *long*) printf '%s\n' \
           '{"type":"compact_start","trigger":"auto"}' \
           '{"type":"compact_end","trigger":"auto","ok":true,"summary":"Earlier work.","pre_tokens":5000,"post_tokens":300,"error":null}' \
@@ -1326,6 +1338,21 @@ done
         // Another session's stop leaves this conversation alone.
         agent.end_conversation("other").await;
         command(&agent, 3, "and again").await.unwrap();
+        assert_eq!(spawns(dir.path()), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn one_failed_turn_keeps_the_conversation_and_two_in_a_row_end_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = fake(dir.path(), SIDECAR_PROTOCOL);
+        command(&agent, 1, "draw a circle").await.unwrap();
+        assert!(command(&agent, 2, "fail once").await.is_err());
+        command(&agent, 3, "delete it").await.unwrap();
+        assert_eq!(spawns(dir.path()), 1);
+        assert!(command(&agent, 4, "fail").await.is_err());
+        assert!(command(&agent, 5, "fail again").await.is_err());
+        command(&agent, 6, "draw a square").await.unwrap();
         assert_eq!(spawns(dir.path()), 2);
     }
 
