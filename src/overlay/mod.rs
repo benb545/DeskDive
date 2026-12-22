@@ -7,6 +7,7 @@ use tokio::time::Instant;
 
 use crate::desktop::{NormPoint, Rect};
 
+mod caption;
 pub mod companion;
 mod fake;
 #[cfg(test)]
@@ -25,6 +26,7 @@ mod win32;
 #[cfg(target_os = "linux")]
 mod x11;
 
+pub use caption::{CaptionAddress, CaptionUpdate};
 pub use fake::{FakeOverlay, NoopOverlay};
 pub use layout::{DEFAULT_TOP_OFFSET, PillLayout};
 #[cfg(target_os = "macos")]
@@ -296,6 +298,12 @@ pub enum HudCueKind {
     ActionFinished,
     /// A line of text the pill shows for a few seconds.
     Notice(String),
+    /// The live caption of the utterance being heard: the full text so far.
+    /// The Pill shows its newest words and whether it is addressed.
+    Caption(CaptionUpdate),
+    /// The caption no longer applies (muted, cancelled, the wake window
+    /// lapsed): it fades out now.
+    CaptionCleared,
 }
 
 // The renderer owns trust and labels. OS surfaces only receive committed pixels.
@@ -394,6 +402,10 @@ trait Surfaces {
     /// The backend blurs the desktop behind the Pill and Quick Panel, so
     /// their fill can be translucent.
     fn supports_material(&self) -> bool {
+        false
+    }
+    /// The user asked the system for less motion: animations become fades.
+    fn reduce_motion(&self) -> bool {
         false
     }
     /// Show the drag affordance over the Pill body.

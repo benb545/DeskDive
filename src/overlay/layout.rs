@@ -524,6 +524,21 @@ impl PillLayout {
         self.live_width + text.saturating_sub(status)
     }
 
+    /// The width speech grows to, in device pixels: the cap, or less where
+    /// the display ends first.
+    pub(super) fn speech_cap(&self) -> u32 {
+        let available = self.bounds.x.abs_diff(self.host.x) + self.bounds.width;
+        ((448. * self.scale).round() as u32)
+            .min(available)
+            .max(self.live_width)
+    }
+
+    /// The Pill's width with a caption widened by `fraction`.
+    pub(super) fn caption_width(&self, fraction: f32) -> u32 {
+        let cap = self.speech_cap();
+        self.live_width + ((cap - self.live_width) as f32 * fraction.clamp(0., 1.)).round() as u32
+    }
+
     /// Grow into the usable space to the left of Stop, from the live width
     /// toward `want` (at most the speech cap) by `fraction`, keeping the right
     /// edge. Translate the local controls by exactly the same physical

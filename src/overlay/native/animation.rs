@@ -234,7 +234,11 @@ impl Animation {
             return;
         }
         match cue.kind {
-            HudCueKind::Partial(_) | HudCueKind::Pointer { .. } | HudCueKind::Notice(_) => {}
+            HudCueKind::Partial(_)
+            | HudCueKind::Pointer { .. }
+            | HudCueKind::Notice(_)
+            | HudCueKind::Caption(_)
+            | HudCueKind::CaptionCleared => {}
             HudCueKind::Phase(p) => {
                 self.phase = Some((p, cue.at));
                 if p != HudPhase::Dragging {

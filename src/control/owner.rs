@@ -56,7 +56,7 @@ enum Completion {
     Observed(Reply<Observation>, Result<Observation, ControlError>),
     Annotated(
         Destination,
-        Result<Vec<OverlayShape>, ControlError>,
+        Result<canvas::Sketch, ControlError>,
         Option<ResultMsg>,
     ),
 }
@@ -112,7 +112,7 @@ pub(super) struct Owner {
     overlay: Arc<dyn Overlay>,
     audio: Option<Arc<dyn AudioBackend>>,
     models: ModelBundle,
-    shapes: Vec<OverlayShape>,
+    shapes: canvas::Sketch,
     last_escape: Option<InputEvent>,
     takeover_until: Option<Instant>,
     progress: gate::ProgressGuard,
@@ -225,7 +225,7 @@ impl Owner {
             overlay,
             audio,
             models,
-            shapes: Vec::new(),
+            shapes: Default::default(),
             last_escape: None,
             takeover_until: None,
             progress: gate::ProgressGuard::default(),
@@ -913,17 +913,19 @@ impl Owner {
             Reviewing => PillState::Reviewing(self.pending.as_ref().unwrap().prompt.clone()),
             Terminated => PillState::Terminated,
         };
-        // The reference rectangle is only used by canvas shapes after a capture.
-        let bounds = self.last.as_ref().map(|o| o.bounds).unwrap_or(Rect {
-            x: 0,
-            y: 0,
-            width: 1,
-            height: 1,
+        // Shapes keep the reference rectangle they were drawn against.
+        let bounds = self.shapes.bounds().unwrap_or_else(|| {
+            self.last.as_ref().map(|o| o.bounds).unwrap_or(Rect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            })
         });
         Scene {
             revision: self.status.scene_revision,
             bounds,
-            shapes: self.shapes.clone(),
+            shapes: self.shapes.shapes().to_vec(),
             pill,
         }
     }
@@ -1528,20 +1530,24 @@ impl Owner {
         let mut scene = self.scene();
         let context = self.hud_context();
         scene.revision += 1;
-        if changes.is_empty() {
-            scene.shapes.clear();
-        }
-        scene.shapes.extend(changes);
+        let sketch = self.shapes.clone();
         let mut work = self.work_for(&reply);
         self.active_command = reply.active_tool();
         self.job = Some(Box::pin(async move {
             let result = async {
-                if !scene.shapes.is_empty() {
-                    scene.bounds = work.before().await?.bounds;
+                // Points refer to the capture this update was drawn on.
+                let sketch = if changes.is_empty() {
+                    canvas::Sketch::default()
+                } else {
+                    sketch.with(&work.before().await?, changes)?
+                };
+                if let Some(bounds) = sketch.bounds() {
+                    scene.bounds = bounds;
                 }
+                scene.shapes = sketch.shapes().to_vec();
                 work.wait(work.overlay.present_hud(scene.clone(), context))
                     .await?;
-                Ok(scene.shapes)
+                Ok(sketch)
             }
             .await;
             (work, Completion::Annotated(reply, result, receipt))

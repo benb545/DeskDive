@@ -73,7 +73,9 @@ reading; ask only when two readings would lead to different actions that matter.
 - Each user message and each tool result carries the newest screenshot. It can \
 span several monitors side by side; black areas are gaps between monitors, \
 never click them. Points are fractions of that screenshot: (0,0) top left, \
-(1,1) bottom right.
+(1,1) bottom right. Drawing uses the same fractions, never pixels: a box's x, \
+y, width and height are fractions of the screenshot, and a circle's radius is \
+a fraction of the screenshot width.
 - Prefer reliable routes over hunting for small targets: keyboard shortcuts, \
 typing, and semantic_action, whose intent is exactly one of launch_app (start \
 or bring forward an app by name, e.g. \"Google Chrome\"), focus_window (a \
@@ -974,7 +976,7 @@ impl ClaudeAgent {
                             .into(),
                     )
                 } else {
-                    tools::checked(self.settings.motor, &name, args, true)
+                    tools::checked(self.settings.motor, &name, args, true, session.scene.frame)
                 };
                 match checked {
                     Ok((update, _)) => {

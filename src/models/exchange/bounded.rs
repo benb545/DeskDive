@@ -436,10 +436,13 @@ impl<C: Codec> Client<C> {
                 return Err(invalid_response());
             }
             turn.extend(reply.items);
-            match history
-                .epoch
-                .batch(config.motor, reply.calls.iter(), C::CHAT, config.blocks)
-            {
+            match history.epoch.batch(
+                config.motor,
+                reply.calls.iter(),
+                C::CHAT,
+                config.blocks,
+                scene.frame,
+            ) {
                 Ok((updates, finish)) => break (reply.calls, updates, finish, reply.text),
                 Err(batch) => {
                     recovery.retry(batch.error)?;

@@ -164,6 +164,20 @@ impl Display {
     }
 }
 
+/// The Accessibility setting "Reduce motion". Main thread only.
+pub(super) fn reduce_motion() -> bool {
+    let _pool = Pool::new();
+    unsafe {
+        let workspace = msg!(class(c"NSWorkspace"), c"sharedWorkspace", Id);
+        !workspace.is_null()
+            && msg!(
+                workspace,
+                c"accessibilityDisplayShouldReduceMotion",
+                ObjcBool
+            ) != NO
+    }
+}
+
 pub(super) fn post_wake() {
     let _pool = Pool::new();
     unsafe {

@@ -6,9 +6,12 @@ use cosmic_text::{
 };
 use tiny_skia::{FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
+use super::caption::CaptionFrame;
 use super::layout::PillPart;
 use super::*;
 use crate::i18n::{I18nCatalog, MsgKey};
+
+mod caption;
 
 const INK: Color = Color::rgb(244, 241, 234);
 const ACCENT: Color = Color::rgb(217, 78, 40);
@@ -521,6 +524,12 @@ pub(super) struct Renderer {
     cache: SwashCache,
     pub(super) displays: Vec<crate::desktop::MonitorInfo>,
     recording_type: Option<RecordingType>,
+    /// Caption word rasters by text, scale and height.
+    words: std::collections::HashMap<(String, u32, u32), caption::WordRaster>,
+    /// Whether a script's own face is installed.
+    families: std::collections::HashMap<&'static str, bool>,
+    /// The space between caption words at a scale.
+    caption_gap: Option<(f32, f32)>,
 }
 
 #[derive(Clone, Copy)]
@@ -565,9 +574,9 @@ pub(super) fn stroke(pixels: &mut Pixmap, path: &Path, color: Color, width: f32)
     pixels.stroke_path(path, &paint(color), &stroke, Transform::identity(), None);
 }
 
-fn outline(canvas: &mut Pixmap, path: &Path) {
-    stroke(canvas, path, alpha(COAL, 0.9), 3.5);
-    stroke(canvas, path, INK, 1.5);
+fn outline(canvas: &mut Pixmap, path: &Path, scale: f32) {
+    stroke(canvas, path, alpha(COAL, 0.9), 3.5 * scale);
+    stroke(canvas, path, INK, 1.5 * scale);
 }
 
 pub(super) fn fill(pixels: &mut Pixmap, path: &Path, color: Color) {
@@ -748,6 +757,9 @@ impl Renderer {
             cache: SwashCache::new(),
             displays: vec![],
             recording_type: None,
+            words: Default::default(),
+            families: Default::default(),
+            caption_gap: None,
         }
     }
 
@@ -1036,7 +1048,9 @@ impl Renderer {
             );
             return Ok(canvas);
         }
-        // Annotation sizes and coordinates are physical desktop pixels.
+        // Annotation sizes and coordinates are physical desktop pixels. Lines
+        // follow the scale factor of the display under each shape.
+        let display = |(x, y): (f32, f32)| (workspace.x + x as i32, workspace.y + y as i32);
         let pos = |p: NormPoint| -> Result<_, OverlayError> {
             let (x, y) = p
                 .to_pixel(scene.bounds)
@@ -1047,23 +1061,33 @@ impl Renderer {
             ))
         };
         for shape in &scene.shapes {
-            let path = match shape {
+            let (path, lines) = match shape {
                 OverlayShape::Circle { center, radius_px } => {
                     let (x, y) = pos(*center)?;
                     if !radius_px.is_finite() || *radius_px <= 0.0 {
                         return Err(OverlayError::Backend(format!("radius_px {radius_px}")));
                     }
-                    PathBuilder::from_circle(x, y, *radius_px as f32)
+                    let lines = self.scale_at(display((x, y)), 1.);
+                    (PathBuilder::from_circle(x, y, *radius_px as f32), lines)
                 }
-                OverlayShape::Box { bounds } => rounded(
-                    Rect {
+                OverlayShape::Box { bounds } => {
+                    let middle = (
+                        bounds.x.saturating_add((bounds.width / 2) as i32),
+                        bounds.y.saturating_add((bounds.height / 2) as i32),
+                    );
+                    let lines = self.scale_at(middle, 1.);
+                    let local = Rect {
                         x: bounds.x.saturating_sub(workspace.x),
                         y: bounds.y.saturating_sub(workspace.y),
                         ..*bounds
-                    },
-                    6.0,
-                ),
-                OverlayShape::Arrow { from, to } => arrow(pos(*from)?, pos(*to)?, 1.),
+                    };
+                    (rounded(local, 6. * lines), lines)
+                }
+                OverlayShape::Arrow { from, to } => {
+                    let from = pos(*from)?;
+                    let lines = self.scale_at(display(from), 1.);
+                    (arrow(from, pos(*to)?, lines), lines)
+                }
                 OverlayShape::Label { at, text } => {
                     let (x, y) = pos(*at)?;
                     let anchor = (workspace.x + x as i32, workspace.y + y as i32);
@@ -1090,9 +1114,9 @@ impl Renderer {
                     }
                     continue;
                 }
-            }
-            .ok_or_else(|| OverlayError::Backend("annotation path".into()))?;
-            outline(&mut canvas, &path);
+            };
+            let path = path.ok_or_else(|| OverlayError::Backend("annotation path".into()))?;
+            outline(&mut canvas, &path, lines);
         }
         Ok(canvas)
     }
@@ -1186,7 +1210,24 @@ impl Renderer {
         notice: Option<&str>,
         look: PillLook,
     ) -> Result<Pixmap, OverlayError> {
+        self.pill_frame(state, layout, command, phase, notice, look, None)
+    }
+
+    /// The Pill with a live caption in place of its label, if there is one.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn pill_frame(
+        &mut self,
+        state: &PillState,
+        layout: &PillLayout,
+        command: &str,
+        phase: Option<HudPhase>,
+        notice: Option<&str>,
+        look: PillLook,
+        caption: Option<&CaptionFrame>,
+    ) -> Result<Pixmap, OverlayError> {
         use MsgKey::*;
+        // A caption never shows over the editor or a muted microphone.
+        let caption = caption.filter(|_| *state != PillState::Editing && !layout.muted);
         let s = layout.scale;
         let c = I18nCatalog::new(layout.locale);
         let mut p = raster(layout.bounds)?;
@@ -1223,6 +1264,9 @@ impl Renderer {
                 PillState::Editing => glyph::pencil(&mut p, (x, y), s, ink),
                 PillState::Listening if layout.muted => {
                     glyph::mic_off(&mut p, (x, y), s, alpha(TEXT_2, dim));
+                }
+                PillState::Listening if caption.is_some() => {
+                    self.wake_icon(&mut p, (x, y), s, caption.unwrap(), dim);
                 }
                 PillState::Listening => {
                     let heard = !command.is_empty();
@@ -1272,7 +1316,9 @@ impl Renderer {
                         p.fill_rect(cursor, &paint(SYSTEM_BLUE), Transform::identity(), None);
                     }
                 }
-                (PillState::Listening, _) if !layout.muted && !command.is_empty() => {
+                (PillState::Listening, _)
+                    if !layout.muted && !command.is_empty() && caption.is_none() =>
+                {
                     self.text(
                         &mut p,
                         layout.status,
@@ -1283,17 +1329,29 @@ impl Renderer {
                     );
                 }
                 _ => {
-                    let label = self.text(
-                        &mut p,
-                        layout.status,
-                        c.text(key),
-                        if *state == PillState::Terminated { alpha(TEXT, 0.72) } else { ink },
-                        (size, Weight::SEMIBOLD, Align::Left),
-                        false,
-                    );
+                    // The caption takes the label's place, cross-fading.
+                    let shown = 1. - caption.map_or(0., |c| c.presence);
+                    let label = if shown > 0.004 {
+                        self.text(
+                            &mut p,
+                            layout.status,
+                            c.text(key),
+                            alpha(
+                                if *state == PillState::Terminated { alpha(TEXT, 0.72) } else { ink },
+                                shown,
+                            ),
+                            (size, Weight::SEMIBOLD, Align::Left),
+                            false,
+                        )
+                    } else {
+                        0
+                    };
                     // A notice follows the label as secondary text and keeps
                     // its start; the end gives way to an ellipsis.
-                    if let Some(notice) = notice.filter(|n| !n.trim().is_empty()) {
+                    if let Some(notice) = notice
+                        .filter(|n| !n.trim().is_empty())
+                        .filter(|_| shown > 0.004)
+                    {
                         let r = layout.status;
                         let x = r.x + label + (NOTICE_GAP * s).round() as i32;
                         let rest = Rect {
@@ -1305,12 +1363,15 @@ impl Renderer {
                             &mut p,
                             rest,
                             notice,
-                            alpha(TEXT_2, dim),
+                            alpha(alpha(TEXT_2, dim), shown),
                             (size, Weight::NORMAL, Align::Left),
                             false,
                         );
                     }
                 }
+            }
+            if let Some(frame) = caption {
+                self.caption(&mut p, layout, frame);
             }
             if *state != PillState::Editing
                 && let Some(r) = layout.editor

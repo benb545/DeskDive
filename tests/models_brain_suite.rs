@@ -1955,11 +1955,12 @@ async fn annotate_emits_one_scene_delta_at_the_observation_revision() {
     let model = brain::build(&profile(&listener, "openai-compat"), None).unwrap();
     let a = NormPoint { x: 0.0, y: 0.5 };
     let b = NormPoint { x: 1.0, y: 0.75 };
-    let bounds = Rect {
-        x: -20,
-        y: 10,
-        width: 50,
-        height: 30,
+    // The screenshot shows a 1x monitor left of and above the desktop origin.
+    let monitor = Rect {
+        x: -1920,
+        y: -200,
+        width: 1920,
+        height: 1080,
     };
     let server = tokio::spawn(async move {
         let req = Request::read(&listener).await;
@@ -1974,13 +1975,15 @@ async fn annotate_emits_one_scene_delta_at_the_observation_revision() {
         assert_eq!(parameters["required"], json!(["shapes"]));
         assert_eq!(parameters["properties"]["shapes"]["type"], "array");
         let shapes = &parameters["properties"]["shapes"];
+        let radius = &shapes["items"]["properties"]["circle"]["properties"]["radius"];
         assert_eq!(
-            shapes["items"]["properties"]["circle"]["properties"]["radius_px"],
-            json!({"type":"number"})
+            (&radius["minimum"], &radius["maximum"]),
+            (&json!(0), &json!(1))
         );
+        let fractions = json!({"x":0.25,"y":0.1,"width":0.1,"height":0.05});
         let mut arguments = json!({"shapes":[
-            {"circle":{"center":a,"radius_px":0.5}},
-            {"box":{"bounds":bounds}},
+            {"circle":{"center":a,"radius":0.05}},
+            {"box":{"bounds":fractions}},
             {"arrow":{"from":a,"to":b}}
         ]});
         arguments["shapes"]
@@ -1993,9 +1996,21 @@ async fn annotate_emits_one_scene_delta_at_the_observation_revision() {
         )
         .await;
     });
+    let BrainInput::Observation {
+        mut observation,
+        scene_revision,
+    } = frame(42, 8, 8)
+    else {
+        unreachable!()
+    };
+    observation.bounds = monitor;
+    let screenshot = BrainInput::Observation {
+        observation,
+        scene_revision,
+    };
     let events = run(
         &*model,
-        vec![frame(42, 8, 8), BrainInput::Text("show me".into())],
+        vec![screenshot, BrainInput::Text("show me".into())],
     )
     .await;
     let [BrainEvent::Update { envelope, update }] = events.as_slice() else {
@@ -2004,12 +2019,20 @@ async fn annotate_emits_one_scene_delta_at_the_observation_revision() {
     assert_eq!(envelope.command_id, "draw");
     assert_eq!(envelope.observation_id, Some(42));
     assert_eq!(envelope.scene_revision, 13);
+    // Sizes leave as desktop pixels of the monitor in that screenshot.
     let mut changes = vec![
         OverlayShape::Circle {
             center: a,
-            radius_px: 0.5,
+            radius_px: 96.,
         },
-        OverlayShape::Box { bounds },
+        OverlayShape::Box {
+            bounds: Rect {
+                x: -1920 + 480,
+                y: -200 + 108,
+                width: 192,
+                height: 54,
+            },
+        },
         OverlayShape::Arrow { from: a, to: b },
     ];
     changes.resize(
@@ -2045,7 +2068,7 @@ async fn annotate_rejects_invalid_shape_batches() {
         ),
         (
             "non-finite radius",
-            r#"{"shapes":[{"circle":{"center":{"x":0,"y":0},"radius_px":1e400}}]}"#.into(),
+            r#"{"shapes":[{"circle":{"center":{"x":0,"y":0},"radius":1e400}}]}"#.into(),
         ),
     ];
     for (case, arguments) in cases {
