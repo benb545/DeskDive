@@ -18,6 +18,7 @@ mod motion;
 mod native;
 mod owner;
 pub mod validation;
+pub mod wake;
 mod work;
 
 pub use block::{ActionBlock, ActionBlockStep, BlockOutcome};
