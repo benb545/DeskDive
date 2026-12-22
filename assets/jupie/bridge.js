@@ -84,7 +84,10 @@ function kick() {
 function tick(t) {
   armed = false;
   if (!running || document.hidden) return;
-  lastFrame = t;
+  /* When this frame ran, not the frame's start time t: callbacks can run
+     most of a display frame after t, and a pace counted from t would ask
+     for the very next frame. */
+  lastFrame = now();
   beforeFrame(t);
   const due = queue; queue = [];
   for (const cb of due) cb(t);

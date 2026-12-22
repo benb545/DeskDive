@@ -343,6 +343,11 @@ fn compose(shot: &Shot, orb: &Pixmap) -> Pixmap {
     if let Some((_, b, _)) = &shot.panel {
         area = union(area, *b);
     }
+    compose_in(shot, orb, area)
+}
+
+/// `shot` over the backdrop around `area`.
+fn compose_in(shot: &Shot, orb: &Pixmap, area: Rect) -> Pixmap {
     let pad = 48;
     let x = (area.x - pad).max(DOCK.x);
     let y = (area.y - pad).max(DOCK.y);
@@ -442,4 +447,111 @@ async fn render_jupie_gallery() {
     }
     std::fs::write(dir.join("orbs.json"), serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
     save(&sheet(&tiles), &dir.join("sheet-native.png"));
+}
+
+/// One frame of the clip: what the worker drew and told the page.
+struct ClipFrame {
+    shot: Shot,
+    scripts: Vec<String>,
+}
+
+/// A command from start to finish at 30 frames a second: waiting, speech
+/// heard, the wake word, work, a reply card, waiting again.
+async fn command_clip() -> Vec<ClipFrame> {
+    let mut h = hud(true, at(0.3, 0.12));
+    show(&mut h, PillState::Listening);
+    let mut frames = vec![];
+    let mut seq = 0;
+    let mut told = h.windows.frames.len();
+    for i in 0..300 {
+        let t = i as f32 / 30.;
+        let mut say_at = |at: f32, text: &str, address| {
+            if (t - at).abs() < 0.001 {
+                seq += 1;
+                say(&h, seq, text, address);
+            }
+        };
+        say_at(1.0, "so what is", CaptionAddress::Unaddressed);
+        say_at(1.4, "so what is the", CaptionAddress::Unaddressed);
+        say_at(2.6, "Claude", CaptionAddress::Addressed);
+        say_at(3.0, "Claude open my", CaptionAddress::Addressed);
+        say_at(3.4, "Claude open my calendar", CaptionAddress::Addressed);
+        if i == 135 {
+            show(&mut h, PillState::Running);
+        }
+        if i == 150 {
+            seq += 1;
+            cue(&h, seq, HudCueKind::Phase(HudPhase::Clicking));
+        }
+        if i == 210 {
+            show(&mut h, PillState::Listening);
+            h.windows.inputs.push(UiInput::CardShown(90));
+        }
+        // The worker runs at its own pace in between.
+        for _ in 0..2 {
+            tokio::time::advance(Duration::from_micros(16_667)).await;
+            h.poll().unwrap();
+        }
+        let scripts = h.windows.frames[told..]
+            .iter()
+            .flat_map(|f| f.scripts.iter().cloned())
+            .collect();
+        told = h.windows.frames.len();
+        let layout = h.layout.clone().unwrap();
+        frames.push(ClipFrame {
+            shot: Shot {
+                bounds: layout.bounds,
+                pill: h.pill.clone().unwrap(),
+                frame: h.windows.frames.last().cloned().unwrap(),
+                panel: None,
+            },
+            scripts,
+        });
+    }
+    frames
+}
+
+/// The clip of a whole command. Like the gallery, in three steps:
+///
+/// ```text
+/// DESKDIVE_JUPIE_CLIP=<dir> cargo test --lib native::character::gallery::record -- --ignored
+/// node assets/jupie/check/clip.mjs <dir>
+/// DESKDIVE_JUPIE_CLIP=<dir> cargo test --lib native::character::gallery::record -- --ignored
+/// ```
+///
+/// then `ffmpeg -framerate 30 -i <dir>/frames/%04d.png ...`.
+#[tokio::test(start_paused = true)]
+#[ignore = "writes PNG frames for a clip"]
+async fn record_jupie_clip() {
+    let dir = PathBuf::from(std::env::var("DESKDIVE_JUPIE_CLIP").expect("DESKDIVE_JUPIE_CLIP=<dir>"));
+    std::fs::create_dir_all(dir.join("frames")).unwrap();
+    std::fs::create_dir_all(dir.join("orbs")).unwrap();
+    let frames = command_clip().await;
+    let first = &frames[0].shot.frame;
+    std::fs::write(dir.join("page.html"), page::html(&page::nonce(), &first.snapshot)).unwrap();
+    let timeline: Vec<Value> = frames.iter().map(|f| json!(f.scripts)).collect();
+    std::fs::write(
+        dir.join("timeline.json"),
+        serde_json::to_string(&json!({
+            "box": first.orb.width / 2, "dpr": 2, "html": "page.html", "frames": timeline,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    // One region for the whole clip: the surface's widest extent.
+    let area = frames.iter().map(|f| f.shot.bounds).reduce(union).unwrap();
+    for (i, f) in frames.iter().enumerate() {
+        let size = f.shot.frame.orb.width;
+        let orb = load(&dir.join(format!("orbs/{i:04}.png")))
+            .filter(|p| p.width() == size)
+            .unwrap_or_else(|| stand_in(size));
+        let shot = Shot {
+            bounds: f.shot.bounds,
+            pill: f.shot.pill.clone(),
+            frame: f.shot.frame.clone(),
+            panel: None,
+        };
+        let full = compose_in(&shot, &orb, area);
+        save(&full, &dir.join(format!("frames/{i:04}.png")));
+    }
 }

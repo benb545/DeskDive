@@ -261,8 +261,12 @@ impl Character {
                 self.note = None;
             }
             let look = situation.look();
-            // The first frame describes the moment, it does not react to it.
-            if self.since.is_some() {
+            // The first frame describes the moment, it does not react to it,
+            // and the wake word is acknowledged as it is heard, not again
+            // when its caption is still up after the command.
+            let heard = !matches!(situation, Situation::Woken)
+                || matches!(self.situation, Situation::Waiting | Situation::Hearing);
+            if self.since.is_some() && heard {
                 cue = look.cue;
             }
             if let Caption::Label {
@@ -432,6 +436,11 @@ mod tests {
         assert_eq!(s.situation, Situation::Woken);
         assert_eq!(s.message.unwrap()["cue"], "ack");
         assert_eq!(step(&mut c, t, View { tint: 1., ..hearing }).message, None);
+        // The command runs and ends with its caption still up: no second ack.
+        step(&mut c, t, View { running: true, ..woken });
+        let s = step(&mut c, t, woken);
+        assert_eq!(s.situation, Situation::Woken);
+        assert!(s.message.unwrap().get("cue").is_none());
     }
 
     #[test]
