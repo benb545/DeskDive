@@ -16,7 +16,7 @@ use super::{CardKind, Content};
 use crate::desktop::Rect;
 use crate::overlay::render::{
     ButtonState, SYSTEM_BLUE, SYSTEM_GREEN, SYSTEM_ORANGE, TEXT, TEXT_2, Tone, button_shape,
-    draw_buffer, draw_text, fill, glyph, squircle, stroke, surface,
+    draw_text, fill, glyph, squircle, stroke, surface,
 };
 
 // Layout units are points; `s` turns them into device pixels.
@@ -241,13 +241,58 @@ fn paragraph(
 ) {
     // A little room past the line box for overhanging glyphs.
     let slack = (p.buffer.metrics().line_height * 0.3).ceil() as u32;
-    let b = Rect {
-        x,
-        y,
-        width: p.width + slack,
-        height: p.height + slack,
-    };
-    draw_buffer((fonts, cache), pixels, b, color, &mut p.buffer);
+    let clip = (p.width + slack, p.height + slack);
+    let (pw, ph) = (pixels.width() as i32, pixels.height() as i32);
+    let dst = pixels.data_mut();
+    for run in p.buffer.layout_runs() {
+        let shift = hanging(&run);
+        for g in run.glyphs {
+            let glyph = g.physical((shift, run.line_y), 1.);
+            let tint = g.color_opt.unwrap_or(color);
+            cache.with_pixels(fonts, glyph.cache_key, tint, |gx, gy, c| {
+                let (lx, ly) = (glyph.x + gx, glyph.y + gy);
+                let (dx, dy) = (x + lx, y + ly);
+                if lx < 0
+                    || ly < 0
+                    || lx >= clip.0 as i32
+                    || ly >= clip.1 as i32
+                    || !(0..pw).contains(&dx)
+                    || !(0..ph).contains(&dy)
+                {
+                    return;
+                }
+                let i = 4 * (dy as usize * pw as usize + dx as usize);
+                // cosmic-text hands over glyph coverage as the alpha.
+                let alpha = u32::from(c.a()) * u32::from(tint.a()) / 255;
+                for (d, s) in dst[i..i + 4].iter_mut().zip([c.r(), c.g(), c.b(), 255]) {
+                    *d = ((u32::from(s) * alpha + u32::from(*d) * (255 - alpha) + 127) / 255) as u8;
+                }
+            });
+        }
+    }
+}
+
+/// How far to move a wrapped line so the spaces the wrap pushed to its
+/// logical start hang outside the box instead of indenting it: left for a
+/// line that starts on the left, right for one that starts on the right.
+fn hanging(run: &cosmic_text::LayoutRun) -> f32 {
+    let mut order: Vec<&cosmic_text::LayoutGlyph> = run.glyphs.iter().collect();
+    order.sort_by_key(|g| g.start);
+    let lead: Vec<_> = order
+        .into_iter()
+        .take_while(|g| {
+            run.text[g.start..g.end]
+                .chars()
+                .all(|c| c.is_whitespace() || matches!(c, '\u{200E}' | '\u{200F}'))
+        })
+        .collect();
+    let width: f32 = lead.iter().map(|g| g.w).sum();
+    if width <= 0. {
+        return 0.;
+    }
+    let left = run.glyphs.iter().map(|g| g.x).fold(f32::INFINITY, f32::min);
+    let at_left = lead.iter().any(|g| g.w > 0. && (g.x - left).abs() < 0.5);
+    if at_left { -width } else { width }
 }
 
 /// The leading x of a block of `width` pixels inside a card of `card_w`,
@@ -498,6 +543,55 @@ mod tests {
             title: None,
             body: body.into(),
             kind: CardKind::Info,
+        }
+    }
+
+    #[test]
+    fn a_space_the_wrap_pushes_to_a_line_start_hangs_outside_the_box() {
+        let mut fonts = font_system();
+        let cases = [
+            (
+                Direction::Ltr,
+                "Keep them open in Keynote and do nothing else for now, I will decide later",
+            ),
+            (
+                Direction::Rtl,
+                "השאר אותן פתוחות ב-Keynote ואל תעשה שום דבר אחר כרגע, אני אחליט אחר כך",
+            ),
+        ];
+        let style = Style {
+            size: 28.,
+            line: 36.,
+            weight: Weight::NORMAL,
+        };
+        for (direction, text) in cases {
+            for w in [300, 420, 500, 560] {
+                let p = Paragraph::new(&mut fonts, text, style, w, 4, direction);
+                assert!(p.lines > 1);
+                for run in p.buffer.layout_runs() {
+                    let shift = hanging(&run);
+                    let ink: Vec<_> = run
+                        .glyphs
+                        .iter()
+                        .filter(|g| g.w > 0. && !run.text[g.start..g.end].trim().is_empty())
+                        .collect();
+                    let l = ink
+                        .iter()
+                        .map(|g| g.x + shift)
+                        .fold(f32::INFINITY, f32::min);
+                    let r = ink.iter().map(|g| g.x + g.w + shift).fold(0., f32::max);
+                    match direction {
+                        Direction::Ltr => assert!(l.abs() < 0.5, "{w}: starts at {l}"),
+                        Direction::Rtl => {
+                            assert!(
+                                (r - p.width as f32).abs() < 1.5,
+                                "{w}: ends at {r} of {}",
+                                p.width
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 

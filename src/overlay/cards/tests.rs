@@ -25,6 +25,7 @@ struct Probe {
     hidden: bool,
     pointer: Option<(i32, i32)>,
     reduce: bool,
+    material: bool,
 }
 
 #[derive(Clone, Default)]
@@ -45,11 +46,14 @@ impl CardSurfaces for TestSurfaces {
     fn reduce_motion(&mut self) -> bool {
         self.0.lock().unwrap().reduce
     }
+    fn material(&self) -> bool {
+        self.0.lock().unwrap().material
+    }
 }
 
 const MS: u64 = 1;
 
-fn screen(w_pt: u32, h_pt: u32, scale: f32) -> Screen {
+pub(super) fn screen(w_pt: u32, h_pt: u32, scale: f32) -> Screen {
     let s = |v: u32| (v as f32 * scale) as u32;
     Screen {
         id: "1".into(),
@@ -69,7 +73,7 @@ fn screen(w_pt: u32, h_pt: u32, scale: f32) -> Screen {
     }
 }
 
-fn geometry(screen: Screen, indicator: Option<Indicator>) -> HudGeometry {
+pub(super) fn geometry(screen: Screen, indicator: Option<Indicator>) -> HudGeometry {
     HudGeometry {
         dock: Some(screen.id.clone()),
         screens: vec![screen],
@@ -98,12 +102,12 @@ fn indicator_boxes(i: &Indicator) -> Vec<Bx> {
         .collect()
 }
 
-struct Rig {
+pub(super) struct Rig {
     host: CardHost<TestSurfaces>,
     probe: Arc<Mutex<Probe>>,
     events: broadcast::Receiver<CardEvent>,
     t0: Instant,
-    now: u64,
+    pub(super) now: u64,
 }
 
 impl Rig {
@@ -111,9 +115,19 @@ impl Rig {
         Self::with(geometry(screen(1440, 900, 2.), None), false)
     }
 
-    fn with(geometry: HudGeometry, reduce: bool) -> Self {
+    pub(super) fn with(geometry: HudGeometry, reduce: bool) -> Self {
+        Self::build(geometry, reduce, false)
+    }
+
+    /// Cards painted for a native material behind them, as on macOS.
+    pub(super) fn glass(geometry: HudGeometry) -> Self {
+        Self::build(geometry, false, true)
+    }
+
+    fn build(geometry: HudGeometry, reduce: bool, material: bool) -> Self {
         let surfaces = TestSurfaces::default();
         surfaces.0.lock().unwrap().reduce = reduce;
+        surfaces.0.lock().unwrap().material = material;
         let probe = surfaces.0.clone();
         let (tx, events) = broadcast::channel(256);
         let t0 = Instant::now();
@@ -137,18 +151,18 @@ impl Rig {
         self.t0 + Duration::from_millis(ms)
     }
 
-    fn send(&mut self, msg: Msg) {
+    pub(super) fn send(&mut self, msg: Msg) {
         let now = self.at(self.now);
         self.host.handle(msg, now);
         self.host.step(now).unwrap();
     }
 
-    fn show(&mut self, spec: CardSpec) {
+    pub(super) fn show(&mut self, spec: CardSpec) {
         self.send(Msg::Show(spec));
     }
 
     /// Step frame by frame up to `ms`, as the thread would.
-    fn run_to(&mut self, ms: u64) {
+    pub(super) fn run_to(&mut self, ms: u64) {
         while self.now < ms {
             self.now = (self.now + 16 * MS).min(ms);
             let now = self.at(self.now);
@@ -160,7 +174,7 @@ impl Rig {
         self.probe.lock().unwrap().presents.len()
     }
 
-    fn last(&self) -> Vec<CardFrame> {
+    pub(super) fn last(&self) -> Vec<CardFrame> {
         self.probe
             .lock()
             .unwrap()
@@ -182,7 +196,11 @@ impl Rig {
         out
     }
 
-    fn pointer(&mut self, at: Option<(i32, i32)>) {
+    pub(super) fn option_rows(&self, id: &str) -> Vec<Bx> {
+        self.host.deck.option_rows(id)
+    }
+
+    pub(super) fn pointer(&mut self, at: Option<(i32, i32)>) {
         self.probe.lock().unwrap().pointer = at;
     }
 
@@ -201,7 +219,7 @@ fn drawn(f: &CardFrame) -> Bx {
     }
 }
 
-fn center(b: Bx) -> (i32, i32) {
+pub(super) fn center(b: Bx) -> (i32, i32) {
     ((b.l + b.r) / 2, (b.t + b.b) / 2)
 }
 
