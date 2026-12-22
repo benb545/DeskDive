@@ -2223,6 +2223,106 @@ async fn receipt_includes_the_time_spent_behind_another_request() {
     );
 }
 
+/// A 2x laptop at the desktop origin with a 1x screen on either side.
+fn mixed_desk() -> (Rect, Rect, Vec<deskdive::desktop::MonitorInfo>) {
+    let monitor = |id: &str, bounds: Rect, scale_factor: f64| deskdive::desktop::MonitorInfo {
+        id: id.into(),
+        bounds,
+        scale_factor,
+        primary: id == "laptop",
+        work_area: None,
+    };
+    let laptop = Rect {
+        x: 0,
+        y: 0,
+        width: 3600,
+        height: 2338,
+    };
+    let right = Rect {
+        x: 3600,
+        y: 300,
+        width: 1920,
+        height: 1080,
+    };
+    let left = Rect {
+        x: -1920,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    };
+    let monitors = vec![
+        monitor("laptop", laptop, 2.),
+        monitor("right", right, 1.),
+        monitor("left", left, 1.),
+    ];
+    (laptop, right, monitors)
+}
+
+/// Where each presented circle lands on the desktop.
+fn circles_at(io: &Harness) -> Vec<(i32, i32)> {
+    io.scenes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|scene| match scene.shapes.first() {
+            Some(OverlayShape::Circle { center, .. }) => {
+                Some(center.to_pixel(scene.bounds).unwrap())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_drawing_stays_on_the_monitor_it_was_drawn_on() {
+    let io = Arc::new(Harness::default());
+    let (laptop, right, monitors) = mixed_desk();
+    *io.screen.lock().unwrap() = Some((right, monitors.clone()));
+    let control = io.start().await;
+    let center = NormPoint { x: 0.5, y: 0.5 };
+    submit(
+        &control,
+        Update::Ready(Action::Circle {
+            center,
+            radius_px: 40.,
+        }),
+    )
+    .await
+    .unwrap();
+    let on_right = center.to_pixel(right).unwrap();
+    let drawn = circles_at(&io);
+    assert!(
+        !drawn.is_empty() && drawn.iter().all(|p| *p == on_right),
+        "{drawn:?}"
+    );
+
+    // The next step captures the laptop screen. The circle stays on the right.
+    *io.screen.lock().unwrap() = Some((laptop, monitors));
+    let captures = io.captures.load(Ordering::Relaxed);
+    submit(&control, Update::Ready(Action::Text("typed".into())))
+        .await
+        .unwrap();
+    assert!(io.captures.load(Ordering::Relaxed) > captures);
+    let seen = circles_at(&io);
+    assert!(
+        seen.len() > drawn.len() && seen.iter().all(|p| *p == on_right),
+        "{seen:?}"
+    );
+
+    // A later capture that fails leaves no frame at all. It still stays.
+    io.fail_capture.store(true, Ordering::Relaxed);
+    let typed = submit(&control, Update::Ready(Action::Text("again".into()))).await;
+    assert!(
+        matches!(typed, Ok(ResultMsg::AppliedUnverified { .. })),
+        "{typed:?}"
+    );
+    let after = circles_at(&io);
+    assert!(
+        after.len() > seen.len() && after.iter().all(|p| *p == on_right),
+        "{after:?}"
+    );
+}
+
 #[tokio::test]
 async fn locate_is_read_only_and_scene_deltas_append_until_a_clear() {
     let io = Arc::new(Harness::default());
@@ -7175,7 +7275,9 @@ async fn a_requested_compaction_holds_commands_and_then_shows_the_summary() {
     assert_eq!(rec.last().0.pill, PillState::Running);
     assert!(shows_compacting(&rec));
     assert!(held_for_compaction(&control.compact_conversation().await));
-    assert!(held_for_compaction(&control.command("open mail".into()).await));
+    assert!(held_for_compaction(
+        &control.command("open mail".into()).await
+    ));
     assert!(matches!(
         control.begin_edit().await,
         Err(ControlError::InvalidRequest(_))
@@ -7272,7 +7374,9 @@ async fn the_brain_compacting_mid_turn_holds_new_commands_until_it_ends() {
     rec.cues.lock().unwrap().clear();
     brain.unbounded_send(started).unwrap();
     until(|| shows_compacting(&rec)).await;
-    assert!(held_for_compaction(&control.command("open mail".into()).await));
+    assert!(held_for_compaction(
+        &control.command("open mail".into()).await
+    ));
     assert_eq!(rec.io.brains.lock().unwrap().len(), 1);
     brain
         .unbounded_send(BrainEvent::Compaction(CompactionEvent::Finished(Ok(

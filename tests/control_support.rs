@@ -83,6 +83,8 @@ pub struct Harness {
     pub applied: Mutex<Vec<(u64, Primitive)>>,
     pub scenes: Mutex<Vec<Scene>>,
     pub trace: Mutex<Vec<&'static str>>,
+    /// The captured monitor and every display, instead of one fixed screen.
+    pub screen: Mutex<Option<(Rect, Vec<MonitorInfo>)>>,
 }
 
 pub fn config() -> ControlConfig {
@@ -190,18 +192,21 @@ impl DesktopBackend for Harness {
             }
             let mut frame = RgbaImage::new(64, 48);
             frame.get_pixel_mut(31, 23).0[1] = self.pixel.load(Ordering::Relaxed);
-            let bounds = Rect {
-                x: -20,
-                y: 10,
-                width: 640,
-                height: 480,
-            };
+            let (bounds, monitors) = self.screen.lock().unwrap().clone().unwrap_or((
+                Rect {
+                    x: -20,
+                    y: 10,
+                    width: 640,
+                    height: 480,
+                },
+                vec![],
+            ));
             Ok(Observation {
                 observation_id: self.captures.fetch_add(1, Ordering::Relaxed) + 1,
                 captured_at: Instant::now(),
                 bounds,
                 frame: Arc::new(frame),
-                monitors: vec![],
+                monitors,
                 active_window: Some(WindowInfo {
                     editable: Some(true),
                     id: self.window.load(Ordering::Relaxed).to_string(),
