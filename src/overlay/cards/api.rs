@@ -28,7 +28,7 @@ pub fn declaration() -> Value {
         "parameters": {
             "type": "object",
             "properties": {
-                "text": {"type": "string", "description": "Up to 25 words. The question when options are given."},
+                "text": {"type": "string", "description": "Up to 20 words. The question when options are given."},
                 "title": {"type": "string"},
                 "kind": {"type": "string", "enum": ["info", "success", "warning"]},
                 "options": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 6, "description": "Shown as A, B, C. The result is the answer."},
@@ -295,7 +295,7 @@ impl Reply {
 }
 
 /// Lines for the system prompt, always loaded. The skill holds the rest.
-pub const SYSTEM_LINES: &str = "Your final reply appears as an on-screen card: one short sentence, plain text, the user's language. To offer a choice, end the reply with the question and lines A) … B) …; the user's pick comes back as the next message.";
+pub const SYSTEM_LINES: &str = "Your final reply appears as an on-screen card: one short sentence, at most 20 words, plain text, the user's language, unless asked for more. To offer a choice, end the reply with the question and lines A) … B) …; the pick comes back as the next message.";
 
 /// Characters of the minified declaration, for token estimates.
 pub fn declaration_chars() -> usize {
@@ -439,6 +439,54 @@ mod tests {
             SYSTEM_LINES.len() / 4
         );
         assert!(chars < 1300, "{chars}");
-        assert!(SYSTEM_LINES.split_whitespace().count() <= 45);
+        assert!(SYSTEM_LINES.split_whitespace().count() <= 60);
+    }
+
+    const SKILL: &str =
+        include_str!("../../../sidecar/claude/deskdive-screen/skills/on-screen/SKILL.md");
+
+    #[test]
+    fn the_skill_matches_the_tool_and_stays_short() {
+        let (front, body) = SKILL
+            .strip_prefix("---\n")
+            .and_then(|s| s.split_once("\n---\n"))
+            .expect("front matter");
+        assert!(front.contains("name: on-screen\n"));
+        let description = front
+            .lines()
+            .find_map(|l| l.strip_prefix("description: "))
+            .expect("description");
+        // The listing line is loaded every session: keep it to a sentence or two.
+        assert!(description.len() < 220, "{}", description.len());
+        // Every parameter the tool takes is explained, and only those.
+        let decl = declaration();
+        let props = decl["parameters"]["properties"].as_object().unwrap();
+        for name in props.keys() {
+            assert!(body.contains(&format!("`{name}`")), "skill misses `{name}`");
+        }
+        // The answers it describes are the ones the tool returns.
+        for shape in [
+            result::answered('B', "April, Globex").to_string(),
+            result::said("…").to_string(),
+            result::unanswered().to_string(),
+        ] {
+            assert!(body.contains(&shape), "skill misses {shape}");
+        }
+        assert!(body.contains(&format!("{} {}", 20, "words")));
+        assert!(
+            declaration()["parameters"]["properties"]["text"]["description"]
+                .as_str()
+                .unwrap()
+                .starts_with("Up to 20 words")
+        );
+        // The example in the skill is a prompt the reply parser reads.
+        let example = body.split("```").nth(1).expect("example block").trim();
+        assert!(matches!(parse_reply(example), Some(Reply::Prompt { .. })));
+        eprintln!(
+            "skill: {} chars body, ~{} tokens when loaded",
+            body.len(),
+            body.len() / 4
+        );
+        assert!(body.len() < 3200, "{}", body.len());
     }
 }
