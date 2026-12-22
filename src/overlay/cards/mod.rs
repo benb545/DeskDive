@@ -35,7 +35,7 @@ mod tests;
 pub use answer::{Match, MatchKind, match_answer, wake_free_answer};
 pub use deck::{CardFrame, MAX_CARDS};
 pub use layout::Screen;
-pub use runtime::{CardOverlay, HudGeometry, publish_hud};
+pub use runtime::{CardOverlay, HudGeometry, publish_hud, publish_indicator, publish_screens};
 
 /// Stable for a card's life. Claude may choose it; otherwise "c1", "c2"…
 pub type CardId = String;
@@ -67,9 +67,36 @@ pub enum Anchor {
     BottomRight,
 }
 
+/// Which side of the indicator the default stack prefers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Attach {
+    /// Whichever side has more room.
+    #[default]
+    Auto,
+    /// Below, unless the stack does not fit there and above has more room.
+    Below,
+    /// Above, unless the stack does not fit there and below has more room.
+    Above,
+}
+
+/// The on-screen indicator the default stack attaches to: the Pill today,
+/// the Jupie orb next. Whatever draws it publishes this with
+/// [`runtime::publish_indicator`] whenever any of it moves or changes size.
+/// Global physical pixels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Indicator {
+    /// What the stack lines up with: the orb, or the Pill body.
+    pub body: crate::desktop::Rect,
+    /// Everything it occupies besides the body: the caption pill, the open
+    /// quick panel. Cards never overlap any of these or the body.
+    pub occupied: Vec<crate::desktop::Rect>,
+    pub attach: Attach,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Placement {
-    /// The column at the top left of the focus display.
+    /// Beside the indicator, stacking away from it on the side with room;
+    /// the top left of the focus display when no indicator is shown.
     #[default]
     Stack,
     Anchor(Anchor),

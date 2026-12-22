@@ -3,9 +3,17 @@
 //! arrangement, and no two resting rectangles ever come closer than the gap.
 //!
 //! Each card is placed in turn: cards placed near a point first, then the
-//! anchored groups (the default stack is the top-left group), each in the
-//! order the cards were created. A card takes its wished-for spot when that
-//! spot is free; otherwise the best free spot among the candidates below.
+//! default stack beside the indicator (the Pill today, the Jupie orb next),
+//! then the named anchors, each in the order the cards were created. A card
+//! takes its wished-for spot when that spot is free; otherwise the best free
+//! spot among the candidates below.
+//!
+//! The default stack lines up under or over the indicator's body, centred on
+//! it and kept inside the work area, and grows away from it: downward when
+//! it attaches below, upward when above. It attaches on the indicator's
+//! preferred side unless the stack does not fit there and the other side
+//! has more room. Every rectangle the indicator occupies (orb, caption,
+//! open panel) blocks every card.
 //!
 //! The candidates are complete: any free spot can slide up, then left, then
 //! up again until both its top and its left edge touch the work area or a gap
@@ -16,7 +24,7 @@
 //! candidate can hug a blocker from any side.
 use crate::desktop::Rect;
 
-use super::Anchor;
+use super::{Anchor, Attach};
 
 /// An edge-based rectangle in global physical pixels: left, top, right, bottom.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -118,8 +126,36 @@ pub const GUARD_PT: f32 = 18.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Want {
+    /// The default stack beside the indicator; the top left without one.
+    Indicator,
     Anchor(Anchor),
-    Near { x: i32, y: i32 },
+    Near {
+        x: i32,
+        y: i32,
+    },
+}
+
+/// The indicator as the layout sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Spot {
+    /// Index into the screens.
+    pub screen: usize,
+    /// What the stack lines up with: the orb or the Pill body.
+    pub body: Bx,
+    /// Everything it occupies, the body included.
+    pub occupied: Vec<Bx>,
+    pub attach: Attach,
+}
+
+impl Spot {
+    fn extent(&self) -> Bx {
+        self.occupied.iter().fold(self.body, |a, b| Bx {
+            l: a.l.min(b.l),
+            t: a.t.min(b.t),
+            r: a.r.max(b.r),
+            b: a.b.max(b.b),
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,10 +171,11 @@ pub struct Input<'a> {
     pub screens: &'a [Screen],
     /// Index into `screens` for anchored cards.
     pub focus: usize,
-    /// The Pill, the Quick Panel and anything else cards must keep clear of.
+    /// HUD surfaces other than the indicator that cards keep clear of.
     pub obstacles: &'a [Bx],
     /// Cards on their way out: they keep their place until they are gone.
     pub fixed: &'a [Bx],
+    pub indicator: Option<&'a Spot>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -209,6 +246,25 @@ fn anchor_y(anchor: Anchor, area: Bx, h: i32) -> i32 {
     }
 }
 
+/// The groups that stack: one per anchor and one beside the indicator.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Group {
+    Anchor(Anchor),
+    Indicator,
+}
+
+/// Whether the default stack grows upward from the indicator's top.
+fn indicator_up(spot: &Spot, area: Bx, gap: i32, need: i32) -> bool {
+    let extent = spot.extent();
+    let below = area.b - (extent.b + gap);
+    let above = (extent.t - gap) - area.t;
+    match spot.attach {
+        Attach::Auto => above > below,
+        Attach::Below => below < need && above > below,
+        Attach::Above => !(above < need && below > above),
+    }
+}
+
 enum Goal {
     /// Stay in the group's column, moving along its flow before across it.
     Flow { x: i32, y: i32, up: bool },
@@ -240,6 +296,15 @@ impl Goal {
     }
 }
 
+/// Placement order: near points, then the default stack, then the anchors.
+fn rank(want: Want) -> u8 {
+    match want {
+        Want::Near { .. } => 0,
+        Want::Indicator => 1,
+        Want::Anchor(_) => 2,
+    }
+}
+
 /// Place every item. See the module comment for the guarantee.
 pub fn arrange(input: &Input<'_>, items: &[Item]) -> Arrangement {
     let mut out = Arrangement::default();
@@ -248,6 +313,19 @@ pub fn arrange(input: &Input<'_>, items: &[Item]) -> Arrangement {
         return out;
     }
     let focus = input.focus.min(input.screens.len() - 1);
+    let spot = input.indicator.filter(|s| s.screen < input.screens.len());
+    // The side the default stack takes, from the room its cards need.
+    let up = spot.map(|spot| {
+        let screen = &input.screens[spot.screen];
+        let gap = screen.px(GAP_PT);
+        let area = Bx::from_rect(screen.usable).inflate(-screen.px(MARGIN_PT));
+        let need = items
+            .iter()
+            .filter(|i| i.want == Want::Indicator)
+            .map(|i| i.h as i32 + gap)
+            .sum();
+        indicator_up(spot, area, gap, need)
+    });
     // Near points stay visible: their guards block every card.
     let guards: Vec<Bx> = items
         .iter()
@@ -256,17 +334,23 @@ pub fn arrange(input: &Input<'_>, items: &[Item]) -> Arrangement {
                 let s = screen_at(input.screens, x, y)?;
                 Some(guard(&input.screens[s], x, y))
             }
-            Want::Anchor(_) => None,
+            Want::Anchor(_) | Want::Indicator => None,
         })
         .collect();
     let mut order: Vec<&Item> = items.iter().collect();
-    order.sort_by_key(|i| (matches!(i.want, Want::Anchor(_)), i.key));
-    // The last card placed in each anchored group, per screen.
-    let mut tails: Vec<(usize, Anchor, Bx)> = Vec::new();
+    order.sort_by_key(|i| (rank(i.want), i.key));
+    // The last card placed in each group, per screen.
+    let mut tails: Vec<(usize, Group, Bx)> = Vec::new();
     for item in order {
-        let screen_index = match item.want {
-            Want::Near { x, y } => screen_at(input.screens, x, y).unwrap_or(focus),
-            Want::Anchor(_) => focus,
+        // Without an indicator the default stack is the top-left group.
+        let want = match (item.want, spot) {
+            (Want::Indicator, None) => Want::Anchor(Anchor::TopLeft),
+            (want, _) => want,
+        };
+        let screen_index = match (want, spot) {
+            (Want::Near { x, y }, _) => screen_at(input.screens, x, y).unwrap_or(focus),
+            (Want::Indicator, Some(spot)) => spot.screen,
+            _ => focus,
         };
         let screen = &input.screens[screen_index];
         let margin = screen.px(MARGIN_PT);
@@ -281,21 +365,42 @@ pub fn arrange(input: &Input<'_>, items: &[Item]) -> Arrangement {
         blockers.extend_from_slice(input.obstacles);
         blockers.extend_from_slice(input.fixed);
         blockers.extend_from_slice(&guards);
+        if let Some(spot) = spot {
+            blockers.extend_from_slice(&spot.occupied);
+            blockers.push(spot.body);
+        }
         blockers.extend(out.placed.iter().map(|p| p.bx));
         let shape = Bx::new(0, 0, item.w, item.h);
-        let (desired, goal) = match item.want {
+        let tail = |group: Group| {
+            tails
+                .iter()
+                .rev()
+                .find(|(s, g, _)| *s == screen_index && *g == group)
+                .map(|(_, _, bx)| *bx)
+        };
+        let (desired, goal) = match want {
             Want::Near { x, y } => {
                 let g = screen.px(GUARD_PT);
                 (shape.at(x + g + gap, y + g + gap), Goal::Near { x, y })
             }
+            Want::Indicator => {
+                let spot = spot.expect("mapped to the top left without one");
+                let up = up.unwrap_or(false);
+                let centre = (spot.body.l + spot.body.r) / 2;
+                let x = (centre - w / 2).clamp(area.l, (area.r - w).max(area.l));
+                let extent = spot.extent();
+                let y = match tail(Group::Indicator) {
+                    Some(last) if up => last.t - gap - h,
+                    Some(last) => last.b + gap,
+                    None if up => (extent.t - gap - h).min(area.b - h),
+                    None => (extent.b + gap).max(area.t),
+                };
+                (shape.at(x, y), Goal::Flow { x, y, up })
+            }
             Want::Anchor(anchor) => {
                 let up = flows_up(anchor);
                 let x = anchor_x(anchor, area, w);
-                let tail = tails
-                    .iter()
-                    .rev()
-                    .find(|(s, a, _)| *s == screen_index && *a == anchor)
-                    .map(|(_, _, bx)| *bx);
+                let tail = tail(Group::Anchor(anchor));
                 let y = match tail {
                     Some(last) if up => last.t - gap - h,
                     Some(last) => last.b + gap,
@@ -336,8 +441,10 @@ pub fn arrange(input: &Input<'_>, items: &[Item]) -> Arrangement {
         };
         match chosen {
             Some(bx) => {
-                if let Want::Anchor(anchor) = item.want {
-                    tails.push((screen_index, anchor, bx));
+                match want {
+                    Want::Anchor(anchor) => tails.push((screen_index, Group::Anchor(anchor), bx)),
+                    Want::Indicator => tails.push((screen_index, Group::Indicator, bx)),
+                    Want::Near { .. } => {}
                 }
                 out.placed.push(Placed {
                     key: item.key,
@@ -434,7 +541,11 @@ pub(super) mod tests {
             let item = items.iter().find(|it| it.key == p.key).unwrap();
             assert_eq!((p.bx.w(), p.bx.h()), (item.w, item.h), "card resized");
             let gap = gap_of(p.screen);
-            for o in input.obstacles.iter().chain(input.fixed) {
+            let indicator: Vec<Bx> = input
+                .indicator
+                .map(|s| s.occupied.iter().copied().chain([s.body]).collect())
+                .unwrap_or_default();
+            for o in input.obstacles.iter().chain(input.fixed).chain(&indicator) {
                 assert!(
                     !p.bx.overlaps(o.inflate(gap)),
                     "card {} on an obstacle {o:?}",
@@ -476,6 +587,7 @@ pub(super) mod tests {
             focus: 0,
             obstacles: &[],
             fixed: &[],
+            indicator: None,
         };
         let items: Vec<Item> = (0..3)
             .map(|k| Item {
@@ -497,6 +609,158 @@ pub(super) mod tests {
         }
     }
 
+    fn spot_at(s: &Screen, x: i32, y: i32, panel: Option<bool>, attach: Attach) -> Spot {
+        let size = s.px(56.);
+        let body = Bx::new(x, y, size as u32, size as u32);
+        let usable = Bx::from_rect(s.usable);
+        let occupied = panel
+            .map(|below| {
+                let (w, h) = (s.px(340.), s.px(300.));
+                let l = ((body.l + body.r) / 2 - w / 2).clamp(usable.l, usable.r - w);
+                let t = if below {
+                    body.b + s.px(8.)
+                } else {
+                    body.t - s.px(8.) - h
+                };
+                Bx::new(l, t, w as u32, h as u32)
+            })
+            .into_iter()
+            .collect();
+        Spot {
+            screen: 0,
+            body,
+            occupied,
+            attach,
+        }
+    }
+
+    #[test]
+    fn property_the_default_stack_follows_the_indicator_to_every_edge() {
+        let mut rng = Rng::new(0x0A1B);
+        for (w_pt, h_pt) in [(1280, 800), (1512, 982), (1920, 1080)] {
+            for scale in [1., 2.] {
+                let screens = [screen("a", 0, w_pt, h_pt, scale)];
+                let s = &screens[0];
+                let usable = Bx::from_rect(s.usable);
+                let size = s.px(56.);
+                let inset = s.px(8.);
+                let xs = [
+                    usable.l + inset,
+                    (usable.l + usable.r - size) / 2,
+                    usable.r - inset - size,
+                ];
+                let ys = [
+                    usable.t + inset,
+                    (usable.t + usable.b - size) / 2,
+                    usable.b - inset - size,
+                ];
+                for &x in &xs {
+                    for &y in &ys {
+                        for panel in [None, Some(true), Some(false)] {
+                            // A panel needs room on its side of the orb.
+                            if panel == Some(false) && y - usable.t < s.px(320.)
+                                || panel == Some(true) && usable.b - y < s.px(380.)
+                            {
+                                continue;
+                            }
+                            for attach in [Attach::Auto, Attach::Below, Attach::Above] {
+                                let spot = spot_at(s, x, y, panel, attach);
+                                let input = Input {
+                                    screens: &screens,
+                                    focus: 0,
+                                    obstacles: &[],
+                                    fixed: &[],
+                                    indicator: Some(&spot),
+                                };
+                                let items: Vec<Item> = (0..rng.range(1, 5) as u64)
+                                    .map(|key| Item {
+                                        key,
+                                        w: s.px(rng.range(200, 340) as f32) as u32,
+                                        h: s.px(rng.range(40, 140) as f32) as u32,
+                                        want: Want::Indicator,
+                                    })
+                                    .collect();
+                                let out = arrange(&input, &items);
+                                check(&input, &items, &out);
+                                assert_eq!(arrange(&input, &items), out, "deterministic");
+                                let area = usable.inflate(-s.px(MARGIN_PT));
+                                let gap = s.px(GAP_PT);
+                                let extent = spot.extent();
+                                let need: i32 = items.iter().map(|i| i.h as i32 + gap).sum();
+                                let room_below = area.b - (extent.b + gap);
+                                let room_above = (extent.t - gap) - area.t;
+                                let up = indicator_up(&spot, area, gap, need);
+                                match attach {
+                                    Attach::Below if need <= room_below => assert!(!up),
+                                    Attach::Above if need <= room_above => assert!(up),
+                                    _ => {}
+                                }
+                                let room = if up { room_above } else { room_below };
+                                if need > room {
+                                    continue;
+                                }
+                                // It all fits on that side: one column in order,
+                                // the first card one gap from the indicator.
+                                assert!(out.unplaced.is_empty());
+                                let first = out.placed[0].bx;
+                                if up {
+                                    assert_eq!(first.b, extent.t - gap);
+                                } else {
+                                    assert_eq!(first.t, extent.b + gap);
+                                }
+                                let centre = (spot.body.l + spot.body.r) / 2;
+                                for p in &out.placed {
+                                    let c = (p.bx.l + p.bx.r) / 2;
+                                    let clamped = p.bx.l == area.l || p.bx.r == area.r;
+                                    assert!(
+                                        (c - centre).abs() <= 1 || clamped,
+                                        "centred on the orb"
+                                    );
+                                    if up {
+                                        assert!(p.bx.b <= extent.t - gap);
+                                    } else {
+                                        assert!(p.bx.t >= extent.b + gap);
+                                    }
+                                }
+                                for pair in out.placed.windows(2) {
+                                    if up {
+                                        assert_eq!(pair[1].bx.b, pair[0].bx.t - gap);
+                                    } else {
+                                        assert_eq!(pair[1].bx.t, pair[0].bx.b + gap);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn without_an_indicator_the_default_stack_is_the_top_left_column() {
+        let screens = [screen("a", 0, 1512, 982, 2.)];
+        let input = Input {
+            screens: &screens,
+            focus: 0,
+            obstacles: &[],
+            fixed: &[],
+            indicator: None,
+        };
+        let items = [Item {
+            key: 1,
+            w: 400,
+            h: 100,
+            want: Want::Indicator,
+        }];
+        let out = arrange(&input, &items);
+        let s = &screens[0];
+        assert_eq!(
+            (out.placed[0].bx.l, out.placed[0].bx.t),
+            (s.px(MARGIN_PT), s.usable.y + s.px(MARGIN_PT))
+        );
+    }
+
     #[test]
     fn a_pill_dragged_to_the_corner_pushes_the_stack_below_it() {
         let screens = [screen("a", 0, 1512, 982, 2.)];
@@ -507,6 +771,7 @@ pub(super) mod tests {
             focus: 0,
             obstacles: &[pill],
             fixed: &[],
+            indicator: None,
         };
         let items = [Item {
             key: 1,
@@ -530,6 +795,7 @@ pub(super) mod tests {
             focus: 0,
             obstacles: &[],
             fixed: &[],
+            indicator: None,
         };
         for (x, y) in [
             (1500, 900),
@@ -566,6 +832,7 @@ pub(super) mod tests {
             focus: 0,
             obstacles: &[],
             fixed: &[],
+            indicator: None,
         };
         let corner = (s.bounds.width as i32 - 1, s.usable.y);
         let items = [Item {
@@ -591,6 +858,7 @@ pub(super) mod tests {
             focus: 0,
             obstacles: &[],
             fixed: &[],
+            indicator: None,
         };
         for anchor in anchors() {
             let items: Vec<Item> = (0..3)
@@ -622,6 +890,7 @@ pub(super) mod tests {
             focus: 0,
             obstacles: &[],
             fixed: &[first],
+            indicator: None,
         };
         let items = [Item {
             key: 2,
@@ -642,6 +911,7 @@ pub(super) mod tests {
             focus: 0,
             obstacles: &[],
             fixed: &[],
+            indicator: None,
         };
         let items: Vec<Item> = (0..6)
             .map(|k| Item {
@@ -739,6 +1009,8 @@ pub(super) mod tests {
                         x: x as i32,
                         y: y as i32,
                     }
+                } else if rng.chance(30) {
+                    Want::Indicator
                 } else {
                     Want::Anchor(anchors()[rng.range(0, 8) as usize])
                 };
@@ -764,6 +1036,7 @@ pub(super) mod tests {
                 focus,
                 obstacles: &obstacles,
                 fixed: &fixed,
+                indicator: None,
             };
             let out = arrange(&input, &items);
             check(&input, &items, &out);
@@ -844,13 +1117,14 @@ pub(super) mod tests {
                 focus: 0,
                 obstacles: &obstacles,
                 fixed: &[],
+                indicator: None,
             };
             let out = arrange(&input, &items);
             check(&input, &items, &out);
             // Replay the order: a card is unplaced only if nothing was free
             // among the blockers placed before it.
             let mut order: Vec<&Item> = items.iter().collect();
-            order.sort_by_key(|i| (matches!(i.want, Want::Anchor(_)), i.key));
+            order.sort_by_key(|i| (rank(i.want), i.key));
             let s = &screens[0];
             let gap = s.px(GAP_PT);
             let area = Bx::from_rect(s.usable).inflate(-s.px(MARGIN_PT));

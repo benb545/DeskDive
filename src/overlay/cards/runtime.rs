@@ -15,7 +15,7 @@ use futures::{future::BoxFuture, stream::BoxStream};
 use tokio::sync::{broadcast, oneshot};
 
 use super::{
-    CardError, CardEvent, CardId, CardSpec, Cards, ChosenBy, CloseReason, OpenPrompt,
+    CardError, CardEvent, CardId, CardSpec, Cards, ChosenBy, CloseReason, Indicator, OpenPrompt,
     deck::{CardFrame, Deck},
     layout::{Bx, Screen},
     motion::timing,
@@ -43,23 +43,23 @@ pub trait CardSurfaces: Send + 'static {
     }
 }
 
-/// Where the HUD is: displays with their usable areas, the Pill's display,
-/// and the Pill and Quick Panel rectangles. Global physical pixels.
+/// Where the HUD is: displays with their usable areas, the display the
+/// indicator docks on, the indicator, and any other HUD surface cards keep
+/// clear of. Global physical pixels.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HudGeometry {
     pub screens: Vec<Screen>,
     pub dock: Option<String>,
-    pub pill: Option<Rect>,
-    pub panel: Option<Rect>,
+    pub indicator: Option<Indicator>,
+    pub obstacles: Vec<Rect>,
 }
 
 impl HudGeometry {
     fn obstacles(&self) -> Vec<Bx> {
-        self.pill
-            .into_iter()
-            .chain(self.panel)
+        self.obstacles
+            .iter()
             .filter(|r| r.width > 1 || r.height > 1)
-            .map(Bx::from_rect)
+            .map(|r| Bx::from_rect(*r))
             .collect()
     }
 }
@@ -103,19 +103,41 @@ impl Msg {
 static GEOMETRY: Mutex<Option<HudGeometry>> = Mutex::new(None);
 static LISTENER: Mutex<Option<mpsc::Sender<Msg>>> = Mutex::new(None);
 
-/// The HUD reports where it is after every frame it draws. Cheap when
-/// nothing moved; wakes the card thread when something did.
-pub fn publish_hud(geometry: HudGeometry) {
-    {
+fn update_hud(change: impl FnOnce(&mut HudGeometry)) {
+    let geometry = {
         let mut last = GEOMETRY.lock().unwrap();
-        if last.as_ref() == Some(&geometry) {
+        let mut next = last.clone().unwrap_or_default();
+        change(&mut next);
+        if last.as_ref() == Some(&next) {
             return;
         }
-        *last = Some(geometry.clone());
-    }
+        *last = Some(next.clone());
+        next
+    };
     if let Some(tx) = LISTENER.lock().unwrap().as_ref() {
         let _ = tx.send(Msg::Hud(geometry));
     }
+}
+
+/// Replace everything the cards know about the HUD at once.
+pub fn publish_hud(geometry: HudGeometry) {
+    update_hud(|g| *g = geometry);
+}
+
+/// The displays, after every HUD frame. Cheap when nothing changed; wakes
+/// the card thread when something did.
+pub fn publish_screens(screens: Vec<Screen>, dock: Option<String>) {
+    update_hud(|g| {
+        g.screens = screens;
+        g.dock = dock;
+    });
+}
+
+/// The indicator the default stack attaches to, whenever it moves, grows
+/// (a longer caption, the quick panel opening) or hides (`None`). Cheap
+/// when nothing changed.
+pub fn publish_indicator(indicator: Option<Indicator>) {
+    update_hud(|g| g.indicator = indicator);
 }
 
 /// A physical click from the platform's UI thread.
@@ -178,7 +200,13 @@ impl<S: CardSurfaces> CardHost<S> {
         deck.set_reduce_motion(surfaces.reduce_motion());
         if let Some(geometry) = geometry {
             let obstacles = geometry.obstacles();
-            deck.set_hud(geometry.screens, geometry.dock, obstacles, now);
+            deck.set_hud(
+                geometry.screens,
+                geometry.dock,
+                obstacles,
+                geometry.indicator,
+                now,
+            );
         }
         Self {
             deck,
@@ -214,8 +242,13 @@ impl<S: CardSurfaces> CardHost<S> {
             Msg::Focus(display) => self.deck.set_focus(display, now),
             Msg::Hud(geometry) => {
                 let obstacles = geometry.obstacles();
-                self.deck
-                    .set_hud(geometry.screens, geometry.dock, obstacles, now);
+                self.deck.set_hud(
+                    geometry.screens,
+                    geometry.dock,
+                    obstacles,
+                    geometry.indicator,
+                    now,
+                );
             }
             Msg::Input(CardInput::Press(x, y)) => {
                 self.deck.press((x, y), now);

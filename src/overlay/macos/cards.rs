@@ -34,8 +34,8 @@ use crate::desktop::macos::{
 };
 use crate::overlay::NativeOverlay;
 use crate::overlay::cards::{
-    CardError, CardFrame, CardOverlay, Screen as CardScreen,
-    runtime::{CardInput, CardSurfaces, HudGeometry, publish_hud, send_input},
+    Attach, CardError, CardFrame, CardOverlay, Indicator, Screen as CardScreen,
+    runtime::{CardInput, CardSurfaces, publish_indicator, publish_screens, send_input},
 };
 
 unsafe extern "C" {
@@ -71,12 +71,12 @@ static LATEST: Mutex<Option<Vec<CardFrame>>> = Mutex::new(None);
 static QUEUED: AtomicBool = AtomicBool::new(false);
 static REDUCE_MOTION: AtomicBool = AtomicBool::new(false);
 
-/// Called by the HUD after every frame it hands to AppKit: where the
-/// displays, the Pill and the Quick Panel are now.
+/// Called by the HUD after every frame it hands to AppKit: the displays,
+/// and the Pill with its open Quick Panel as the indicator cards attach to.
 pub(super) fn observe(displays: &[Display], dock: &Display, pill: Rect, panel: Option<Rect>) {
     *SCREENS.lock().unwrap() = displays.iter().map(|d| d.screen).collect();
-    publish_hud(HudGeometry {
-        screens: displays
+    publish_screens(
+        displays
             .iter()
             .map(|d| CardScreen {
                 id: d.screen.id.to_string(),
@@ -85,10 +85,13 @@ pub(super) fn observe(displays: &[Display], dock: &Display, pill: Rect, panel: O
                 scale: d.scale as f32,
             })
             .collect(),
-        dock: Some(dock.screen.id.to_string()),
-        pill: (pill.width > 1 || pill.height > 1).then_some(pill),
-        panel,
-    });
+        Some(dock.screen.id.to_string()),
+    );
+    publish_indicator((pill.width > 1 || pill.height > 1).then(|| Indicator {
+        body: pill,
+        occupied: panel.into_iter().collect(),
+        attach: Attach::Below,
+    }));
 }
 
 /// Window numbers of the cards on screen now.

@@ -11,7 +11,7 @@ use futures::StreamExt;
 use tokio::sync::broadcast;
 
 use super::{
-    Anchor, CardEvent, CardSpec, Cards, ChosenBy, CloseReason, Placement,
+    Anchor, Attach, CardEvent, CardSpec, Cards, ChosenBy, CloseReason, Indicator, Placement,
     deck::{CardFrame, MAX_CARDS},
     layout::{Bx, Screen},
     motion::timing,
@@ -69,13 +69,33 @@ fn screen(w_pt: u32, h_pt: u32, scale: f32) -> Screen {
     }
 }
 
-fn geometry(screen: Screen, pill: Option<Rect>) -> HudGeometry {
+fn geometry(screen: Screen, indicator: Option<Indicator>) -> HudGeometry {
     HudGeometry {
         dock: Some(screen.id.clone()),
         screens: vec![screen],
-        pill,
-        panel: None,
+        indicator,
+        obstacles: Vec::new(),
     }
+}
+
+fn orb(x: i32, y: i32, size: u32, panel: Option<Rect>) -> Indicator {
+    Indicator {
+        body: Rect {
+            x,
+            y,
+            width: size,
+            height: size,
+        },
+        occupied: panel.into_iter().collect(),
+        attach: Attach::Below,
+    }
+}
+
+fn indicator_boxes(i: &Indicator) -> Vec<Bx> {
+    std::iter::once(i.body)
+        .chain(i.occupied.iter().copied())
+        .map(Bx::from_rect)
+        .collect()
 }
 
 struct Rig {
@@ -538,23 +558,83 @@ fn an_update_in_place_keeps_the_spot_and_does_not_pop_again() {
 }
 
 #[test]
-fn cards_move_out_of_the_way_of_a_dragged_pill() {
-    let mut rig = Rig::new();
-    rig.show(CardSpec::message("First"));
-    rig.show(CardSpec::message("Second"));
-    rig.run_to(1000);
-    let pill = Rect {
-        x: 0,
-        y: 48,
-        width: 900,
-        height: 120,
-    };
-    rig.send(Msg::Hud(geometry(screen(1440, 900, 2.), Some(pill))));
-    rig.run_to(2000);
-    for f in rig.last() {
-        assert!(!drawn(&f).overlaps(Bx::from_rect(pill)), "{f:?}");
+fn the_default_stack_hangs_under_the_indicator_and_follows_it() {
+    let s = screen(1440, 900, 2.);
+    let top = orb(1360, 80, 160, None);
+    let mut rig = Rig::with(geometry(s.clone(), Some(top.clone())), false);
+    for text in ["Opening Safari.", "Found the page.", "Logged in."] {
+        rig.show(CardSpec::message(text));
     }
+    rig.run_to(1000);
+    let frames = rig.last();
+    let body = Bx::from_rect(top.body);
+    let first = drawn(&frames[0]);
+    assert_eq!(first.t, body.b + 20, "one gap under the orb");
+    let centre = |b: Bx| (b.l + b.r) / 2;
+    assert!(
+        (centre(first) - centre(body)).abs() <= 1,
+        "centred under it"
+    );
+    for pair in frames.windows(2) {
+        assert!(drawn(&pair[1]).t > drawn(&pair[0]).b, "growing downward");
+    }
+    // Dragged to the bottom right corner: no room below, so the stack
+    // follows it and grows upward.
+    let corner = orb(2880 - 24 - 160, 1800 - 140 - 24 - 160, 160, None);
+    rig.send(Msg::Hud(geometry(s.clone(), Some(corner.clone()))));
+    for _ in 0..120 {
+        let step = rig.now + 16;
+        rig.run_to(step);
+        no_overlap(&rig.last()).unwrap();
+    }
+    let frames = rig.last();
+    assert_eq!(frames.len(), 3);
+    let body = Bx::from_rect(corner.body);
+    for f in &frames {
+        let b = drawn(f);
+        assert!(b.b <= body.t, "above the orb: {b:?} vs {body:?}");
+        assert!(b.r <= Bx::from_rect(s.usable).r - 24, "inside the margin");
+    }
+    assert_eq!(
+        drawn(&frames[0]).b,
+        body.t - 20,
+        "the first card sits closest"
+    );
     assert!(rig.events().is_empty(), "moved, not closed");
+}
+
+#[test]
+fn the_stack_makes_room_for_the_quick_panel_opening_under_the_indicator() {
+    let s = screen(1440, 900, 2.);
+    let closed = orb(1300, 80, 160, None);
+    let mut rig = Rig::with(geometry(s.clone(), Some(closed.clone())), false);
+    rig.show(CardSpec::message("Downloaded 3 files."));
+    rig.show(CardSpec::message("Moved them to Archive."));
+    rig.run_to(1000);
+    let panel = Rect {
+        x: 1040,
+        y: 260,
+        width: 680,
+        height: 700,
+    };
+    let open = orb(1300, 80, 160, Some(panel));
+    rig.send(Msg::Hud(geometry(s.clone(), Some(open.clone()))));
+    for _ in 0..120 {
+        let step = rig.now + 16;
+        rig.run_to(step);
+        no_overlap(&rig.last()).unwrap();
+    }
+    let blocks = indicator_boxes(&open);
+    for f in rig.last() {
+        assert_eq!(f.opacity, 1.);
+        for b in &blocks {
+            assert!(!drawn(&f).overlaps(*b), "{f:?} on {b:?}");
+        }
+        assert!(
+            drawn(&f).t >= panel.y + panel.height as i32,
+            "below the open panel"
+        );
+    }
 }
 
 #[test]
@@ -606,8 +686,15 @@ fn a_newcomer_waits_for_the_room_a_leaving_card_holds() {
 
 #[test]
 fn property_no_drawn_frame_ever_overlaps_another_or_leaves_the_screen() {
-    let mut rng = super::layout::tests::Rng::new(7);
-    for case in 0..60 {
+    // CARDS_CASES and CARDS_SEED widen the search when hunting a bug.
+    let env = |name: &str, default: u64| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    };
+    let mut rng = super::layout::tests::Rng::new(env("CARDS_SEED", 7));
+    for case in 0..env("CARDS_CASES", 60) {
         let scale = if rng.below(2) == 0 { 1. } else { 2. };
         let s = screen(
             900 + rng.below(800) as u32,
@@ -616,6 +703,7 @@ fn property_no_drawn_frame_ever_overlaps_another_or_leaves_the_screen() {
         );
         let bounds = Bx::from_rect(s.bounds);
         let mut rig = Rig::with(geometry(s.clone(), None), rng.below(4) == 0);
+        let mut indicator: Option<Indicator> = None;
         let mut next_id = 0;
         for _ in 0..30 {
             match rng.below(10) {
@@ -649,13 +737,27 @@ fn property_no_drawn_frame_ever_overlaps_another_or_leaves_the_screen() {
                 6 => rig.show(CardSpec::prompt("Which?", ["One", "Two", "Three"])),
                 7 if rng.below(3) == 0 => rig.send(Msg::Clear(CloseReason::Cleared)),
                 8 => {
-                    let pill = Rect {
-                        x: rng.below(s.bounds.width as u64 - 300) as i32,
-                        y: s.usable.y,
-                        width: 300,
-                        height: 80,
+                    let size = 120;
+                    let x = rng.below(s.bounds.width as u64 - size as u64) as i32;
+                    let y = s.usable.y + rng.below(s.usable.height as u64 - size as u64) as i32;
+                    let panel = match rng.below(3) {
+                        0 => None,
+                        // Open under the orb, or over it near the bottom.
+                        1 => Some(Rect {
+                            x: (x - 200).max(0),
+                            y: y + size as i32 + 16,
+                            width: 520,
+                            height: 300,
+                        }),
+                        _ => Some(Rect {
+                            x: (x - 200).max(0),
+                            y: (y - 316).max(0),
+                            width: 520,
+                            height: 300,
+                        }),
                     };
-                    rig.send(Msg::Hud(geometry(s.clone(), Some(pill))));
+                    indicator = Some(orb(x, y, size, panel));
+                    rig.send(Msg::Hud(geometry(s.clone(), indicator.clone())));
                 }
                 _ => {}
             }
@@ -681,11 +783,12 @@ fn property_no_drawn_frame_ever_overlaps_another_or_leaves_the_screen() {
                         })
                         .collect();
                     eprintln!(
-                        "{} {:?} {:?} rest {:?}",
+                        "{} {:?} {:?} rest {:?}\n    {}",
                         rig.now,
                         bounds,
                         fs,
-                        rig.host.deck.rest_boxes()
+                        rig.host.deck.rest_boxes(),
+                        rig.host.deck.debug_state()
                     );
                 }
                 for f in &frames {
@@ -693,6 +796,16 @@ fn property_no_drawn_frame_ever_overlaps_another_or_leaves_the_screen() {
                         drawn(f).inside(bounds.inflate(1)),
                         "case {case}: {f:?} off screen"
                     );
+                }
+            }
+        }
+        // Once settled, nothing rests on the indicator, its caption or panel.
+        let settle = rig.now + 1500;
+        rig.run_to(settle);
+        if let Some(indicator) = &indicator {
+            for f in rig.last() {
+                for b in indicator_boxes(indicator) {
+                    assert!(!drawn(&f).overlaps(b), "case {case}: {f:?} rests on {b:?}");
                 }
             }
         }
