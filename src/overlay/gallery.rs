@@ -468,3 +468,91 @@ fn render_gallery() {
         }
     }
 }
+
+/// The reported session: asked to mark the Claude logo, Claude boxed it at
+/// 4,104 60x50 in the 1568x1018 screenshot of a 2x 3600x2338 screen. Read
+/// as desktop pixels, as it was drawn, the box covers the window buttons
+/// (`before`). Read as fractions of that screenshot, the box tools.rs now
+/// pins in a test, it frames the logo (`after`). Each PNG is the window's
+/// top left corner at full resolution.
+#[test]
+#[ignore = "writes PNG files for visual review"]
+fn render_drawing_on_a_retina_screen() {
+    let Some(dir) = std::env::var_os("DESKDIVE_HUD_GALLERY") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let screen = Rect {
+        x: 0,
+        y: 0,
+        width: 3600,
+        height: 2338,
+    };
+    // A stand-in screenshot: a terminal window with its buttons and logo.
+    let mut shot = backdrop(screen.width, screen.height, 2.);
+    let mut paint = tiny_skia::Paint::default();
+    let mut block = |x: f32, y: f32, w: f32, h: f32, rgb: [u8; 3]| {
+        paint.set_color_rgba8(rgb[0], rgb[1], rgb[2], 255);
+        let r = tiny_skia::Rect::from_xywh(x, y, w, h).unwrap();
+        shot.fill_rect(r, &paint, Transform::identity(), None);
+    };
+    block(0., 74., 1800., 1300., [30, 30, 34]);
+    block(0., 74., 1800., 80., [52, 52, 58]);
+    block(24., 252., 108., 88., [217, 119, 87]);
+    for (x, rgb) in [
+        (34., [255, 95, 87]),
+        (74., [254, 188, 46]),
+        (114., [40, 200, 64]),
+    ] {
+        let dot = tiny_skia::PathBuilder::from_circle(x, 129., 12.).unwrap();
+        paint.set_color_rgba8(rgb[0], rgb[1], rgb[2], 255);
+        let fill = tiny_skia::FillRule::Winding;
+        shot.fill_path(&dot, &paint, fill, Transform::identity(), None);
+    }
+    let mut renderer = Renderer::new();
+    renderer.displays = vec![crate::desktop::MonitorInfo {
+        id: "retina".into(),
+        bounds: screen,
+        scale_factor: 2.,
+        primary: true,
+        work_area: None,
+    }];
+    let before = Rect {
+        x: 4,
+        y: 104,
+        width: 60,
+        height: 50,
+    };
+    let after = Rect {
+        x: 9,
+        y: 239,
+        width: 138,
+        height: 115,
+    };
+    for (name, bounds) in [("before", before), ("after", after)] {
+        let scene = Scene {
+            revision: 1,
+            bounds: screen,
+            shapes: vec![OverlayShape::Box { bounds }],
+            pill: PillState::Running,
+        };
+        let canvas = renderer
+            .annotations(&scene, screen, &HudPresentation::None, 2.)
+            .unwrap();
+        let mut out = shot.clone();
+        out.draw_pixmap(
+            0,
+            0,
+            canvas.as_ref(),
+            &PixmapPaint::default(),
+            Transform::identity(),
+            None,
+        );
+        let corner = tiny_skia::IntRect::from_xywh(0, 0, 640, 440).unwrap();
+        save(
+            &out.clone_rect(corner).unwrap(),
+            &dir.join(format!("draw-box-{name}@2x.png")),
+        );
+    }
+}
