@@ -172,10 +172,6 @@ impl Deck {
         self.reduce_motion = on;
     }
 
-    pub fn reduce_motion(&self) -> bool {
-        self.reduce_motion
-    }
-
     /// Displays, the Pill's display, and the HUD surfaces to keep clear of.
     pub fn set_hud(
         &mut self,
@@ -220,14 +216,6 @@ impl Deck {
                 }
                 _ => None,
             })
-    }
-
-    pub fn ids(&self) -> Vec<CardId> {
-        self.cards
-            .iter()
-            .filter(|c| c.live())
-            .map(|c| c.id.clone())
-            .collect()
     }
 
     /// Show a card, or replace the one with the same id in place.
@@ -1160,27 +1148,6 @@ fn paths_cross(a0: Bx, a1: Bx, b0: Bx, b1: Bx) -> bool {
 }
 
 #[cfg(test)]
-mod path_tests {
-    use super::*;
-
-    #[test]
-    fn crossing_paths_are_found_and_parallel_ones_are_not() {
-        let b = |x, y| Bx::new(x, y, 100, 40);
-        // A stack closing up: both move up the same column, one behind the other.
-        assert!(!paths_cross(b(0, 100), b(0, 50), b(0, 150), b(0, 100)));
-        // Two cards trading places cross.
-        assert!(paths_cross(b(0, 0), b(200, 0), b(200, 0), b(0, 0)));
-        // The swap seen in the first renders: across and down past a card moving up.
-        assert!(paths_cross(b(200, 0), b(0, 52), b(0, 52), b(0, 0)));
-        // A card passing a still one.
-        assert!(paths_cross(b(0, 0), b(0, 200), b(0, 100), b(0, 100)));
-        assert!(!paths_cross(b(0, 0), b(0, 200), b(150, 100), b(150, 100)));
-        // Touching edges do not count.
-        assert!(!paths_cross(b(0, 0), b(0, 0), b(100, 0), b(100, 0)));
-    }
-}
-
-#[cfg(test)]
 impl Deck {
     pub fn debug_state(&self) -> String {
         self.cards
@@ -1224,10 +1191,6 @@ impl Deck {
             .collect()
     }
 
-    pub fn leaving(&self) -> usize {
-        self.cards.iter().filter(|c| !c.live()).count()
-    }
-
     pub fn waiting(&self) -> usize {
         self.cards
             .iter()
@@ -1238,8 +1201,25 @@ impl Deck {
     pub fn screens(&self) -> &[Screen] {
         &self.screens
     }
+}
 
-    pub fn obstacles(&self) -> &[Bx] {
-        &self.obstacles
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn crossing_paths_are_found_and_parallel_ones_are_not() {
+        let b = |x, y| Bx::new(x, y, 100, 40);
+        // A stack closing up: both move up the same column, one behind the other.
+        assert!(!paths_cross(b(0, 100), b(0, 50), b(0, 150), b(0, 100)));
+        // Two cards trading places cross.
+        assert!(paths_cross(b(0, 0), b(200, 0), b(200, 0), b(0, 0)));
+        // The swap seen in the first renders: across and down past a card moving up.
+        assert!(paths_cross(b(200, 0), b(0, 52), b(0, 52), b(0, 0)));
+        // A card passing a still one.
+        assert!(paths_cross(b(0, 0), b(0, 200), b(0, 100), b(0, 100)));
+        assert!(!paths_cross(b(0, 0), b(0, 200), b(150, 100), b(150, 100)));
+        // Touching edges do not count.
+        assert!(!paths_cross(b(0, 0), b(0, 0), b(100, 0), b(100, 0)));
     }
 }

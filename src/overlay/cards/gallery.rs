@@ -1255,8 +1255,7 @@ impl Film {
         desk: &Desk,
         hud: &Hud,
         strip: &[(u64, &str)],
-        fonts: &mut FontSystem,
-        cache: &mut SwashCache,
+        (fonts, cache): (&mut FontSystem, &mut SwashCache),
     ) {
         let s = desk.scale;
         let crop = self.crop(hud, s);
@@ -1377,8 +1376,7 @@ fn render_motion(dir: &Path, fonts: &mut FontSystem, cache: &mut SwashCache) {
             (840, ""),
             (1500, "settled"),
         ],
-        fonts,
-        cache,
+        (fonts, cache),
     );
 
     // Reflow: a card placed beside a point lands between two stacked cards;
@@ -1425,8 +1423,7 @@ fn render_motion(dir: &Path, fonts: &mut FontSystem, cache: &mut SwashCache) {
             (560, ""),
             (1400, "settled"),
         ],
-        fonts,
-        cache,
+        (fonts, cache),
     );
 
     // Clear: the next command fades every card, newest first.
@@ -1459,8 +1456,7 @@ fn render_motion(dir: &Path, fonts: &mut FontSystem, cache: &mut SwashCache) {
             (340, ""),
             (500, "gone"),
         ],
-        fonts,
-        cache,
+        (fonts, cache),
     );
 
     // Select: hover, press and release B; it holds, then the card leaves and
@@ -1502,8 +1498,7 @@ fn render_motion(dir: &Path, fonts: &mut FontSystem, cache: &mut SwashCache) {
             (1360, ""),
             (1800, "closed up"),
         ],
-        fonts,
-        cache,
+        (fonts, cache),
     );
 }
 

@@ -12,7 +12,7 @@
 //! The owner talks to [`Cards`]; the platform draws through
 //! [`runtime::CardSurfaces`]. See `api` for Claude's side and `answer` for
 //! matching spoken answers to options.
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use futures::{future::BoxFuture, stream::BoxStream};
 use serde::{Deserialize, Serialize};
@@ -349,10 +349,17 @@ pub fn platform_cards() -> std::sync::Arc<dyn Cards> {
     std::sync::Arc::new(NoopCards::default())
 }
 
-#[allow(dead_code)]
-fn _assert_send_sync() {
-    fn check<T: Send + Sync>() {}
+/// Window numbers of the card windows on screen now. Screenshots for the
+/// model leave them out, like the HUD's own windows. Empty off macOS.
+pub fn window_ids() -> Vec<u32> {
+    #[cfg(target_os = "macos")]
+    return super::macos::cards::window_ids();
+    #[cfg(not(target_os = "macos"))]
+    Vec::new()
+}
+
+const _: () = {
+    const fn check<T: Send + Sync>() {}
     check::<CardOverlay>();
     check::<NoopCards>();
-    let _ = Instant::now;
-}
+};

@@ -248,10 +248,10 @@ impl Host {
             if stale {
                 self.windows.remove(&f.key);
             }
-            if !self.windows.contains_key(&f.key) {
+            if let std::collections::hash_map::Entry::Vacant(slot) = self.windows.entry(f.key) {
                 match Window::new(f, scale) {
                     Ok(window) => {
-                        self.windows.insert(f.key, window);
+                        slot.insert(window);
                     }
                     Err(error) => {
                         tracing::debug!(%error, "cards: window");

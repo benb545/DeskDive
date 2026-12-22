@@ -95,7 +95,7 @@ pub(super) enum Msg {
 
 impl Msg {
     /// Sent through a [`CardOverlay`] handle, as opposed to the HUD or input.
-    fn from_handle(&self) -> bool {
+    fn is_from_handle(&self) -> bool {
         !matches!(self, Msg::Hud(_) | Msg::Input(_))
     }
 }
@@ -222,7 +222,7 @@ impl<S: CardSurfaces> CardHost<S> {
     }
 
     pub(super) fn handle(&mut self, msg: Msg, now: Instant) {
-        if msg.from_handle() {
+        if msg.is_from_handle() {
             self.prompt.lock().unwrap().applied += 1;
         }
         match msg {

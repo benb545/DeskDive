@@ -49,15 +49,6 @@ impl Bx {
         Self::new(r.x, r.y, r.width, r.height)
     }
 
-    pub fn rect(self) -> Rect {
-        Rect {
-            x: self.l,
-            y: self.t,
-            width: self.w(),
-            height: self.h(),
-        }
-    }
-
     pub fn w(self) -> u32 {
         self.r.saturating_sub(self.l).max(0) as u32
     }

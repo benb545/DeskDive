@@ -131,13 +131,6 @@ impl Laid {
         self.scale
     }
 
-    pub fn options(&self) -> usize {
-        match &self.body {
-            Body::Prompt { rows, .. } => rows.len(),
-            Body::Message { .. } => 0,
-        }
-    }
-
     pub fn paint(&mut self, fonts: &mut FontSystem, cache: &mut SwashCache, look: Look) -> View {
         let s = self.scale;
         let mut pixels = Pixmap::new(self.w.max(1), self.h.max(1)).expect("card pixmap");

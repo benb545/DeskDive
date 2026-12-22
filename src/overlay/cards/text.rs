@@ -91,11 +91,6 @@ pub fn cap(text: &str, max: usize) -> String {
     format!("{trimmed}…")
 }
 
-/// Count words the way a reader would: runs of letters or digits.
-pub fn word_count(text: &str) -> usize {
-    text.unicode_words().count()
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct Style {
     /// Font size in device pixels.
@@ -112,7 +107,6 @@ pub struct Paragraph {
     pub width: u32,
     pub height: u32,
     pub lines: usize,
-    pub direction: Direction,
 }
 
 /// The system face for a letter the UI face does not cover, if any.
@@ -220,7 +214,6 @@ impl Paragraph {
             width,
             height: 0,
             lines,
-            direction,
         };
         paragraph.set_width(fonts, width);
         paragraph
@@ -306,12 +299,5 @@ mod tests {
         let family = "👨‍👩‍👧 👨‍👩‍👧 👨‍👩‍👧";
         // Five clusters (three people, two spaces) cut to two, then trimmed.
         assert_eq!(cap(family, 3), "👨‍👩‍👧…");
-    }
-
-    #[test]
-    fn word_count_handles_both_scripts() {
-        assert_eq!(word_count("Saved it to Downloads."), 4);
-        assert_eq!(word_count("שמרתי את זה בהורדות"), 4);
-        assert_eq!(word_count("Opened Chrome ופתחתי טאב"), 4);
     }
 }

@@ -100,25 +100,6 @@ impl Animated {
         self.target + self.state(now).0
     }
 
-    pub fn velocity(&self, now: Instant) -> f32 {
-        self.state(now).1
-    }
-
-    /// Spring towards `target` from wherever the value is now.
-    pub fn go(&mut self, target: f32, spring: Spring, now: Instant) {
-        if target == self.target && (self.resting || spring == self.spring) {
-            return;
-        }
-        let (x, v) = self.state(now);
-        let value = self.target + x;
-        self.x0 = value - target;
-        self.v0 = v;
-        self.target = target;
-        self.spring = spring;
-        self.start = now;
-        self.resting = self.x0.abs() < self.epsilon && self.v0.abs() < self.epsilon * 10.;
-    }
-
     /// Spring towards `target` from the value now, starting at rest. Cards
     /// moved together this way share one curve, so their relative paths are
     /// straight lines that can be checked for crossings.
@@ -187,10 +168,6 @@ impl Tween {
         }
     }
 
-    pub fn to(&self) -> f32 {
-        self.to
-    }
-
     /// Head for `to` from the current value. A later `start` delays it.
     pub fn go(&mut self, to: f32, duration: Duration, curve: Curve, now: Instant, start: Instant) {
         let from = self.value(now);
@@ -221,10 +198,6 @@ impl Tween {
 
     pub fn moving(&self, now: Instant) -> bool {
         self.from != self.to && now < self.start + self.duration
-    }
-
-    pub fn done_at(&self) -> Instant {
-        self.start + self.duration
     }
 }
 
@@ -326,15 +299,15 @@ mod tests {
     }
 
     #[test]
-    fn retargeting_keeps_position_and_velocity() {
+    fn a_restart_leaves_from_where_the_value_is_and_lands_on_target() {
         let t0 = Instant::now();
         let mut a = Animated::at(0., 0.3, t0);
-        a.go(100., Spring::REFLOW, t0);
+        a.restart(100., Spring::REFLOW, t0);
         let mid = t0 + Duration::from_millis(80);
-        let (p, v) = (a.value(mid), a.velocity(mid));
-        a.go(40., Spring::REFLOW, mid);
+        let p = a.value(mid);
+        assert!(p > 0. && p < 100.);
+        a.restart(40., Spring::REFLOW, mid);
         assert!((a.value(mid) - p).abs() < 1e-3);
-        assert!((a.velocity(mid) - v).abs() < 1e-2);
         assert!(!a.moving(mid + Duration::from_secs(3)));
         assert_eq!(a.value(mid + Duration::from_secs(3)), 40.);
     }
