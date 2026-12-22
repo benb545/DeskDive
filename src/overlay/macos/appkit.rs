@@ -170,7 +170,11 @@ pub(super) fn reduce_motion() -> bool {
     unsafe {
         let workspace = msg!(class(c"NSWorkspace"), c"sharedWorkspace", Id);
         !workspace.is_null()
-            && msg!(workspace, c"accessibilityDisplayShouldReduceMotion", ObjcBool) != NO
+            && msg!(
+                workspace,
+                c"accessibilityDisplayShouldReduceMotion",
+                ObjcBool
+            ) != NO
     }
 }
 

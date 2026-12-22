@@ -140,7 +140,10 @@ impl Spring {
         let d = self.from - self.to;
         let b = self.velocity + self.omega * d;
         let e = (-self.omega * t).exp();
-        (self.to + (d + b * t) * e, (self.velocity - self.omega * b * t) * e)
+        (
+            self.to + (d + b * t) * e,
+            (self.velocity - self.omega * b * t) * e,
+        )
     }
 
     fn settled(&self, now: Instant, epsilon: f32) -> bool {
@@ -323,7 +326,11 @@ fn word_kinds(tokens: &[&str], rtl: bool) -> Vec<Kind> {
         if kinds[i] != Kind::Neutral {
             continue;
         }
-        let before = kinds[..i].iter().rev().find_map(|&k| side(k)).unwrap_or(base);
+        let before = kinds[..i]
+            .iter()
+            .rev()
+            .find_map(|&k| side(k))
+            .unwrap_or(base);
         let after = kinds[i + 1..].iter().find_map(|&k| side(k)).unwrap_or(base);
         kinds[i] = if before == after { before } else { base };
     }
@@ -374,7 +381,13 @@ pub(super) fn shaping_text(tokens: &[&str], index: usize, rtl: bool) -> String {
         return token.to_owned();
     };
     let base = if rtl { Dir::Rtl } else { Dir::Ltr };
-    let mark = |d: Dir| if d == Dir::Rtl { '\u{200F}' } else { '\u{200E}' };
+    let mark = |d: Dir| {
+        if d == Dir::Rtl {
+            '\u{200F}'
+        } else {
+            '\u{200E}'
+        }
+    };
     let before = tokens[..index]
         .iter()
         .rev()
@@ -493,7 +506,9 @@ impl Toggle {
     }
 
     fn sample(&self, now: Instant, duration: f32) -> f32 {
-        let p = self.since.map_or(1., |at| smooth(progress(at, now, duration)));
+        let p = self
+            .since
+            .map_or(1., |at| smooth(progress(at, now, duration)));
         if self.on { p } else { 1. - p }
     }
 
@@ -657,7 +672,11 @@ impl Captions {
             return;
         }
         if metrics.scale != self.metrics.scale {
-            for w in self.words.iter_mut().chain(self.gone.iter_mut().map(|g| &mut g.word)) {
+            for w in self
+                .words
+                .iter_mut()
+                .chain(self.gone.iter_mut().map(|g| &mut g.word))
+            {
                 w.width = None;
             }
             self.snap = true;
@@ -743,7 +762,10 @@ impl Captions {
             .iter()
             .any(|g| g.kind == Exit::Cleared && g.since == now)
             .then(|| now + secs(CLEAR_FADE * 0.8));
-        let old: Vec<String> = self.words[self.prefix..].iter().map(|w| w.text.clone()).collect();
+        let old: Vec<String> = self.words[self.prefix..]
+            .iter()
+            .map(|w| w.text.clone())
+            .collect();
         let old: Vec<&str> = old.iter().map(String::as_str).collect();
         let mut previous = self.words.split_off(self.prefix).into_iter();
         for edit in diff(&old, &tokens) {
@@ -793,9 +815,8 @@ impl Captions {
             }
         }
         for (i, word) in self.words.iter_mut().enumerate() {
-            let stable = i < self.prefix
-                || update.is_final
-                || i - self.prefix < update.stable_words;
+            let stable =
+                i < self.prefix || update.is_final || i - self.prefix < update.stable_words;
             if word.x.is_none() && !word.popped {
                 // A word not drawn yet appears as it is, without a transition.
                 word.stable = Toggle {
@@ -973,7 +994,8 @@ impl Captions {
             }
         }
         self.prefix = 0;
-        self.presence.retarget(0., at + secs(LABEL_DELAY), PRESENCE_OUT);
+        self.presence
+            .retarget(0., at + secs(LABEL_DELAY), PRESENCE_OUT);
         self.width.retarget_at(0., at, at + secs(WIDTH_DELAY));
         if self.reduce_motion {
             // No narrowing motion: one step once the words are gone.
@@ -1029,7 +1051,10 @@ impl Captions {
             take += 1;
         }
         let window = shown[shown.len() - take..].to_vec();
-        let tokens: Vec<&str> = window.iter().map(|&i| self.words[i].text.as_str()).collect();
+        let tokens: Vec<&str> = window
+            .iter()
+            .map(|&i| self.words[i].text.as_str())
+            .collect();
         let order = visual_order(&tokens, self.rtl);
         let start = if (total <= area) != self.rtl {
             0.
@@ -1168,10 +1193,17 @@ impl Captions {
         let word = |w: &Word| {
             w.x.is_some_and(|s| !s.settled(now, 0.05))
                 || w.enter.is_some_and(|(at, pop)| {
-                    since(at, now) < if pop && !self.reduce_motion { POP_SETTLE } else { DISSOLVE }
+                    since(at, now)
+                        < if pop && !self.reduce_motion {
+                            POP_SETTLE
+                        } else {
+                            DISSOLVE
+                        }
                 })
                 || w.exit.is_some()
-                || w.revision.as_ref().is_some_and(|(_, at)| since(*at, now) < REVISE)
+                || w.revision
+                    .as_ref()
+                    .is_some_and(|(_, at)| since(*at, now) < REVISE)
                 || w.jump.is_some_and(|(_, at)| since(at, now) < DISSOLVE)
                 || w.stable.moving(now, CONFIRM)
         };
@@ -1185,7 +1217,11 @@ impl Captions {
     }
 
     /// The caption at `now`, or None when there is nothing to draw.
-    pub(super) fn frame(&mut self, now: Instant, measure: &mut Measure<'_>) -> Option<CaptionFrame> {
+    pub(super) fn frame(
+        &mut self,
+        now: Instant,
+        measure: &mut Measure<'_>,
+    ) -> Option<CaptionFrame> {
         self.advance(now, measure);
         if !self.active() {
             return None;
@@ -1264,9 +1300,9 @@ impl Captions {
                 ghost: None,
             });
         }
-        let dim = self.ignored.map_or(1., |at| {
-            1. - 0.45 * smooth(progress(at, now, IGNORE_DIM))
-        });
+        let dim = self
+            .ignored
+            .map_or(1., |at| 1. - 0.45 * smooth(progress(at, now, IGNORE_DIM)));
         Some(CaptionFrame {
             presence: self.presence.sample(now),
             width: self.width.value(now, 0.002).clamp(0., 1.),

@@ -118,7 +118,11 @@ impl<'a> Sim<'a> {
 
     fn at(&self, ms: f32) -> Instant {
         let d = Duration::from_secs_f64(ms.abs() as f64 / 1000.);
-        if ms >= 0. { self.start + d } else { self.start - d }
+        if ms >= 0. {
+            self.start + d
+        } else {
+            self.start - d
+        }
     }
 
     fn layout(&mut self) -> PillLayout {
@@ -246,12 +250,45 @@ fn dictation() -> Script {
         (420, Say("Claude open", 1, Addressed, false)),
         (640, Say("Claude open the", 2, Addressed, false)),
         (900, Say("Claude open the calendar", 2, Addressed, false)),
-        (1150, Say("Claude open the calendar for", 4, Addressed, false)),
-        (1400, Say("Claude open the calendar for to", 4, Addressed, false)),
-        (1600, Say("Claude open the calendar for tomorrow", 5, Addressed, false)),
-        (1850, Say("Claude open the calendar for tomorrow morning and", 6, Addressed, false)),
-        (2150, Say("Claude open the calendar for tomorrow morning and invite Dana", 8, Addressed, false)),
-        (2500, Say("Claude open the calendar for tomorrow morning and invite Dana", 10, Addressed, true)),
+        (
+            1150,
+            Say("Claude open the calendar for", 4, Addressed, false),
+        ),
+        (
+            1400,
+            Say("Claude open the calendar for to", 4, Addressed, false),
+        ),
+        (
+            1600,
+            Say("Claude open the calendar for tomorrow", 5, Addressed, false),
+        ),
+        (
+            1850,
+            Say(
+                "Claude open the calendar for tomorrow morning and",
+                6,
+                Addressed,
+                false,
+            ),
+        ),
+        (
+            2150,
+            Say(
+                "Claude open the calendar for tomorrow morning and invite Dana",
+                8,
+                Addressed,
+                false,
+            ),
+        ),
+        (
+            2500,
+            Say(
+                "Claude open the calendar for tomorrow morning and invite Dana",
+                10,
+                Addressed,
+                true,
+            ),
+        ),
         (2560, State(PillState::Running)),
     ]
 }
@@ -262,10 +299,32 @@ fn hebrew() -> Script {
         (400, Say("Claude תפתח", 1, Addressed, false)),
         (650, Say("Claude תפתח את", 2, Addressed, false)),
         (900, Say("Claude תפתח את Google", 3, Addressed, false)),
-        (1100, Say("Claude תפתח את Google Chrome", 3, Addressed, false)),
-        (1400, Say("Claude תפתח את Google Chrome ותחפש", 5, Addressed, false)),
-        (1700, Say("Claude תפתח את Google Chrome ותחפש טיסות לפריז", 6, Addressed, false)),
-        (2100, Say("Claude תפתח את Google Chrome ותחפש טיסות לפריז.", 8, Addressed, true)),
+        (
+            1100,
+            Say("Claude תפתח את Google Chrome", 3, Addressed, false),
+        ),
+        (
+            1400,
+            Say("Claude תפתח את Google Chrome ותחפש", 5, Addressed, false),
+        ),
+        (
+            1700,
+            Say(
+                "Claude תפתח את Google Chrome ותחפש טיסות לפריז",
+                6,
+                Addressed,
+                false,
+            ),
+        ),
+        (
+            2100,
+            Say(
+                "Claude תפתח את Google Chrome ותחפש טיסות לפריז.",
+                8,
+                Addressed,
+                true,
+            ),
+        ),
         (2160, State(PillState::Running)),
     ]
 }
@@ -275,9 +334,23 @@ fn ignored() -> Script {
         (0, Say("so", 0, Unaddressed, false)),
         (300, Say("so I told", 1, Unaddressed, false)),
         (600, Say("so I told him the", 3, Unaddressed, false)),
-        (850, Say("so I told him the meeting is", 4, Unaddressed, false)),
-        (1150, Say("so I told him the meeting is at noon", 6, Unaddressed, false)),
-        (1450, Say("so I told him the meeting is at noon", 8, Unaddressed, true)),
+        (
+            850,
+            Say("so I told him the meeting is", 4, Unaddressed, false),
+        ),
+        (
+            1150,
+            Say(
+                "so I told him the meeting is at noon",
+                6,
+                Unaddressed,
+                false,
+            ),
+        ),
+        (
+            1450,
+            Say("so I told him the meeting is at noon", 8, Unaddressed, true),
+        ),
     ]
 }
 
@@ -288,7 +361,10 @@ fn armed() -> Script {
         (2200, Say("what's", 0, Armed, false)),
         (2450, Say("what's the weather", 1, Armed, false)),
         (2750, Say("what's the weather in Lisbon", 3, Armed, false)),
-        (3050, Say("what's the weather in Lisbon", 5, Addressed, true)),
+        (
+            3050,
+            Say("what's the weather in Lisbon", 5, Addressed, true),
+        ),
         (3110, State(PillState::Running)),
     ]
 }
@@ -326,19 +402,52 @@ fn render_captions() {
         let tag = if scale == 1. { "1x" } else { "2x" };
         if wants("states") {
             let states: Vec<(&str, Script, f32)> = vec![
-                ("neutral", still("so I told him the meeting", 3, Unaddressed, false), 1200.),
-                ("addressed", still("Claude open the calendar for", 3, Addressed, false), 1200.),
-                ("armed", still("Claude", 1, Armed, true), 1200.),
-                ("ignored-fade", still("so I told him the meeting", 5, Unaddressed, true), 820.),
                 (
-                    "long-words",
-                    still("check internationalization supercalifragilisticexpialidocious", 1, Addressed, false),
+                    "neutral",
+                    still("so I told him the meeting", 3, Unaddressed, false),
                     1200.,
                 ),
-                ("hebrew", still("תפתח את היומן של מחר בבוקר", 3, Addressed, false), 1200.),
-                ("mixed-rtl", still("תפתח את Google Chrome ותחפש", 3, Addressed, false), 1200.),
-                ("mixed-ltr", still("send שלום עולם to Dana", 3, Addressed, false), 1200.),
-                ("numbers", still("Call 911, then text 2026-12-22.", 6, Addressed, false), 1200.),
+                (
+                    "addressed",
+                    still("Claude open the calendar for", 3, Addressed, false),
+                    1200.,
+                ),
+                ("armed", still("Claude", 1, Armed, true), 1200.),
+                (
+                    "ignored-fade",
+                    still("so I told him the meeting", 5, Unaddressed, true),
+                    820.,
+                ),
+                (
+                    "long-words",
+                    still(
+                        "check internationalization supercalifragilisticexpialidocious",
+                        1,
+                        Addressed,
+                        false,
+                    ),
+                    1200.,
+                ),
+                (
+                    "hebrew",
+                    still("תפתח את היומן של מחר בבוקר", 3, Addressed, false),
+                    1200.,
+                ),
+                (
+                    "mixed-rtl",
+                    still("תפתח את Google Chrome ותחפש", 3, Addressed, false),
+                    1200.,
+                ),
+                (
+                    "mixed-ltr",
+                    still("send שלום עולם to Dana", 3, Addressed, false),
+                    1200.,
+                ),
+                (
+                    "numbers",
+                    still("Call 911, then text 2026-12-22.", 6, Addressed, false),
+                    1200.,
+                ),
             ];
             let mut frames = Vec::new();
             for (name, script, ms) in states {
@@ -347,7 +456,10 @@ fn render_captions() {
                 save(&shot, &dir.join(format!("state-{name}@{tag}.png")));
                 frames.push(shot);
             }
-            save(&sheet(&frames, scale), &dir.join(format!("sheet-states@{tag}.png")));
+            save(
+                &sheet(&frames, scale),
+                &dir.join(format!("sheet-states@{tag}.png")),
+            );
         }
         let strips: Vec<(&str, Script, Vec<f32>)> = vec![
             (
@@ -356,15 +468,22 @@ fn render_captions() {
                     (0, Say("open the", 2, Addressed, false)),
                     (1000, Say("open the calendar", 2, Addressed, false)),
                 ],
-                vec![990., 1017., 1033., 1050., 1067., 1100., 1133., 1167., 1217., 1300., 1450.],
+                vec![
+                    990., 1017., 1033., 1050., 1067., 1100., 1133., 1167., 1217., 1300., 1450.,
+                ],
             ),
             (
                 "batch",
                 vec![
                     (0, Say("Claude", 1, Addressed, false)),
-                    (1000, Say("Claude search for flights to Paris", 1, Addressed, false)),
+                    (
+                        1000,
+                        Say("Claude search for flights to Paris", 1, Addressed, false),
+                    ),
                 ],
-                vec![990., 1033., 1083., 1133., 1183., 1233., 1283., 1333., 1400., 1500., 1700.],
+                vec![
+                    990., 1033., 1083., 1133., 1183., 1233., 1283., 1333., 1400., 1500., 1700.,
+                ],
             ),
             (
                 "revision",
@@ -378,9 +497,14 @@ fn render_captions() {
                 "roll",
                 vec![
                     (0, Say("one two three four five", 5, Addressed, false)),
-                    (1000, Say("one two three four five sixty", 5, Addressed, false)),
+                    (
+                        1000,
+                        Say("one two three four five sixty", 5, Addressed, false),
+                    ),
                 ],
-                vec![990., 1017., 1050., 1083., 1117., 1150., 1200., 1267., 1350., 1500.],
+                vec![
+                    990., 1017., 1050., 1083., 1117., 1150., 1200., 1267., 1350., 1500.,
+                ],
             ),
             (
                 "final-hold",
@@ -397,7 +521,9 @@ fn render_captions() {
             (
                 "ignored",
                 ignored(),
-                vec![1300., 1500., 1700., 1900., 2000., 2050., 2100., 2150., 2200., 2400.],
+                vec![
+                    1300., 1500., 1700., 1900., 2000., 2050., 2100., 2150., 2200., 2400.,
+                ],
             ),
             (
                 "hebrew",
@@ -414,7 +540,10 @@ fn render_captions() {
             }
             let mut sim = Sim::new(&mut renderer, scale, script);
             let frames = strip(&mut sim, &times);
-            save(&sheet(&frames, scale), &dir.join(format!("strip-{name}@{tag}.png")));
+            save(
+                &sheet(&frames, scale),
+                &dir.join(format!("strip-{name}@{tag}.png")),
+            );
         }
         if wants("strip-wake") {
             let mut sim = Sim::new(
@@ -428,9 +557,14 @@ fn render_captions() {
             );
             let frames = strip(
                 &mut sim,
-                &[990., 1017., 1050., 1100., 1150., 1200., 1300., 1400., 1550., 1800., 2200.],
+                &[
+                    990., 1017., 1050., 1100., 1150., 1200., 1300., 1400., 1550., 1800., 2200.,
+                ],
             );
-            save(&sheet(&frames, scale), &dir.join(format!("strip-wake@{tag}.png")));
+            save(
+                &sheet(&frames, scale),
+                &dir.join(format!("strip-wake@{tag}.png")),
+            );
         }
         if wants("strip-reduce") {
             let mut sim = Sim::new(
@@ -439,15 +573,23 @@ fn render_captions() {
                 vec![
                     (0, Say("hey", 0, Unaddressed, false)),
                     (500, Say("hey Claude open the", 2, Addressed, false)),
-                    (1500, Say("hey Claude open the calendar now", 2, Addressed, false)),
+                    (
+                        1500,
+                        Say("hey Claude open the calendar now", 2, Addressed, false),
+                    ),
                 ],
             );
             sim.captions.reduce_motion = true;
             let frames = strip(
                 &mut sim,
-                &[400., 520., 560., 600., 700., 900., 1520., 1560., 1600., 1650., 1700., 1900.],
+                &[
+                    400., 520., 560., 600., 700., 900., 1520., 1560., 1600., 1650., 1700., 1900.,
+                ],
             );
-            save(&sheet(&frames, scale), &dir.join(format!("strip-reduce-motion@{tag}.png")));
+            save(
+                &sheet(&frames, scale),
+                &dir.join(format!("strip-reduce-motion@{tag}.png")),
+            );
         }
     }
     // 60 fps frame sequences at 2x, for ffmpeg.

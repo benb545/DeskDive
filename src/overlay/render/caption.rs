@@ -26,10 +26,16 @@ const LIT: (f32, f32) = (0.66, 1.);
 /// Rasters kept between frames.
 const CACHE: usize = 96;
 
+/// Whether a character belongs to a script.
+type Script = fn(char) -> bool;
+
 /// The macOS faces for scripts the system UI face does not cover. Without
 /// them Hebrew falls back to Lucida Grande, which does not match SF Pro.
-const SCRIPT_FAMILIES: [(fn(char) -> bool, &str); 2] = [
-    (|c| matches!(c as u32, 0x0590..=0x05FF | 0xFB1D..=0xFB4F), ".SF Hebrew"),
+const SCRIPT_FAMILIES: [(Script, &str); 2] = [
+    (
+        |c| matches!(c as u32, 0x0590..=0x05FF | 0xFB1D..=0xFB4F),
+        ".SF Hebrew",
+    ),
     (
         |c| matches!(c as u32, 0x0600..=0x06FF | 0x0750..=0x077F | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF),
         ".SF Arabic",
@@ -42,7 +48,12 @@ fn mix(a: f32, b: f32, t: f32) -> f32 {
 
 pub(super) fn mix_color(a: Color, b: Color, t: f32) -> Color {
     let c = |x: u8, y: u8| mix(x as f32, y as f32, t).round() as u8;
-    Color::rgba(c(a.r(), b.r()), c(a.g(), b.g()), c(a.b(), b.b()), c(a.a(), b.a()))
+    Color::rgba(
+        c(a.r(), b.r()),
+        c(a.g(), b.g()),
+        c(a.b(), b.b()),
+        c(a.a(), b.a()),
+    )
 }
 
 impl Renderer {
@@ -203,7 +214,11 @@ impl Renderer {
             status.x as f32
         };
         let opacity = |ink: f32| {
-            mix(mix(NEUTRAL.0, NEUTRAL.1, ink), mix(LIT.0, LIT.1, ink), frame.tint) * frame.dim
+            mix(
+                mix(NEUTRAL.0, NEUTRAL.1, ink),
+                mix(LIT.0, LIT.1, ink),
+                frame.tint,
+            ) * frame.dim
         };
         for w in &frame.words {
             let a = opacity(w.ink);
@@ -213,13 +228,35 @@ impl Renderer {
                 let old = self
                     .word_raster(text, s, status.height)
                     .map_or(0., |r| r.advance);
-                let left = if frame.rtl { origin + w.x + w.width - old } else { origin + w.x };
+                let left = if frame.rtl {
+                    origin + w.x + w.width - old
+                } else {
+                    origin + w.x
+                };
                 self.blit_word(p, text, (s, status), left, old, 1., a * fading, &mask);
             }
             if let Some((x, fading)) = w.ghost {
-                self.blit_word(p, &w.text, (s, status), origin + x, w.width, 1., a * fading, &mask);
+                self.blit_word(
+                    p,
+                    &w.text,
+                    (s, status),
+                    origin + x,
+                    w.width,
+                    1.,
+                    a * fading,
+                    &mask,
+                );
             }
-            self.blit_word(p, &w.text, (s, status), origin + w.x, w.width, w.scale, a * w.alpha, &mask);
+            self.blit_word(
+                p,
+                &w.text,
+                (s, status),
+                origin + w.x,
+                w.width,
+                w.scale,
+                a * w.alpha,
+                &mask,
+            );
         }
     }
 
@@ -251,7 +288,11 @@ impl Renderer {
 fn ripple(p: &mut Pixmap, (x, y): (f32, f32), s: f32, r: f32, reduce_motion: bool) {
     if reduce_motion {
         if let Some(disc) = PathBuilder::from_circle(x, y, 14. * s) {
-            fill(p, &disc, alpha(SYSTEM_GREEN, 0.24 * (r * std::f32::consts::PI).sin()));
+            fill(
+                p,
+                &disc,
+                alpha(SYSTEM_GREEN, 0.24 * (r * std::f32::consts::PI).sin()),
+            );
         }
         return;
     }

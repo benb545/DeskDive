@@ -29,11 +29,11 @@ mod clock_tests;
 mod tests;
 
 mod animation;
+use super::caption::{CaptionAddress, CaptionUpdate, Captions, Measure};
 use crate::telemetry::history::HistorySteps;
 pub(super) use animation::Animation;
 pub(super) use animation::Cues;
 use animation::{Canvas, FRAME, FeedbackInbox, MotionTrail, VisualReplay};
-use super::caption::{CaptionAddress, CaptionUpdate, Captions, Measure};
 
 const LAYOUT_SETTLE: Duration = Duration::from_millis(250);
 const SPEECH_EXPANSION: Duration = Duration::from_millis(160);
@@ -1183,11 +1183,8 @@ impl<S: Surfaces> Hud<S> {
                 self.next_frame = now + FRAME;
             }
             repaint |= paint;
-            self.animation.accept(
-                &pill,
-                cue,
-                self.windows.supports_partial_canvas_updates(),
-            );
+            self.animation
+                .accept(&pill, cue, self.windows.supports_partial_canvas_updates());
         }
         repaint
     }
@@ -1416,10 +1413,7 @@ impl<S: Surfaces> Hud<S> {
                 let frame = self.captions.frame(now, &mut measure);
                 // A frame drawn once nothing moves shows the caption at rest:
                 // the last one until the next word or the time to leave.
-                self.caption_frame = self
-                    .captions
-                    .animating(now)
-                    .then_some(now + CAPTION_FRAME);
+                self.caption_frame = self.captions.animating(now).then_some(now + CAPTION_FRAME);
                 frame
             } else {
                 self.caption_frame = None;

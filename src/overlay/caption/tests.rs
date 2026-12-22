@@ -37,7 +37,11 @@ impl Rig {
     }
 
     fn tick(&mut self, ms: u64) -> Instant {
-        assert!(ms >= self.last, "the clock went back from {} to {ms}", self.last);
+        assert!(
+            ms >= self.last,
+            "the clock went back from {} to {ms}",
+            self.last
+        );
         self.last = ms;
         self.at(ms)
     }
@@ -88,23 +92,44 @@ fn words(list: &[&str]) -> Vec<String> {
 #[test]
 fn diff_keeps_the_common_start_and_end() {
     use Edit::*;
-    assert_eq!(diff(&["open"], &["open", "Chrome"]), vec![Keep, Insert("Chrome".into())]);
+    assert_eq!(
+        diff(&["open"], &["open", "Chrome"]),
+        vec![Keep, Insert("Chrome".into())]
+    );
     assert_eq!(
         diff(&["flights", "two"], &["flights", "to", "Paris"]),
         vec![Keep, Revise("to".into()), Insert("Paris".into())]
     );
     assert_eq!(
-        diff(&["open", "crow", "and", "search"], &["open", "Chrome", "and", "search"]),
+        diff(
+            &["open", "crow", "and", "search"],
+            &["open", "Chrome", "and", "search"]
+        ),
         vec![Keep, Revise("Chrome".into()), Keep, Keep]
     );
     assert_eq!(
-        diff(&["open", "Chrome", "search"], &["open", "Chrome", "and", "search"]),
+        diff(
+            &["open", "Chrome", "search"],
+            &["open", "Chrome", "and", "search"]
+        ),
         vec![Keep, Keep, Insert("and".into()), Keep]
     );
-    assert_eq!(diff(&["search", "for", "flights", "to"], &["search", "for", "flights"]), vec![Keep, Keep, Keep, Remove]);
-    assert_eq!(diff(&["New", "York"], &["Newark"]), vec![Revise("Newark".into()), Remove]);
+    assert_eq!(
+        diff(
+            &["search", "for", "flights", "to"],
+            &["search", "for", "flights"]
+        ),
+        vec![Keep, Keep, Keep, Remove]
+    );
+    assert_eq!(
+        diff(&["New", "York"], &["Newark"]),
+        vec![Revise("Newark".into()), Remove]
+    );
     assert_eq!(diff(&[], &[]), vec![]);
-    assert_eq!(diff(&["go", "go"], &["go", "go", "go"]), vec![Keep, Keep, Insert("go".into())]);
+    assert_eq!(
+        diff(&["go", "go"], &["go", "go", "go"]),
+        vec![Keep, Keep, Insert("go".into())]
+    );
 }
 
 // --- Words arriving ----------------------------------------------------------
@@ -113,7 +138,10 @@ fn diff_keeps_the_common_start_and_end() {
 fn appended_words_pop_in_one_at_a_time_and_old_words_do_not_pop_again() {
     let mut rig = Rig::new();
     rig.update(0, "open", 0, Unaddressed, false);
-    assert!(rig.visible(0).is_empty(), "the first word waits for the Pill to widen");
+    assert!(
+        rig.visible(0).is_empty(),
+        "the first word waits for the Pill to widen"
+    );
     assert_eq!(rig.visible(80), words(&["open"]));
     let first = rig.frame(80).unwrap();
     assert!(Rig::word(&first, "open").scale < 0.7 && Rig::word(&first, "open").alpha < 0.05);
@@ -152,11 +180,20 @@ fn a_batch_is_revealed_a_beat_apart_never_as_a_block() {
     assert_eq!(rig.visible(165).len(), 2);
     assert_eq!(rig.visible(335).len(), 4);
     // The next update continues after the last reveal, not on top of it.
-    rig.update(340, "open Chrome and search for flights", 0, Addressed, false);
+    rig.update(
+        340,
+        "open Chrome and search for flights",
+        0,
+        Addressed,
+        false,
+    );
     assert_eq!(rig.visible(340).len(), 4);
     assert_eq!(rig.visible(420).len(), 5);
     assert_eq!(rig.visible(505).len(), 5, "window of five: one in, one out");
-    assert_eq!(rig.visible(505), words(&["Chrome", "and", "search", "for", "flights"]));
+    assert_eq!(
+        rig.visible(505),
+        words(&["Chrome", "and", "search", "for", "flights"])
+    );
 }
 
 #[test]
@@ -190,11 +227,18 @@ fn a_revised_tail_cross_fades_in_place_without_a_pop_or_a_jump() {
     let (old, fading) = to.previous.clone().unwrap();
     assert_eq!(old.trim_matches(['\u{200E}', '\u{200F}']), "two");
     assert!(fading > 0.2 && to.alpha > 0.2 && to.alpha < 0.95);
-    assert_eq!(Rig::word(&frame, "flights").x, flights_x, "the row did not jump");
+    assert_eq!(
+        Rig::word(&frame, "flights").x,
+        flights_x,
+        "the row did not jump"
+    );
     assert!(Rig::word(&frame, "to").x == two.x);
     let done = rig.frame(1300).unwrap();
     assert!(Rig::word(&done, "to").previous.is_none());
-    assert_eq!(rig.visible(1300), words(&["search", "flights", "to", "Paris"]));
+    assert_eq!(
+        rig.visible(1300),
+        words(&["search", "flights", "to", "Paris"])
+    );
 }
 
 #[test]
@@ -228,14 +272,23 @@ fn shrinking_text_drops_words_with_a_quick_fade_and_closes_the_gap() {
     let to = Rig::word(&frame, "to");
     assert!(to.alpha < 1. && to.alpha > 0. && to.scale < 1.);
     assert_eq!(rig.visible(1060), words(&["search", "for", "flights"]));
-    assert!(rig.frame(1300).unwrap().words.iter().all(|w| w.text != "to"));
+    assert!(
+        rig.frame(1300)
+            .unwrap()
+            .words
+            .iter()
+            .all(|w| w.text != "to")
+    );
 }
 
 #[test]
 fn punctuation_and_numbers_stay_with_their_words() {
     let mut rig = Rig::new();
     rig.update(0, "Call 911, then text 2026-12-22.", 0, Addressed, false);
-    assert_eq!(rig.visible(1000), words(&["Call", "911,", "then", "text", "2026-12-22."]));
+    assert_eq!(
+        rig.visible(1000),
+        words(&["Call", "911,", "then", "text", "2026-12-22."])
+    );
     let frame = rig.frame(1000).unwrap();
     let xs: Vec<f32> = ["Call", "911,", "then", "text", "2026-12-22."]
         .iter()
@@ -243,7 +296,10 @@ fn punctuation_and_numbers_stay_with_their_words() {
         .collect();
     assert!(xs.windows(2).all(|p| p[0] < p[1]), "left to right: {xs:?}");
     // A Latin word with trailing punctuation keeps it on the right.
-    assert_eq!(shaping_text(&["Chrome,", "and"], 0, false), "\u{200E}Chrome,\u{200E}");
+    assert_eq!(
+        shaping_text(&["Chrome,", "and"], 0, false),
+        "\u{200E}Chrome,\u{200E}"
+    );
     assert_eq!(shaping_text(&["911,"], 0, false), "911,");
 }
 
@@ -253,7 +309,13 @@ fn width_wins_over_the_word_count_and_a_lone_long_word_shows_its_end() {
     rig.update(0, "internationalization configuration", 0, Addressed, false);
     // 160 + 4 + 104 px do not fit in 200: only the newest word shows.
     assert_eq!(rig.visible(1000), words(&["configuration"]));
-    rig.update(1000, "a supercalifragilisticexpialidocious", 0, Addressed, false);
+    rig.update(
+        1000,
+        "a supercalifragilisticexpialidocious",
+        0,
+        Addressed,
+        false,
+    );
     let frame = rig.frame(2000).unwrap();
     let long = Rig::word(&frame, "supercalifragilisticexpialidocious");
     // Wider than the area: aligned to the end, the start overflows.
@@ -312,14 +374,27 @@ fn hebrew_starts_on_the_right_and_new_words_enter_on_the_left() {
     rig.update(1000, "תפתח את כרום", 0, Addressed, false);
     let frame = rig.frame(2000).unwrap();
     let newest = Rig::word(&frame, "כרום");
-    assert!(frame.words.iter().all(|w| w.x >= newest.x), "newest is leftmost");
-    assert_eq!(Rig::word(&frame, "תפתח").x + 32., 320., "the start did not move");
+    assert!(
+        frame.words.iter().all(|w| w.x >= newest.x),
+        "newest is leftmost"
+    );
+    assert_eq!(
+        Rig::word(&frame, "תפתח").x + 32.,
+        320.,
+        "the start did not move"
+    );
     // A full row rolls out to the right.
     rig.update(2000, "תפתח את כרום ותחפש טיסות לפריז", 0, Addressed, false);
     let mid = rig.frame(2250).unwrap();
     let rolling = Rig::word(&mid, "תפתח");
     assert!(rolling.x + rolling.width > 320. && rolling.alpha < 1.);
-    assert!(rig.frame(3000).unwrap().words.iter().all(|w| w.text != "תפתח"));
+    assert!(
+        rig.frame(3000)
+            .unwrap()
+            .words
+            .iter()
+            .all(|w| w.text != "תפתח")
+    );
 }
 
 #[test]
@@ -327,12 +402,20 @@ fn mixed_hebrew_and_english_follow_the_bidirectional_order() {
     let tokens = ["Claude", "תפתח", "את", "Chrome", "ותחפש"];
     assert_eq!(visual_order(&tokens, true), vec![4, 3, 2, 1, 0]);
     let tokens = ["תפתח", "את", "Google", "Chrome"];
-    assert_eq!(visual_order(&tokens, true), vec![2, 3, 1, 0], "Latin stays left to right");
+    assert_eq!(
+        visual_order(&tokens, true),
+        vec![2, 3, 1, 0],
+        "Latin stays left to right"
+    );
     let tokens = ["open", "שלום", "עולם", "now"];
     assert_eq!(visual_order(&tokens, false), vec![0, 2, 1, 3]);
     let tokens = ["פרק", "12", "עמוד"];
     assert_eq!(visual_order(&tokens, true), vec![2, 1, 0]);
-    assert_eq!(visual_order(&tokens, false), vec![2, 1, 0], "numbers join Hebrew");
+    assert_eq!(
+        visual_order(&tokens, false),
+        vec![2, 1, 0],
+        "numbers join Hebrew"
+    );
     let tokens = ["page", "12", "now"];
     assert_eq!(visual_order(&tokens, false), vec![0, 1, 2]);
     assert_eq!(visual_order(&["Chrome", "12"], true), vec![0, 1]);
@@ -341,10 +424,22 @@ fn mixed_hebrew_and_english_follow_the_bidirectional_order() {
     assert_eq!(visual_order(&["hello", "—", "עולם"], false), vec![0, 1, 2]);
     // Trailing punctuation resolves as in the whole line.
     assert_eq!(shaping_text(&["כרום."], 0, true), "\u{200F}כרום.\u{200F}");
-    assert_eq!(shaping_text(&["Hi", "שלום."], 1, false), "\u{200F}שלום.\u{200E}");
-    assert_eq!(shaping_text(&["Claude,", "תפתח"], 0, true), "\u{200E}Claude,\u{200F}");
-    assert_eq!(shaping_text(&["Google,", "Chrome"], 0, true), "\u{200E}Google,\u{200E}");
-    assert_eq!(shaping_text(&["\"שלום\""], 0, true), "\u{200F}\"שלום\"\u{200F}");
+    assert_eq!(
+        shaping_text(&["Hi", "שלום."], 1, false),
+        "\u{200F}שלום.\u{200E}"
+    );
+    assert_eq!(
+        shaping_text(&["Claude,", "תפתח"], 0, true),
+        "\u{200E}Claude,\u{200F}"
+    );
+    assert_eq!(
+        shaping_text(&["Google,", "Chrome"], 0, true),
+        "\u{200E}Google,\u{200E}"
+    );
+    assert_eq!(
+        shaping_text(&["\"שלום\""], 0, true),
+        "\u{200F}\"שלום\"\u{200F}"
+    );
 }
 
 #[test]
@@ -359,7 +454,13 @@ fn the_wake_word_then_hebrew_settles_right_to_left_and_stays() {
     assert!(frame.rtl);
     // Already visible words dissolve to their new places instead of sliding across.
     assert!(Rig::word(&frame, "Claude").ghost.is_some());
-    rig.update(1500, "Claude תפתח את Google Chrome Safari Firefox", 0, Addressed, false);
+    rig.update(
+        1500,
+        "Claude תפתח את Google Chrome Safari Firefox",
+        0,
+        Addressed,
+        false,
+    );
     assert!(rig.frame(2500).unwrap().rtl, "locked after three words");
 }
 
@@ -373,7 +474,10 @@ fn the_final_caption_holds_without_redrawing_then_leaves() {
     assert_eq!(rig.captions.next_event(), Some(rig.at(250)));
     rig.frame(900);
     assert_eq!(rig.captions.next_event(), Some(rig.at(250) + secs(HOLD)));
-    assert!(!rig.captions.animating(rig.at(900)), "an idle hold requests no frames");
+    assert!(
+        !rig.captions.animating(rig.at(900)),
+        "an idle hold requests no frames"
+    );
     assert_eq!(rig.visible(1749).len(), 3);
     let leaving = rig.frame(1751).unwrap();
     assert!(rig.captions.visible_text().is_empty());
@@ -406,7 +510,11 @@ fn armed_keeps_the_lit_caption_and_the_command_continues_the_row() {
     assert_eq!(lit.ripple.map(|p| p > 0.), Some(true));
     assert_eq!(rig.frame(600).unwrap().tint, 1.);
     let claude = Rig::word(&rig.frame(600).unwrap(), "Claude").id;
-    assert_eq!(rig.visible(5000), words(&["Claude"]), "armed holds past 1.5 s");
+    assert_eq!(
+        rig.visible(5000),
+        words(&["Claude"]),
+        "armed holds past 1.5 s"
+    );
     assert!(!rig.captions.animating(rig.at(5000)));
     rig.update(5000, "open", 0, Armed, false);
     let frame = rig.frame(5000).unwrap();
@@ -435,7 +543,10 @@ fn the_wake_word_lights_the_caption_once_with_a_ripple() {
     assert_eq!(rig.frame(700).unwrap().tint, 1.);
     assert!(rig.frame(1100).unwrap().ripple.is_none());
     rig.update(1100, "hey Claude open", 2, Addressed, false);
-    assert!(rig.frame(1100).unwrap().ripple.is_none(), "one ripple per utterance");
+    assert!(
+        rig.frame(1100).unwrap().ripple.is_none(),
+        "one ripple per utterance"
+    );
 }
 
 #[test]
@@ -459,12 +570,21 @@ fn rolling_words_never_overlap_and_the_oldest_slides_out_at_the_start() {
     let mut rig = Rig::new();
     rig.update(0, "one two three four five", 5, Addressed, false);
     rig.frame(1000);
-    rig.update(1000, "one two three four five sixty seventy", 7, Addressed, false);
+    rig.update(
+        1000,
+        "one two three four five sixty seventy",
+        7,
+        Addressed,
+        false,
+    );
     for ms in (1000..1800).step_by(8) {
         let frame = rig.frame(ms).unwrap();
         if ms == 1104 {
             let one = Rig::word(&frame, "one");
-            assert!(one.x < 0. && one.alpha < 1., "slides out past the start, fading");
+            assert!(
+                one.x < 0. && one.alpha < 1.,
+                "slides out past the start, fading"
+            );
         }
         let mut row: Vec<&WordFrame> = frame.words.iter().filter(|w| w.alpha > 0.02).collect();
         row.sort_by(|a, b| a.x.total_cmp(&b.x));
@@ -473,10 +593,18 @@ fn rolling_words_never_overlap_and_the_oldest_slides_out_at_the_start() {
             // Scaled around the centre: the right edge of a grows by half the excess.
             let right = a.x + a.width * (1. + (a.scale - 1.) / 2.);
             let left = b.x + b.width * (1. - b.scale) / 2.;
-            assert!(right <= left + 0.5, "{ms} ms: {:?} overlaps {:?}", a.text, b.text);
+            assert!(
+                right <= left + 0.5,
+                "{ms} ms: {:?} overlaps {:?}",
+                a.text,
+                b.text
+            );
         }
     }
-    assert_eq!(rig.visible(2000), words(&["three", "four", "five", "sixty", "seventy"]));
+    assert_eq!(
+        rig.visible(2000),
+        words(&["three", "four", "five", "sixty", "seventy"])
+    );
     assert!(!rig.captions.animating(rig.at(2000)));
 }
 
@@ -538,10 +666,18 @@ fn clear_leaves_gracefully_and_reset_is_immediate() {
 fn the_pill_widens_once_and_holds_its_width_while_words_change() {
     let mut rig = Rig::new();
     rig.update(0, "one", 0, Addressed, false);
-    let widths: Vec<f32> = (0..600).step_by(16).map(|ms| rig.frame(ms).unwrap().width).collect();
+    let widths: Vec<f32> = (0..600)
+        .step_by(16)
+        .map(|ms| rig.frame(ms).unwrap().width)
+        .collect();
     assert!(widths.windows(2).all(|w| w[1] >= w[0]), "{widths:?}");
     assert_eq!(*widths.last().unwrap(), 1.);
-    for (ms, text) in [(600, "one two"), (900, "one two three"), (1200, "one too"), (1500, "one")] {
+    for (ms, text) in [
+        (600, "one two"),
+        (900, "one two three"),
+        (1200, "one too"),
+        (1500, "one"),
+    ] {
         rig.update(ms, text, 0, Addressed, false);
         for t in (ms..ms + 300).step_by(16) {
             assert_eq!(rig.frame(t).unwrap().width, 1.);
@@ -575,7 +711,12 @@ fn assert_no_overlap(rig: &mut Rig, from: u64, to: u64) {
             let (a, b) = (pair[0], pair[1]);
             let right = a.x + a.width * (1. + (a.scale - 1.) / 2.);
             let left = b.x + b.width * (1. - b.scale) / 2.;
-            assert!(right <= left + 1., "{ms} ms: {:?} overlaps {:?}", a.text, b.text);
+            assert!(
+                right <= left + 1.,
+                "{ms} ms: {:?} overlaps {:?}",
+                a.text,
+                b.text
+            );
         }
     }
 }
@@ -587,7 +728,10 @@ fn a_word_inserted_mid_row_waits_for_its_neighbours_to_make_room() {
     rig.frame(1000);
     rig.update(1000, "open Chrome and search", 4, Addressed, false);
     assert_no_overlap(&mut rig, 1000, 1800);
-    assert_eq!(rig.visible(1800), words(&["open", "Chrome", "and", "search"]));
+    assert_eq!(
+        rig.visible(1800),
+        words(&["open", "Chrome", "and", "search"])
+    );
     // A Latin island growing inside a Hebrew line.
     let mut rig = Rig::new();
     rig.update(0, "תפתח את Google", 3, Addressed, false);
