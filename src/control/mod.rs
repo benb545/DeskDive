@@ -580,6 +580,9 @@ pub struct ControlRuntime {
     pub telemetry: Option<(Arc<dyn crate::telemetry::TelemetrySink>, String, String)>,
     pub tray: Option<Arc<dyn crate::tray::TrayHost>>,
     pub handle_panel_locally: bool,
+    /// Fork: on-screen cards for Claude's replies and questions. None draws
+    /// nothing (`NoopCards`).
+    pub cards: Option<Arc<dyn crate::overlay::cards::Cards>>,
 }
 
 /// Clones address the same owner. Only start_control creates a session.

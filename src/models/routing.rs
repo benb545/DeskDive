@@ -373,6 +373,10 @@ impl Brain for RoutedBrain {
         self.client.supports_steer()
     }
 
+    fn replies_as_cards(&self) -> bool {
+        self.client.replies_as_cards()
+    }
+
     fn open(&self, ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
         self.client.open(ctx, input)
     }
@@ -471,7 +475,7 @@ pub fn build_models(config: &RoutingConfig) -> Result<ModelBundle, ModelError> {
         Arc::new(NoopDecider),
         verifier,
         !matches!(profile.adapter.as_str(), "disabled" | "os"),
-        false,
+        BrainOptions::default(),
     )
 }
 
@@ -637,9 +641,21 @@ impl super::RoutePlan {
                 self.verify,
                 VerificationPlan::Disabled | VerificationPlan::OsOnly
             ),
-            app.control.action_block_enabled,
+            BrainOptions {
+                blocks: app.control.action_block_enabled,
+                cards: app.control.reply_cards,
+            },
         )
     }
+}
+
+/// How the brain is built, from `[control]`.
+#[derive(Clone, Copy, Default)]
+struct BrainOptions {
+    /// `action_block_enabled`.
+    blocks: bool,
+    /// Fork: `reply_cards`.
+    cards: bool,
 }
 
 fn assemble_bundle(
@@ -649,8 +665,9 @@ fn assemble_bundle(
     decider: Arc<dyn Decider>,
     verify: Arc<dyn Verify>,
     visual_verification: bool,
-    blocks: bool,
+    brain_options: BrainOptions,
 ) -> Result<ModelBundle, ModelError> {
+    let BrainOptions { blocks, cards } = brain_options;
     let speech_profile = speech_route.for_role("openai-transcribe")?;
     let brain_profile = brain_route.for_role("openai-compat")?;
     let motor_profile = motor_route.for_role("openai-grounding")?;
@@ -728,12 +745,10 @@ fn assemble_bundle(
             brain::responses::Responses::new(&brain_profile, key, motor_mode, vision)?
                 .routed(billing, blocks),
         ),
-        Some(WireProtocol::ClaudeAgent) => Arc::new(brain::claude_agent::ClaudeAgent::new(
-            &brain_profile,
-            motor_mode,
-            vision,
-            blocks,
-        )?),
+        Some(WireProtocol::ClaudeAgent) => Arc::new(
+            brain::claude_agent::ClaudeAgent::new(&brain_profile, motor_mode, vision, blocks)?
+                .with_cards(cards),
+        ),
         _ if brain_profile.adapter == "disabled" => brain::build(&brain_profile, None)?,
         _ => Arc::new(
             brain::chat::Chat::new_with_motor(&brain_profile, key, motor_mode, vision)?

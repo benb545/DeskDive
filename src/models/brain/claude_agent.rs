@@ -55,7 +55,9 @@ const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 /// next one. `DESKDIVE_CLAUDE_IDLE_MINUTES` overrides it; 0 never expires.
 pub(crate) const CONVERSATION_IDLE_LIMIT: Duration = Duration::from_secs(10 * 60);
 /// The version of the sidecar protocol in `sidecar/claude/agent.mjs`.
-const SIDECAR_PROTOCOL: u64 = 3;
+/// 4: `init` takes `cards`, which loads the on-screen skill, and `ready`
+/// lists the skills that loaded.
+const SIDECAR_PROTOCOL: u64 = 4;
 /// A call Claude made before it read the words the owner steered with.
 const NOT_RUN: &str = "Not run: you planned this before the user finished speaking. Read their final words and do it again if it is still needed.";
 const OUTDATED_SIDECAR: &str = "The Claude agent sidecar is out of date. Run scripts/install-claude-agent.sh again.";
@@ -98,9 +100,12 @@ guessing a position.
 - Every message continues the same conversation. Follow-ups such as \"delete \
 it\", \"the second one\" or \"undo that\" refer to what you just did or showed.
 - The user is at the computer and can take over at any time, so do not ask \
-for permission for ordinary steps. Ask only when the request itself is unclear.
-- When done, answer in one short plain sentence, no markdown.
-- Never call stop to finish a task; just reply.";
+for permission for ordinary steps. Ask only when the request itself is unclear.";
+/// How a turn ends when replies are not shown as cards.
+const PLAIN_REPLY: &str = "- When done, answer in one short plain sentence, no markdown.";
+const NO_STOP: &str = "- Never call stop to finish a task; just reply.";
+/// The skill the sidecar loads when cards are on, as `plugin:skill`.
+const SCREEN_SKILL: &str = "deskdive-screen:on-screen";
 
 /// Optional spoken replies through macOS `say`, played by DeskDive's own audio
 /// device so the microphone ignores them. Off unless `DESKDIVE_CLAUDE_SPEAK=1`;
@@ -306,6 +311,9 @@ struct Settings {
     instructions: Option<PathBuf>,
     /// Tokens at which the SDK compacts on its own, when not its default.
     compact_window: Option<u64>,
+    /// Fork: replies become on-screen cards, the `card` tool is declared
+    /// and the sidecar loads the on-screen skill (`[control] reply_cards`).
+    cards: bool,
 }
 
 struct Sidecar {
@@ -393,16 +401,25 @@ fn invalid() -> ModelError {
 
 /// The first line of a conversation. It comes once per sidecar, so a second
 /// "Claude agent ready" in the log means Claude started afresh.
-fn ready(session: &mut Session, line: &Value) -> Result<(), ModelError> {
+fn ready(session: &mut Session, line: &Value, cards: bool) -> Result<(), ModelError> {
     if line["protocol"].as_u64() != Some(SIDECAR_PROTOCOL) {
         session.end_conversation();
         return Err(ModelError::Unavailable(OUTDATED_SIDECAR.into()));
     }
+    let skills: Vec<&str> = line["skills"]
+        .as_array()
+        .map(|s| s.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
     tracing::info!(
         model = line["model"].as_str().unwrap_or_default(),
         conversation = line["session"].as_str().unwrap_or_default(),
+        skills = %skills.join(","),
         "Claude agent ready"
     );
+    if cards && !skills.contains(&SCREEN_SKILL) {
+        // Replies and the card tool still work; only the longer guidance is missing.
+        tracing::warn!("The on-screen skill did not load. Run scripts/install-claude-agent.sh again.");
+    }
     Ok(())
 }
 
@@ -524,15 +541,33 @@ impl ClaudeAgent {
                     .ok()
                     .and_then(|v| v.trim().parse().ok())
                     .filter(|tokens| *tokens >= 100_000),
+                cards: false,
             }),
             sessions: Arc::default(),
         })
+    }
+
+    /// Fork: show replies as cards, declare the `card` tool and load the
+    /// on-screen skill. Call before the agent is shared.
+    pub(crate) fn with_cards(mut self, on: bool) -> Self {
+        if let Some(settings) = Arc::get_mut(&mut self.settings) {
+            settings.cards = on;
+        }
+        self
     }
 
     /// The standing instructions of a new conversation: DeskDive's rules, the
     /// user's own file, then the session's reference data.
     fn system_prompt(&self, prefix: &str) -> String {
         let mut system = SYSTEM.to_owned();
+        system.push('\n');
+        system.push_str(if self.settings.cards {
+            crate::overlay::cards::api::SYSTEM_LINES
+        } else {
+            PLAIN_REPLY
+        });
+        system.push('\n');
+        system.push_str(NO_STOP);
         if let Some(own) = read_instructions(self.settings.instructions.as_deref()) {
             system.push_str("\n\nThe user's own standing instructions:\n");
             system.push_str(&own);
@@ -594,7 +629,7 @@ impl ClaudeAgent {
                 }
             }
         });
-        let tools: Vec<Value> = declarations_for_mode(settings.motor, mode, settings.blocks)
+        let mut tools: Vec<Value> = declarations_for_mode(settings.motor, mode, settings.blocks)
             .into_iter()
             .map(|d| {
                 let mut parameters = d["parameters"].clone();
@@ -607,6 +642,9 @@ impl ClaudeAgent {
                 json!({"name":d["name"],"description":d["description"],"parameters":parameters})
             })
             .collect();
+        if settings.cards {
+            tools.push(crate::overlay::cards::api::declaration());
+        }
         let mut sidecar = Sidecar {
             _child: child,
             stdin,
@@ -622,6 +660,9 @@ impl ClaudeAgent {
         });
         if let Some(tokens) = settings.compact_window {
             init["compact_window"] = json!(tokens);
+        }
+        if settings.cards {
+            init["cards"] = json!(true);
         }
         sidecar.send(init).await?;
         Ok(sidecar)
@@ -833,6 +874,40 @@ impl ClaudeAgent {
                     "Transcribe audio before sending it to the Claude agent".into(),
                 ));
             }
+            BrainInput::CardResult {
+                command_id,
+                result,
+                is_error,
+            } => {
+                let Some(index) = session.outstanding.iter().position(|id| *id == command_id)
+                else {
+                    return Err(ModelError::Protocol("Unexpected card result".into()));
+                };
+                session.outstanding.remove(index);
+                tracing::info!(%command_id, %result, "Claude card result");
+                // A card changes nothing on the desktop; a screenshot goes
+                // along only when the owner took a new one (after the user
+                // answered a question it waited on).
+                let image = if session.outstanding.is_empty() {
+                    drain(screen);
+                    self.frame(session, screen).await?
+                } else {
+                    None
+                };
+                let Some(sidecar) = session.sidecar.as_mut() else {
+                    return Err(ModelError::Unavailable("Claude agent stopped".into()));
+                };
+                sidecar
+                    .send(json!({
+                        "type":"tool_result",
+                        "id":command_id,
+                        "result":result,
+                        "image":image,
+                        "is_error":is_error,
+                    }))
+                    .await?;
+                session.epoch.accepted(events).await?;
+            }
             BrainInput::Steer(text) => {
                 let Some(sidecar) = session.sidecar.as_mut() else {
                     return Err(ModelError::Unavailable("Claude agent stopped".into()));
@@ -886,7 +961,7 @@ impl ClaudeAgent {
                 Ok(Some(line)) => line,
             };
             match line["type"].as_str() {
-                Some("ready") => ready(session, &line)?,
+                Some("ready") => ready(session, &line, self.settings.cards)?,
                 Some("interrupted") => {
                     self.record_usage(&line);
                     session.interrupts = session.interrupts.saturating_sub(1);
@@ -937,7 +1012,7 @@ impl ClaudeAgent {
     ) -> Result<(), ModelError> {
         let stale = session.interrupts > 0;
         match line["type"].as_str() {
-            Some("ready") => ready(session, &line)?,
+            Some("ready") => ready(session, &line, self.settings.cards)?,
             Some("text") if !stale => {
                 let text = line["text"].as_str().ok_or_else(invalid)?;
                 let delta = if session.answer.is_empty() {
@@ -966,6 +1041,18 @@ impl ClaudeAgent {
                             .send(json!({"type":"tool_result","id":id,"result":feedback,"is_error":true}))
                             .await?;
                     }
+                    return Ok(());
+                }
+                if !stale && self.settings.cards && name == crate::overlay::cards::api::TOOL {
+                    // Not a desktop action: the owner shows the card and
+                    // answers, at once or when the user picks an option.
+                    session.outstanding.push_back(id.clone());
+                    events
+                        .emit(BrainEvent::Card {
+                            command_id: id,
+                            call: args,
+                        })
+                        .await?;
                     return Ok(());
                 }
                 let checked = if stale {
@@ -1163,6 +1250,10 @@ impl Brain for ClaudeAgent {
         true
     }
 
+    fn replies_as_cards(&self) -> bool {
+        self.settings.cards
+    }
+
     fn prewarm(&self, ctx: Ctx) -> futures::future::BoxFuture<'static, ()> {
         let agent = self.clone();
         Box::pin(async move {
@@ -1328,6 +1419,8 @@ while IFS= read -r line; do
       fi
       case "$line" in
         *race*) mode=race; printf '%s\n' '{"type":"tool_call","id":"call_1","name":"wait","args":{"ms":10}}' ;;
+        *invoice*) printf '%s\n' '{"type":"text","text":"Let me check."}' \
+          '{"type":"tool_call","id":"card_1","name":"card","args":{"text":"Which one?","options":["March","April"]}}' ;;
         *slow*) ;;
         *fail*) printf '%s\n' '{"type":"turn_end","ok":false,"cost_usd":0,"usage":null,"error":"error_during_execution"}' ;;
         *long*) printf '%s\n' \
@@ -1354,6 +1447,8 @@ while IFS= read -r line; do
       fi ;;
     *'"type":"tool_result"'*) printf '%s\n' "$line" >> "$0.results"
       case "$line" in
+        *card_1*) printf '%s\n' '{"type":"text","text":"Sent April."}' \
+          '{"type":"turn_end","ok":true,"cost_usd":0,"usage":null,"error":null}' ;;
         *call_2*) printf '%s\n' '{"type":"steered"}' ;;
         *call_1*) printf '%s\n' '{"type":"text","text":"after"}' \
           '{"type":"turn_end","ok":true,"cost_usd":0,"usage":null,"error":null}' ;;
@@ -1497,6 +1592,110 @@ done
         .unwrap();
         assert_eq!(next(&mut output).await, BrainEvent::TextDelta("after".into()));
         assert_eq!(next(&mut output).await, BrainEvent::Finished);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn with_cards_the_card_tool_is_declared_and_its_calls_wait_for_the_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = fake(dir.path(), SIDECAR_PROTOCOL).with_cards(true);
+        assert!(agent.replies_as_cards());
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        tx.unbounded_send(BrainInput::Text("ask which invoice".into())).unwrap();
+        let mut output = agent.open(ctx(1), rx.boxed());
+        assert_eq!(next(&mut output).await, BrainEvent::TextDelta("Let me check.".into()));
+        // Not a desktop action: no Update, no gate, straight to the owner.
+        assert_eq!(
+            next(&mut output).await,
+            BrainEvent::Card {
+                command_id: "card_1".into(),
+                call: json!({"text":"Which one?","options":["March","April"]}),
+            }
+        );
+        let init: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join("agent.sh.init")).unwrap())
+                .unwrap();
+        assert_eq!(init["cards"], json!(true));
+        let names: Vec<&str> = init["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(names.contains(&"card"), "{names:?}");
+        let system = init["system"].as_str().unwrap();
+        assert!(system.contains(crate::overlay::cards::api::SYSTEM_LINES));
+        assert!(!system.contains(PLAIN_REPLY));
+        assert!(system.ends_with(NO_STOP));
+        tx.unbounded_send(BrainInput::CardResult {
+            command_id: "card_1".into(),
+            result: crate::overlay::cards::api::result::answered('B', "April"),
+            is_error: false,
+        })
+        .unwrap();
+        assert_eq!(next(&mut output).await, BrainEvent::TextDelta(" Sent April.".into()));
+        assert_eq!(next(&mut output).await, BrainEvent::Finished);
+        let answered = std::fs::read_to_string(dir.path().join("agent.sh.results")).unwrap();
+        assert!(
+            answered.contains(r#""id":"card_1""#)
+                && answered.contains(r#""result":{"answer":"B","option":"April"}"#)
+                && answered.contains(r#""is_error":false"#),
+            "{answered}"
+        );
+        // A result for a call it never made ends the stream as a protocol error.
+        tx.unbounded_send(BrainInput::CardResult {
+            command_id: "card_9".into(),
+            result: json!({}),
+            is_error: false,
+        })
+        .unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(10), output.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(error, Err(ModelError::Protocol(_))), "{error:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn without_cards_a_card_call_is_an_unknown_tool_and_nothing_mentions_cards() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = fake(dir.path(), SIDECAR_PROTOCOL);
+        assert!(!agent.replies_as_cards());
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        tx.unbounded_send(BrainInput::Text("ask which invoice".into())).unwrap();
+        let mut output = agent.open(ctx(1), rx.boxed());
+        assert_eq!(next(&mut output).await, BrainEvent::TextDelta("Let me check.".into()));
+        // Refused in the adapter like any undeclared tool; the owner sees no card.
+        let after = tokio::time::timeout(Duration::from_millis(800), output.next()).await;
+        assert!(
+            !matches!(after, Ok(Some(Ok(BrainEvent::Card { .. })))),
+            "{after:?}"
+        );
+        let init: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join("agent.sh.init")).unwrap())
+                .unwrap();
+        assert!(init.get("cards").is_none());
+        let system = init["system"].as_str().unwrap();
+        assert!(system.contains(PLAIN_REPLY) && !system.contains("card"), "{system}");
+    }
+
+    /// Writes the exact init lines the sidecar gets with cards off and on,
+    /// for the live `sidecar/claude/test/cards-smoke.mjs`:
+    /// `DESKDIVE_CARDS_SMOKE_OUT=<dir> cargo test --lib -- --ignored init_lines_for_the_cards_smoke_test`
+    #[cfg(unix)]
+    #[ignore = "writes files for a live smoke test"]
+    #[tokio::test]
+    async fn init_lines_for_the_cards_smoke_test() {
+        let out = PathBuf::from(
+            std::env::var("DESKDIVE_CARDS_SMOKE_OUT").expect("set DESKDIVE_CARDS_SMOKE_OUT"),
+        );
+        for (cards, name) in [(false, "init-plain.json"), (true, "init-cards.json")] {
+            let dir = tempfile::tempdir().unwrap();
+            let agent = fake(dir.path(), SIDECAR_PROTOCOL).with_cards(cards);
+            command(&agent, 1, "hello").await.unwrap();
+            std::fs::copy(dir.path().join("agent.sh.init"), out.join(name)).unwrap();
+        }
     }
 
     #[cfg(unix)]

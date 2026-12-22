@@ -50,6 +50,13 @@ const TITLE_LINES: usize = 1;
 const BODY_LINES: usize = 6;
 const QUESTION_LINES: usize = 3;
 const OPTION_LINES: usize = 2;
+/// A body longer than a glance (`BODY_MAX`) is a detailed answer the user
+/// asked for: it gets a reading card, wider and taller, instead of being
+/// cut. The owner splits longer text into several of these
+/// ([`super::api::READING_CHUNK`] each), so these caps are only a backstop.
+const READING_W: f32 = 440.;
+pub const READING_MAX: usize = 900;
+const READING_LINES: usize = 14;
 
 /// Interaction state that changes pixels but not layout.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -307,12 +314,18 @@ fn message(
     let title = title
         .map(|t| text::clean(t, TITLE_MAX, false))
         .filter(|t| !t.is_empty());
-    let body = text::clean(body, BODY_MAX, true);
+    let body = text::clean(body, READING_MAX, true);
+    let reading = text::cap(&body, BODY_MAX) != body;
+    let (max_w, body_lines) = if reading {
+        (READING_W, READING_LINES)
+    } else {
+        (MAX_W, BODY_LINES)
+    };
     let direction = text::direction(&format!("{} {body}", title.as_deref().unwrap_or("")));
     // A plain reply needs no badge; a kind that means something gets one.
     let badge = !matches!(kind, CardKind::Info);
     let indent = if badge { BADGE + BADGE_GAP } else { 0. };
-    let max_text = px(MAX_W - 2. * PAD_X - indent, s) as u32;
+    let max_text = px(max_w - 2. * PAD_X - indent, s) as u32;
     let mut title_p = title.as_deref().map(|t| {
         Paragraph::new(
             fonts,
@@ -328,11 +341,11 @@ fn message(
         &body,
         style(BODY, Weight::NORMAL, s),
         max_text,
-        BODY_LINES,
+        body_lines,
         direction,
     );
     let natural = title_p.as_ref().map_or(0, |p| p.width).max(body_p.width);
-    let w = (natural as i32 + px(2. * PAD_X + indent, s)).clamp(px(MIN_W, s), px(MAX_W, s)) as u32;
+    let w = (natural as i32 + px(2. * PAD_X + indent, s)).clamp(px(MIN_W, s), px(max_w, s)) as u32;
     let text_w = (w as i32 - px(2. * PAD_X + indent, s)).max(1) as u32;
     let text_x = lead(direction, w, px(PAD_X + indent, s), text_w);
     let mut y = px(PAD_Y, s);
@@ -610,7 +623,7 @@ mod tests {
     }
 
     #[test]
-    fn over_long_text_stops_at_the_line_cap() {
+    fn over_long_text_stops_at_the_reading_cap() {
         let mut fonts = font_system();
         let s = 2.;
         let huge = "This reply ignores the word limit entirely and keeps going. ".repeat(30);
@@ -618,14 +631,45 @@ mod tests {
         let Body::Message { text, .. } = &laid.body else {
             unreachable!()
         };
-        assert!(text.0.lines <= BODY_LINES, "{} lines", text.0.lines);
-        let max_h = px(PAD_Y * 2. + BODY.1 * BODY_LINES as f32, s) as u32 + 2;
+        assert!(text.0.lines <= READING_LINES, "{} lines", text.0.lines);
+        let max_h = px(PAD_Y * 2. + BODY.1 * READING_LINES as f32, s) as u32 + 2;
         assert!(laid.h <= max_h, "{} > {max_h}", laid.h);
+        assert!(laid.w <= px(READING_W, s) as u32);
         // Both caps hold for Hebrew too.
         let hebrew = "התשובה הזו ארוכה מדי ולכן היא נחתכת בסוף. ".repeat(30);
         let laid = Laid::new(&msg(&hebrew), &mut fonts, s);
         assert_eq!(laid.direction, Direction::Rtl);
         assert!(laid.h <= max_h);
+    }
+
+    #[test]
+    fn a_detailed_answer_gets_a_reading_card_that_holds_a_whole_chunk() {
+        let mut fonts = font_system();
+        let s = 2.;
+        let glance = Laid::new(&msg(&"word ".repeat(50)), &mut fonts, s);
+        assert!(glance.w <= px(MAX_W, s) as u32, "a glance stays narrow");
+        // A chunk the owner sends, in English and Hebrew, at its longest:
+        // wider than a glance and never cut.
+        for sentence in [
+            "The invoice from March is the one Acme disputed, so I left it as a draft. ",
+            "החשבונית ממרץ היא זו שאקמה ערערה עליה, לכן השארתי אותה כטיוטה במערכת. ",
+        ] {
+            let mut chunk = String::new();
+            while chunk.chars().count() + sentence.chars().count() <= super::super::api::READING_CHUNK {
+                chunk.push_str(sentence);
+            }
+            let laid = Laid::new(&msg(&chunk), &mut fonts, s);
+            let Body::Message { text, .. } = &laid.body else {
+                unreachable!()
+            };
+            assert!(laid.w > px(MAX_W, s) as u32, "{}", laid.w);
+            assert!(
+                text.0.lines < READING_LINES,
+                "{} lines leave no room: the chunk would be cut",
+                text.0.lines
+            );
+            assert!(!text::clean(&chunk, READING_MAX, true).ends_with('…'));
+        }
     }
 
     #[test]

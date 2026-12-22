@@ -50,7 +50,7 @@ fn classify(event: &CGEvent, kind: Event, screens: &[Screen]) -> Option<InputEve
                         .flatten()
                         .any(|p| p.contains(&event.location()));
                 filter::on_overlay(h.ids, target, inside)
-            });
+            }) || on_card(target);
             InputKind::Button {
                 button,
                 pressed: matches!(kind, LeftMouseDown | RightMouseDown | OtherMouseDown),
@@ -183,6 +183,14 @@ pub(super) fn events(
     Box::pin(futures::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|event| (event, rx))
     }))
+}
+
+/// Fork: a click on one of Claude's cards is a click on DeskDive, not the
+/// user taking the desktop back.
+fn on_card(target: i64) -> bool {
+    target > 0
+        && u32::try_from(target)
+            .is_ok_and(|id| crate::overlay::cards::window_ids().contains(&id))
 }
 
 #[cfg(test)]

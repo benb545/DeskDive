@@ -436,6 +436,38 @@ fn choosing_an_option_emits_one_event_shows_it_then_leaves() {
 }
 
 #[test]
+fn the_command_an_answer_starts_lets_the_choice_show_then_clears_the_rest() {
+    let mut rig = Rig::new();
+    rig.show(CardSpec::message("Found two invoices."));
+    rig.show(CardSpec::prompt("Which one?", ["March", "April"]));
+    rig.run_to(1000);
+    rig.events();
+    rig.send(Msg::Choose("c2".into(), 1));
+    // The answer becomes the next command, which clears every card.
+    rig.send(Msg::Clear(CloseReason::CommandStarted));
+    let events = rig.events();
+    assert!(events.contains(&CardEvent::Closed {
+        id: "c1".into(),
+        reason: CloseReason::CommandStarted
+    }));
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, CardEvent::Closed { id, .. } if id == "c2")),
+        "{events:?}"
+    );
+    let chosen_at = rig.now;
+    rig.run_to(chosen_at + timing::SELECT_HOLD.as_millis() as u64 - 20);
+    assert_eq!(rig.frame("c2").unwrap().opacity, 1., "the choice still shows");
+    rig.run_to(chosen_at + 1500);
+    assert!(rig.events().contains(&CardEvent::Closed {
+        id: "c2".into(),
+        reason: CloseReason::Answered
+    }));
+    assert!(rig.last().is_empty());
+}
+
+#[test]
 fn a_spoken_answer_marks_the_option_like_a_click() {
     let mut rig = Rig::new();
     rig.show(CardSpec::prompt("באיזה חשבון?", ["עבודה", "אישי"]));
@@ -668,6 +700,56 @@ fn hidden_for_a_capture_nothing_is_drawn_until_restored() {
     let (tx, _rx) = tokio::sync::oneshot::channel();
     rig.send(Msg::Hide(false, tx));
     assert_eq!(rig.presents(), before + 1, "the current state at once");
+}
+
+#[derive(Default)]
+struct CountingProbe {
+    hides: Vec<bool>,
+}
+
+#[derive(Clone, Default)]
+struct Counting(Arc<Mutex<CountingProbe>>);
+
+impl CardSurfaces for Counting {
+    fn present(&mut self, _: &[CardFrame]) -> Result<(), super::CardError> {
+        Ok(())
+    }
+    fn set_hidden(&mut self, hidden: bool) -> Result<(), super::CardError> {
+        self.0.lock().unwrap().hides.push(hidden);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_capture_with_no_card_up_never_reaches_the_platform_and_overlaps_nest() {
+    let probe = Counting::default();
+    let calls = probe.0.clone();
+    let (tx, _events) = broadcast::channel(16);
+    let t0 = Instant::now();
+    let mut host = CardHost::new(
+        probe,
+        tx,
+        Arc::new(Mutex::new(Mirror::default())),
+        Some(geometry(screen(1440, 900, 2.), None)),
+        t0,
+    );
+    let hide = |host: &mut CardHost<Counting>, hide: bool| {
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        host.handle(Msg::Hide(hide, tx), t0);
+        rx.try_recv().unwrap().unwrap();
+    };
+    hide(&mut host, true);
+    hide(&mut host, false);
+    assert!(calls.lock().unwrap().hides.is_empty(), "nothing to hide");
+    host.handle(Msg::Show(CardSpec::message("Working on it")), t0);
+    host.step(t0).unwrap();
+    // Two captures overlap: hidden at the first start, back at the last end.
+    hide(&mut host, true);
+    hide(&mut host, true);
+    hide(&mut host, false);
+    assert_eq!(calls.lock().unwrap().hides, vec![true]);
+    hide(&mut host, false);
+    assert_eq!(calls.lock().unwrap().hides, vec![true, false]);
 }
 
 #[test]

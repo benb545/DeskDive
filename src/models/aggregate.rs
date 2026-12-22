@@ -373,7 +373,10 @@ impl Brain for Gateway {
         let edge = self.vision_max_edge;
         let inputs = input.then(move |input| async move {
             Ok(match input {
-                BrainInput::FlushEpoch { .. } | BrainInput::RotateEpoch(_) | BrainInput::Steer(_) => {
+                BrainInput::FlushEpoch { .. }
+                | BrainInput::RotateEpoch(_)
+                | BrainInput::Steer(_)
+                | BrainInput::CardResult { .. } => {
                     return Err(invalid_response())
                 }
                 BrainInput::Text(text) => json!({"type":"text","text":text}),

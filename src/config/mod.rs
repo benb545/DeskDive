@@ -221,6 +221,20 @@ pub struct ControlSettings {
     /// Fork: what moving the mouse does to a running command.
     #[serde(default, skip_serializing_if = "PointerTakeover::is_any")]
     pub pointer_takeover: PointerTakeover,
+    /// Fork: Claude's replies and questions appear as on-screen cards, and
+    /// Claude gets the `card` tool and its on-screen skill. On by default.
+    /// Off, nothing is shown: replies reach only the log and clients, as
+    /// before cards existed.
+    #[serde(default = "reply_cards_default", skip_serializing_if = "is_reply_cards_default")]
+    pub reply_cards: bool,
+}
+
+fn reply_cards_default() -> bool {
+    true
+}
+
+fn is_reply_cards_default(on: &bool) -> bool {
+    *on
 }
 
 /// Fork: `[control] pointer_takeover`, what physical pointer motion does
@@ -324,6 +338,7 @@ impl Default for ControlSettings {
             speech_sensitivity: SpeechSensitivity::Standard,
             early_start: EarlyStartSettings::default(),
             pointer_takeover: PointerTakeover::Any,
+            reply_cards: true,
         }
     }
 }

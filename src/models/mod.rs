@@ -84,6 +84,14 @@ pub trait Brain: Send + Sync {
         false
     }
 
+    /// Fork: the model was told its final text appears as on-screen cards
+    /// and may call the `card` tool (`BrainEvent::Card`). The owner then
+    /// shows each turn's reply as cards; a brain never told about cards
+    /// keeps its text off the screen.
+    fn replies_as_cards(&self) -> bool {
+        false
+    }
+
     fn open(&self, ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent>;
 }
 
@@ -245,6 +253,14 @@ pub enum BrainInput {
     /// rather than after the turn (early start). Only for a brain whose
     /// `supports_steer` is true.
     Steer(String),
+    /// Fork: the answer to a `BrainEvent::Card` call, as the short JSON the
+    /// model reads (`overlay::cards::api::result`). Only a brain that emits
+    /// `Card` receives it.
+    CardResult {
+        command_id: String,
+        result: serde_json::Value,
+        is_error: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -271,6 +287,14 @@ pub enum BrainEvent {
     ToolWithdrawn {
         command_id: String,
         turn_id: u64,
+    },
+    /// Fork: a call of the on-screen `card` tool, arguments as the model
+    /// sent them. Never touches the desktop. Answered with
+    /// `BrainInput::CardResult`, at once or, for a question, once the user
+    /// answers.
+    Card {
+        command_id: String,
+        call: serde_json::Value,
     },
     /// The brain compacts its conversation by itself in the middle of a turn.
     Compaction(CompactionEvent),

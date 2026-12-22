@@ -805,13 +805,28 @@ fn components() -> Vec<(Content, Look)> {
             rest,
         ),
         (
+            // A detailed answer the user asked for: a wider reading card.
             message(
-                "This is what a long reply looks like when it runs past the cap: \
-                 the card keeps six lines and ends with an ellipsis, so a stray \
-                 paragraph can never fill the screen. Claude is told to keep \
-                 cards short, and this is the backstop for when it does not, \
-                 because a card is a glance, not a page to read through.",
+                "The backup runs every night at 2:00 and copies only the files \
+                 that changed since the last run to the external disk named \
+                 Archive. It keeps one copy per day for a week, then one per \
+                 week for three months, so older versions thin out instead of \
+                 filling the disk.\nIf the disk is not connected at 2:00, the \
+                 backup waits and starts within ten minutes of plugging it in. \
+                 Nothing is deleted from your Mac.",
                 Some("A title that is also far too long to fit on one line of the card"),
+                CardKind::Info,
+            ),
+            rest,
+        ),
+        (
+            message(
+                "הגיבוי רץ כל לילה בשתיים ומעתיק לדיסק החיצוני רק קבצים שהשתנו \
+                 מאז הפעם הקודמת. הוא שומר עותק לכל יום במשך שבוע, ואחר כך עותק \
+                 לכל שבוע במשך שלושה חודשים, כך שגרסאות ישנות מתמעטות ולא ממלאות \
+                 את הדיסק. אם הדיסק לא מחובר בשתיים, הגיבוי מחכה ומתחיל תוך עשר \
+                 דקות מהחיבור. שום דבר לא נמחק מהמחשב שלך.",
+                None,
                 CardKind::Info,
             ),
             rest,

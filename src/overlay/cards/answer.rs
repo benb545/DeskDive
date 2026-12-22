@@ -408,7 +408,13 @@ fn text_score(spoken: &[String], option: &[String], others: &[Vec<String>]) -> (
         .filter(|w| said.iter().any(|s| similar(s, w)))
         .count();
     if hit > 0 && extra <= 2 {
-        return (0.5 + 0.4 * hit as f32 / distinctive.len() as f32, false);
+        // Nothing but words only this option has, heard exactly ("April"
+        // for "April, Globex"): as clear as the whole option.
+        let only_this = extra == 0
+            && said
+                .iter()
+                .all(|s| distinctive.iter().any(|w| same(s, w)));
+        return (0.5 + 0.4 * hit as f32 / distinctive.len() as f32, only_this);
     }
     (0., false)
 }
@@ -609,7 +615,7 @@ pub fn match_answer(options: &[String], transcript: &str) -> Match {
             return Match::Option {
                 index,
                 kind: MatchKind::Text,
-                clear: scores[index].1 && scores[index].0 >= 0.9,
+                clear: scores[index].1,
             };
         }
         return Match::Ambiguous(text_leaders);
@@ -789,7 +795,15 @@ mod tests {
         assert_eq!(wake_free_answer(&o, "Opus"), Some(2));
         assert_eq!(wake_free_answer(&o, "אפשרות שלישית"), Some(2));
         assert_eq!(wake_free_answer(&o, "בי"), Some(1));
-        // Misheard letters, long sentences and partial words wait for "Claude".
+        // A word only one option has, said alone.
+        let invoices = opts(&["March, Acme", "April, Globex"]);
+        assert_eq!(wake_free_answer(&invoices, "April."), Some(1));
+        assert_eq!(wake_free_answer(&invoices, "Globex"), Some(1));
+        assert_eq!(wake_free_answer(&invoices, "the April one"), Some(1));
+        assert_eq!(wake_free_answer(&invoices, "April was busy"), None);
+        assert_eq!(wake_free_answer(&invoices, "March or April"), None);
+        assert_eq!(wake_free_answer(&invoices, "Aprl"), None, "only exact words");
+        // Misheard letters, long sentences and words around a name wait for "Claude".
         assert_eq!(wake_free_answer(&o, "eight"), None);
         assert_eq!(
             wake_free_answer(

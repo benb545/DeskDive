@@ -8,10 +8,13 @@
 // answers with the result and a fresh screenshot. One process is one
 // conversation: it lives across DeskDive's commands until DeskDive closes it.
 //
-// Protocol version 3.
+// Protocol version 4.
 //
 // DeskDive -> sidecar
-//   {"type":"init","model":"claude-haiku-5-5","effort":"low","system":"...","tools":[{name,description,parameters}],"compact_window":200000?}
+//   {"type":"init","model":"claude-haiku-5-5","effort":"low","system":"...","tools":[{name,description,parameters}],"compact_window":200000?,"cards":true?}
+//       "cards": DeskDive shows Claude's replies as on-screen cards and
+//       declares the `card` tool; load the bundled deskdive-screen plugin
+//       and its on-screen skill (deskdive-screen/ next to this file).
 //   {"type":"user","text":"...","image":"<base64 jpeg>"?}
 //       A message that arrives while a turn runs waits for that turn to end
 //       and then runs as its own turn.
@@ -36,7 +39,7 @@
 //       it starts one.
 //
 // sidecar -> DeskDive
-//   {"type":"ready","protocol":3,"model":"...","auth":"...","session":"..."}  once, when the conversation starts
+//   {"type":"ready","protocol":4,"model":"...","auth":"...","session":"...","skills":["deskdive-screen:on-screen"]}  once, when the conversation starts
 //   {"type":"text","text":"..."}
 //   {"type":"tool_call","id":"call_1","name":"click","args":{...}}
 //   {"type":"turn_end","ok":true,"model":"...","cost_usd":0.001,"session_cost_usd":0.004,"usage":{...},"error":null}
@@ -57,15 +60,19 @@
 // DESKDIVE_CLAUDE_CWD overrides the working directory, DESKDIVE_CLAUDE_TRACE=1
 // logs every SDK message type to stderr.
 import { createInterface } from "node:readline";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
+import { fileURLToPath } from "node:url";
 import { query, tool, createSdkMcpServer } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 
 const SERVER = "desktop";
-const PROTOCOL = 3;
+const PROTOCOL = 4;
+// The on-screen skill: how to talk through cards. Loaded only with "cards".
+const SCREEN_PLUGIN = fileURLToPath(new URL("./deskdive-screen", import.meta.url));
+const SCREEN_SKILL = "deskdive-screen:on-screen";
 const NOT_RUN =
   "Not run: you planned this before the user finished speaking. Read their final words and do it again if it is still needed.";
 const TRACE = /^(1|true|on|yes)$/i.test(process.env.DESKDIVE_CLAUDE_TRACE ?? "");
@@ -375,15 +382,32 @@ function trace(message) {
   log(`trace ${message.type} ${detail.join(" ")}`);
 }
 
+/** The Skill tool and the bundled plugin, when DeskDive shows cards. */
+function screenSkill(init) {
+  if (init.cards !== true) return { tools: [], skills: [] };
+  if (!existsSync(SCREEN_PLUGIN)) {
+    log(`no on-screen skill at ${SCREEN_PLUGIN}; run scripts/install-claude-agent.sh again`);
+    return { tools: [], skills: [] };
+  }
+  return {
+    // The Skill tool only: still no shell, files or web.
+    tools: ["Skill"],
+    plugins: [{ type: "local", path: SCREEN_PLUGIN, skipMcpDiscovery: true }],
+    skills: [SCREEN_SKILL],
+  };
+}
+
 async function run(init) {
   const tools = desktopTools(init.tools ?? []);
+  const screen = screenSkill(init);
   const cwd = process.env.DESKDIVE_CLAUDE_CWD || join(homedir(), ".config", "deskdive", "claude-agent");
   mkdirSync(cwd, { recursive: true });
   const options = {
     model: init.model || "claude-haiku-5-5",
     systemPrompt: init.system || "You operate the user's desktop through the desktop tools.",
-    // No Claude Code built-ins: no shell, files or web. Only DeskDive's tools.
-    tools: [],
+    // No Claude Code built-ins: no shell, files or web. Only DeskDive's
+    // tools, and the Skill tool for the on-screen skill when cards are on.
+    tools: screen.tools,
     mcpServers: { [SERVER]: createSdkMcpServer({ name: SERVER, version: "0.1.0", tools }) },
     allowedTools: tools.map((t) => `mcp__${SERVER}__${t.name}`),
     permissionMode: "dontAsk",
@@ -395,7 +419,7 @@ async function run(init) {
     // request or when a turn fills the context, never while DeskDive is idle.
     strictMcpConfig: true,
     settings: { disableClaudeAiConnectors: true, idleCompaction: false },
-    skills: [],
+    skills: screen.skills,
     // Screenshots stay out of ~/.claude/projects.
     persistSession: false,
     hooks: {
@@ -426,6 +450,7 @@ async function run(init) {
     cwd,
     stderr: (data) => log(data.trimEnd()),
   };
+  if (screen.plugins) options.plugins = screen.plugins;
   if (init.effort) options.effort = init.effort;
   // Haiku's default window lets a conversation grow to almost a million tokens
   // before the SDK compacts it. A smaller window (at least 100000) compacts sooner.
@@ -445,6 +470,7 @@ async function run(init) {
             model: message.model,
             auth: message.apiKeySource ?? "unknown",
             session: message.session_id ?? null,
+            skills: message.skills ?? [],
           });
         } else if (message.subtype === "status") {
           if (message.status === "compacting") {
@@ -473,6 +499,12 @@ async function run(init) {
           `call model=${message.message.model} in=${u.input_tokens ?? 0} write=${u.cache_creation_input_tokens ?? 0}`,
           `read=${u.cache_read_input_tokens ?? 0} out=${u.output_tokens ?? 0} stop=${message.message.stop_reason ?? ""}`,
         );
+        // Built-in tools (the Skill tool) run inside the SDK; DeskDive never sees them.
+        for (const block of message.message.content ?? []) {
+          if (block.type === "tool_use" && !String(block.name).startsWith("mcp__")) {
+            log(`builtin ${block.name} ${JSON.stringify(block.input ?? {}).slice(0, 120)}`);
+          }
+        }
         if (running !== "user" || interrupting) break;
         // Claude answers again only once an automatic compaction is over.
         endCompaction();
