@@ -306,10 +306,10 @@ fn command_class() -> Result<Id, OverlayError> {
     }
 }
 
-struct Panel(Id);
+pub(super) struct Panel(pub(super) Id);
 
 impl Panel {
-    fn new(canvas: bool, command: bool) -> Result<Self, OverlayError> {
+    pub(super) fn new(canvas: bool, command: bool) -> Result<Self, OverlayError> {
         let cls = if !command {
             class(c"NSPanel")
         } else {
@@ -475,7 +475,7 @@ fn tracking(view: Id) -> Result<(), OverlayError> {
 
 /// A dark HUD material behind the bitmap, masked to the surface shape that
 /// the renderer fills. The bitmap's translucent tint sits on top.
-fn material_view(size: CGSize, mask: &Pixmap) -> Result<Id, OverlayError> {
+pub(super) fn material_view(size: CGSize, mask: &Pixmap) -> Result<Id, OverlayError> {
     unsafe {
         let frame = rect(0., 0., size.width, size.height);
         let view = msg!(msg!(class(c"NSVisualEffectView"), c"alloc", Id), c"initWithFrame:", Id, CGRect => frame);
@@ -687,7 +687,7 @@ impl Surface {
     }
 }
 impl Panel {
-    fn order(&self, show: bool) {
+    pub(super) fn order(&self, show: bool) {
         unsafe {
             if show {
                 msg!(self.0, c"orderFrontRegardless", ());
@@ -696,7 +696,7 @@ impl Panel {
             }
         }
     }
-    fn id(&self) -> u32 {
+    pub(super) fn id(&self) -> u32 {
         u32::try_from(unsafe { msg!(self.0, c"windowNumber", isize) }).unwrap_or_default()
     }
 }

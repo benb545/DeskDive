@@ -12,6 +12,7 @@ use super::*;
 use crate::i18n::{I18nCatalog, MsgKey};
 
 mod caption;
+pub(super) use caption::SCRIPT_FAMILIES;
 
 const INK: Color = Color::rgb(244, 241, 234);
 const ACCENT: Color = Color::rgb(217, 78, 40);

@@ -31,7 +31,7 @@ type Script = fn(char) -> bool;
 
 /// The macOS faces for scripts the system UI face does not cover. Without
 /// them Hebrew falls back to Lucida Grande, which does not match SF Pro.
-const SCRIPT_FAMILIES: [(Script, &str); 2] = [
+pub(in crate::overlay) const SCRIPT_FAMILIES: [(Script, &str); 2] = [
     (
         |c| matches!(c as u32, 0x0590..=0x05FF | 0xFB1D..=0xFB4F),
         ".SF Hebrew",

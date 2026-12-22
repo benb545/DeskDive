@@ -8,6 +8,7 @@ use tokio::time::Instant;
 use crate::desktop::{NormPoint, Rect};
 
 mod caption;
+pub mod cards;
 pub mod companion;
 mod fake;
 #[cfg(test)]
