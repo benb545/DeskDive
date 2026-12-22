@@ -160,8 +160,10 @@ impl Painter {
             }
         }
         if let Some(path) = squircle(pill, radius) {
-            let mut clear = Paint::default();
-            clear.blend_mode = BlendMode::Clear;
+            let clear = Paint {
+                blend_mode: BlendMode::Clear,
+                ..Default::default()
+            };
             layer.fill_path(&path, &clear, FillRule::Winding, Transform::identity(), None);
             fill(&mut layer, &path, material_tint(f.material));
         }

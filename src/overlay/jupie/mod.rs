@@ -298,7 +298,10 @@ impl Character {
             .changes(self.sent.as_ref())
             .unwrap_or_else(|| json!({}));
         let out = message.as_object_mut().unwrap();
-        if let Some(cue) = cue {
+        // The prototype blinks as its menu opens (`setMenu`).
+        let menu = snapshot.lock.is_some()
+            && self.sent.as_ref().is_some_and(|sent| sent.lock.is_none());
+        if let Some(cue) = cue.or(menu.then_some("menu")) {
             out.insert("cue".into(), json!(cue));
         }
         let level = if look.drive == mood::Drive::Voice && !view.muted {
@@ -567,7 +570,9 @@ mod tests {
         let t = Instant::now();
         step(&mut c, t, visible());
         let m = step(&mut c, t, View { lock: Some([0.4, 1.]), ..visible() }).message.unwrap();
-        assert_eq!(m, json!({ "lock": [0.4, 1.0] }));
+        assert_eq!(m, json!({ "lock": [0.4, 1.0], "cue": "menu" }));
+        let m = step(&mut c, t, View { lock: Some([0.5, 1.]), ..visible() }).message.unwrap();
+        assert_eq!(m, json!({ "lock": [0.5, 1.0] }), "blinks once as it opens");
         let m = step(&mut c, t, View { lock: None, visible: false, ..View::default() }).message.unwrap();
         assert_eq!(m, json!({ "lock": null, "run": false }));
     }

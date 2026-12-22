@@ -22,6 +22,8 @@ use std::{
 use viewport::{Pointer, Viewport, clamp_viewport};
 
 use crate::desktop::macos::objc::{NO, ObjcBool, YES};
+#[path = "jupie.rs"]
+mod jupie;
 #[link(name = "Foundation", kind = "framework")]
 unsafe extern "C" {
     static NSDefaultRunLoopMode: Id;
@@ -715,6 +717,8 @@ pub(super) struct Windows {
     screens: Vec<Screen>,
     signal: Arc<Signal>,
     pub(super) wake: Option<Wake>,
+    /// The Jupie character in the Pill panel (`HudStyle::Jupie`).
+    character: jupie::Host,
 }
 
 impl Windows {
@@ -734,9 +738,13 @@ impl Windows {
             screens: vec![],
             signal,
             wake: None,
+            character: jupie::Host::new(),
         })
     }
     fn sync_hover(&mut self, cursor: Option<CGPoint>) {
+        if self.character.tick(&self.pill, &mut self.panel, self.visible) && self.visible {
+            self.publish();
+        }
         let old = (self.pill.ignoring, self.panel.ignoring);
         self.pill.hover(cursor, self.pointer.dragging());
         self.panel.hover(cursor, self.panel_drag);
@@ -820,13 +828,15 @@ impl Windows {
         Ok(())
     }
 
-    pub(super) fn draw(&mut self, f: Frame) -> Result<(), OverlayError> {
+    pub(super) fn draw(&mut self, mut f: Frame) -> Result<(), OverlayError> {
         self.canvas(&f)?;
         let height = f.screens[0].points.size.height;
-        // The standalone Pill and the card sit on the native material.
+        self.character.receive(f.character.take());
+        // The standalone Pill and the card sit on the native material. Jupie
+        // puts its own glass behind its caption pill.
         let pill_material = f
             .pill_input
-            .filter(|_| f.face != FaceKind::Companion)
+            .filter(|_| f.face != FaceKind::Companion && !self.character.hosting())
             .map(|s| s.radius_px);
         self.pill.draw(
             &f.pill,
@@ -837,9 +847,11 @@ impl Windows {
             f.pill_input,
             pill_material,
         )?;
+        self.character.place(&self.pill)?;
         self.screens.clone_from(&f.screens);
         self.face = f.face;
         self.pointer.region = f.pill_input.map(|s| s.rect);
+        let was_open = self.panel.placement.is_some();
         if let Some((pixels, bounds)) = f.panel {
             self.panel.draw(
                 &pixels,
@@ -855,6 +867,8 @@ impl Windows {
             self.panel.input = None;
             self.panel_drag = false;
         }
+        // A closing panel fades out around Jupie before it leaves.
+        let closing = self.character.panel_moved(&mut self.panel, was_open);
         let cursor = crate::desktop::macos::current_pointer();
         self.pill.hover(cursor, self.pointer.dragging());
         self.panel.hover(cursor, self.panel_drag);
@@ -865,10 +879,35 @@ impl Windows {
                 HUD.lock().unwrap().begin_show();
             }
             self.pill.order(true);
-            self.panel.order(true);
+            if !closing {
+                self.panel.order(true);
+            }
             self.publish();
         }
         Ok(())
+    }
+
+    /// WebKit and the character page can be shown.
+    pub(super) fn character_available(&self) -> bool {
+        jupie::available()
+    }
+
+    /// A Jupie frame that changes only what the page is told.
+    pub(super) fn character_scripts(&mut self, frame: crate::overlay::jupie::CharacterFrame) {
+        self.character.receive(Some(frame));
+    }
+
+    /// After the run loop ran the queued tasks: cards that appeared make
+    /// Jupie speak.
+    pub(super) fn after_tasks(&mut self) {
+        let before = self.events.len();
+        self.character.watch_cards(&mut self.events);
+        if self.events.len() != before {
+            if let Some(wake) = &self.wake {
+                wake();
+            }
+            self.signal.notify();
+        }
     }
     fn publish(&self) {
         let ids = [
@@ -908,6 +947,7 @@ impl Windows {
             HUD.lock().unwrap().begin_show();
         }
         self.visible = visible;
+        self.character.set_visible(visible, &mut self.panel);
         self.canvas.order(visible);
         self.pill.order(visible);
         self.panel.order(visible);

@@ -20,6 +20,8 @@ use tiny_skia::Pixmap;
 
 mod appkit;
 pub(crate) mod cards;
+use super::cards as cards_api;
+use super::jupie;
 use crate::desktop::macos::objc::Pool;
 use appkit::{Application, Windows};
 
@@ -55,6 +57,9 @@ pub fn run_with_appkit<T: Send + 'static>(
         let _pool = Pool::new();
         while let Ok(task) = rx.try_recv() {
             task(&mut windows);
+        }
+        if let Some(windows) = windows.as_mut() {
+            windows.after_tasks();
         }
         if done.load(Ordering::Acquire) {
             break;
@@ -95,6 +100,30 @@ pub(super) struct Panels {
     layout: Option<(Rect, Vec<crate::desktop::MonitorInfo>)>,
     displays: std::cell::RefCell<Vec<appkit::Display>>,
     canvas_reset: bool,
+    character: Character,
+}
+
+/// Jupie's share of the panels: frames on their way to the main thread and
+/// the indicator the message cards attach to.
+#[derive(Default)]
+struct Character {
+    available: std::cell::Cell<Option<bool>>,
+    /// A frame that moves something, for the next draw.
+    pending: Option<jupie::CharacterFrame>,
+    /// The last frame drawn.
+    placed: Option<jupie::CharacterFrame>,
+    indicator: Option<cards_api::Indicator>,
+    /// The displays the cards were last told about while Jupie showed.
+    observed: Option<(Vec<Observed>, u32)>,
+}
+
+/// A display as the cards see it: id, bounds, usable area, scale bits.
+type Observed = (u32, Rect, Rect, u64);
+
+impl Character {
+    fn hosting(&self) -> bool {
+        self.indicator.is_some()
+    }
 }
 
 struct Frame {
@@ -111,6 +140,7 @@ struct Frame {
     pill_dirty: bool,
     panel: Option<(Pixmap, Rect)>,
     panel_dirty: bool,
+    character: Option<jupie::CharacterFrame>,
 }
 
 fn disconnected() -> OverlayError {
@@ -135,6 +165,7 @@ impl Panels {
             layout: None,
             displays: Default::default(),
             canvas_reset: false,
+            character: Character::default(),
         })
     }
 
@@ -261,7 +292,33 @@ impl Surfaces for Panels {
             })
         };
         let panel_rect = u.panel.map(|(_, b)| visible(b, u.panel_input));
-        cards::observe(&displays, &dock, visible(u.pill_bounds, u.pill_input), panel_rect);
+        let pill_rect = visible(u.pill_bounds, u.pill_input);
+        if self.character.hosting() {
+            // Jupie is the indicator: tell the cards about the displays only
+            // when they change, then put Jupie back in the Pill's place.
+            let key = (
+                displays
+                    .iter()
+                    .map(|d| (d.screen.id, d.screen.pixels, d.usable, d.scale.to_bits()))
+                    .collect(),
+                dock.screen.id,
+            );
+            if self.character.observed.as_ref() != Some(&key) {
+                cards::observe(&displays, &dock, pill_rect, panel_rect);
+                cards_api::publish_indicator(self.character.indicator.clone());
+                self.character.observed = Some(key);
+            }
+        } else {
+            self.character.observed = None;
+            cards::observe(&displays, &dock, pill_rect, panel_rect);
+        }
+        let character = self.character.pending.take();
+        if let Some(frame) = &character {
+            self.character.placed = Some(jupie::CharacterFrame {
+                scripts: vec![],
+                ..frame.clone()
+            });
+        }
         let frame = Frame {
             screens,
             dock,
@@ -276,6 +333,7 @@ impl Surfaces for Panels {
             pill_dirty: u.pill_dirty,
             panel: u.panel.map(|(p, b)| (p.clone(), b)),
             panel_dirty: u.panel_dirty,
+            character,
         };
         self.call(move |w| w.draw(frame))?;
         if uploaded {
@@ -322,6 +380,43 @@ impl Surfaces for Panels {
             Ok(())
         });
     }
+    fn supports_character(&self) -> bool {
+        if let Some(available) = self.character.available.get() {
+            return available;
+        }
+        let available = self
+            .call(|windows| Ok(windows.character_available()))
+            .unwrap_or(false);
+        self.character.available.set(Some(available));
+        available
+    }
+    fn set_character(&mut self, frame: jupie::CharacterFrame) {
+        let indicator = frame.indicator.clone().filter(|_| frame.shown);
+        if indicator.is_some() && indicator != self.character.indicator {
+            cards_api::publish_indicator(indicator.clone());
+        }
+        self.character.indicator = indicator;
+        let same = self.character.pending.is_none()
+            && self
+                .character
+                .placed
+                .as_ref()
+                .is_some_and(|placed| placed.same_place(&frame));
+        if !same {
+            // Moves wait for the draw that moves the Pill surface with them.
+            match &mut self.character.pending {
+                Some(pending) => pending.merge(frame),
+                None => self.character.pending = Some(frame),
+            }
+            return;
+        }
+        let _ = self.sender.send(Box::new(move |windows| {
+            if let Some(windows) = windows {
+                windows.character_scripts(frame);
+            }
+        }));
+        appkit::post_wake();
+    }
     fn pointer_position(&self) -> Result<Option<(i32, i32)>, OverlayError> {
         crate::desktop::macos::hud_pointer().map_err(|e| OverlayError::Backend(e.to_string()))
     }
@@ -351,6 +446,9 @@ impl Surfaces for Panels {
     }
 
     fn set_visible(&mut self, visible: bool) -> Result<(), OverlayError> {
+        if self.character.hosting() {
+            cards_api::publish_indicator(visible.then(|| self.character.indicator.clone()).flatten());
+        }
         self.call(move |windows| windows.set_visible(visible))
     }
 
