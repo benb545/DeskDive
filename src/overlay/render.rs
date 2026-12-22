@@ -1319,17 +1319,21 @@ impl Renderer {
                 _ => {
                     // The caption takes the label's place, cross-fading.
                     let shown = 1. - caption.map_or(0., |c| c.presence);
-                    let label = self.text(
-                        &mut p,
-                        layout.status,
-                        c.text(key),
-                        alpha(
-                            if *state == PillState::Terminated { alpha(TEXT, 0.72) } else { ink },
-                            shown,
-                        ),
-                        (size, Weight::SEMIBOLD, Align::Left),
-                        false,
-                    );
+                    let label = if shown > 0.004 {
+                        self.text(
+                            &mut p,
+                            layout.status,
+                            c.text(key),
+                            alpha(
+                                if *state == PillState::Terminated { alpha(TEXT, 0.72) } else { ink },
+                                shown,
+                            ),
+                            (size, Weight::SEMIBOLD, Align::Left),
+                            false,
+                        )
+                    } else {
+                        0
+                    };
                     // A notice follows the label as secondary text and keeps
                     // its start; the end gives way to an ellipsis.
                     if let Some(notice) = notice

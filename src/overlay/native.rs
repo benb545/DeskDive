@@ -1092,7 +1092,9 @@ impl<S: Surfaces> Hud<S> {
         let retired = self.retire_cues();
         let changed = self.live && !self.retired && self.accept_pending(self.context.generation_id);
         self.pending_remap |= !self.mapped;
-        let due = self.chrome.motion.next.is_some_and(|at| now >= at);
+        let due = self.chrome.motion.next.is_some_and(|at| now >= at)
+            || self.caption_frame.is_some()
+            || self.captions.next_event().is_some_and(|at| now >= at);
         if full
             || changed
             || self.animation.active()
@@ -1100,7 +1102,6 @@ impl<S: Surfaces> Hud<S> {
             || self.fading
             || retired
             || due
-            || self.captions.active()
         {
             self.deferred = true;
             self.paint(now, full || changed || retired || due, full)?;
@@ -1120,9 +1121,12 @@ impl<S: Surfaces> Hud<S> {
         for mut cue in pending {
             // A notice widens a narrow Pill, animated.
             let narrow = self.animation.notice().is_none() && !self.chrome.compact;
-            let listening = pill == PillState::Listening
-                && !self.chrome.model.settings.muted
+            let open = !self.chrome.model.settings.muted
                 && self.context.presentation == HudPresentation::None;
+            let listening = open && pill == PillState::Listening;
+            // The final transcript may arrive after work started; it still
+            // belongs to the caption on show.
+            let showing = open && shows_notice(&pill) && self.captions.active();
             let (paint, widen) = match &mut cue.kind {
                 HudCueKind::Partial(text) => {
                     if !listening {
@@ -1150,7 +1154,7 @@ impl<S: Surfaces> Hud<S> {
                     (true, false)
                 }
                 HudCueKind::Caption(update) => {
-                    if !listening {
+                    if !(listening || showing && update.is_final) {
                         continue;
                     }
                     // The companion only shows that a command is being heard.
@@ -1436,20 +1440,20 @@ impl<S: Surfaces> Hud<S> {
                     1.
                 };
                 // A notice grows only as far as it needs; a caption to the cap.
-                let mut want = notice.map_or(0, |text| {
+                let want = notice.map_or(0, |text| {
                     let error = self.failed && *state == PillState::Paused;
                     let key = state_label(state, self.animation.phase(), error, layout.muted);
                     let label = I18nCatalog::new(layout.locale).text(key);
                     layout.notice_width(&mut self.renderer.fonts, label, text)
                 });
-                let mut fraction = fraction;
+                let growing = layout.widen_to(want, fraction);
                 if let Some(frame) = &caption {
+                    // The caption needs at least the notice's width.
                     let width = layout.caption_width(frame.width);
-                    if width >= want * (fraction > 0.) as u32 {
-                        (want, fraction) = (width, 1.);
+                    if width > layout.bounds.width {
+                        layout.widen_to(width, 1.);
                     }
-                }
-                if !layout.widen_to(want, fraction) && caption.is_none() {
+                } else if !growing {
                     self.expanding_since = None;
                 }
             }

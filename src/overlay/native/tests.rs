@@ -3229,3 +3229,21 @@ fn a_final_caption_waits_for_a_locked_inbox_instead_of_being_lost() {
     });
     assert_eq!(overlay.shared.feedback.lock().unwrap().drain(0).len(), 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_final_transcript_that_arrives_after_work_started_still_ends_the_caption() {
+    let mut hud = live_hud();
+    show(&mut hud, PillState::Listening);
+    feedback(&hud, 7, 1, caption("open the calendar", 1, CaptionAddress::Addressed, false));
+    run_for(&mut hud, Duration::from_millis(500)).await;
+    show(&mut hud, PillState::Running);
+    feedback(&hud, 7, 2, caption("open the calendar", 3, CaptionAddress::Addressed, true));
+    run_for(&mut hud, CAPTION_FRAME).await;
+    // A new interim transcript is not shown once work started.
+    feedback(&hud, 7, 3, caption("and something else", 0, CaptionAddress::Unaddressed, false));
+    run_for(&mut hud, Duration::from_millis(100)).await;
+    assert_eq!(hud.captions.visible_text().last(), Some(&"calendar"));
+    // Held 1.5 s from the final transcript, not the 6 s of an unfinished one.
+    run_for(&mut hud, Duration::from_millis(2400)).await;
+    assert!(!hud.captions.active());
+}
