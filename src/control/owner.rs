@@ -840,7 +840,8 @@ impl Owner {
             ResetSession => {
                 let _ = self.reset_session(SessionResetReason::UserRequested).await;
             }
-            ShowAgentPermission | ReplayHistory { .. } | OpenConsole => return,
+            // Local sessions keep the dragged position for this run only.
+            ShowAgentPermission | ReplayHistory { .. } | OpenConsole | SetHudPosition(_) => return,
         }
         self.refresh_local_panel();
     }

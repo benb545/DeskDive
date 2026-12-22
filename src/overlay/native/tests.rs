@@ -48,9 +48,17 @@ struct TestSurfaces {
     canvas: Option<Pixmap>,
     pill_bounds: Option<Rect>,
     canvas_reset: bool,
+    pill_drag: bool,
+    cursor: PillCursor,
 }
 
 impl Surfaces for TestSurfaces {
+    fn supports_pill_drag(&self) -> bool {
+        self.pill_drag
+    }
+    fn set_pill_cursor(&mut self, cursor: PillCursor) {
+        self.cursor = cursor;
+    }
     fn take_canvas_reset(&mut self) -> bool {
         std::mem::take(&mut self.canvas_reset)
     }
@@ -1001,7 +1009,7 @@ fn audit_live_stop_is_fixed_in_display_pixels() {
                 let right = (host.x + host.width as i32) - (l.bounds.x + l.bounds.width as i32);
                 assert!((left - right).abs() <= 1);
                 let mut stop = l.stop.unwrap();
-                assert!(stop.width + 1 >= (68. * l.scale).round() as u32);
+                assert!(stop.width.abs_diff((32. * l.scale).round() as u32) <= 1);
                 assert!(stop.height.abs_diff((32. * l.scale).round() as u32) <= 1);
                 stop.x += l.bounds.x;
                 stop.y += l.bounds.y;
@@ -2448,4 +2456,310 @@ async fn a_long_request_scrolls_without_moving_actions_or_the_uplink_name() {
     assert!(rows(&before, 0, 48) == rows(after, 0, 48));
     assert!(rows(&before, 60, 300) != rows(after, 60, 300));
     assert!(rows(&before, 430, 480) == rows(after, 430, 480));
+}
+
+
+fn drag_hud() -> Hud<TestSurfaces> {
+    Hud::new(
+        TestSurfaces {
+            pill_drag: true,
+            ..Default::default()
+        },
+        Events::default(),
+    )
+}
+
+/// A global point on the Pill body and its local twin.
+fn body_point(hud: &Hud<TestSurfaces>) -> ((i32, i32), (i32, i32)) {
+    let l = hud.layout.as_ref().unwrap();
+    let local = center(l.status);
+    ((l.bounds.x + local.0, l.bounds.y + local.1), local)
+}
+
+fn press(hud: &mut Hud<TestSurfaces>, (global, local): ((i32, i32), (i32, i32))) {
+    hud.windows.inputs = vec![
+        UiInput::Press(global.0, global.1),
+        UiInput::Click(local.0, local.1, InputSource::Physical, Instant::now()),
+    ];
+    hud.poll().unwrap();
+}
+
+fn near(a: i32, b: i32) -> bool {
+    a.abs_diff(b) <= 1
+}
+
+#[test]
+fn dragging_the_body_moves_the_pill_and_persists_only_the_drop() {
+    let mut hud = drag_hud();
+    let mut actions = hud.shared.actions.stream();
+    hud.present(scene(PillState::Listening), true).unwrap();
+    let before = hud.layout.as_ref().unwrap().bounds;
+    let point = body_point(&hud);
+    let (gx, gy) = point.0;
+    press(&mut hud, point);
+    assert!(!hud.chrome.open, "a press that may drag defers the panel");
+    // Within the slop nothing moves.
+    hud.windows.inputs = vec![UiInput::Motion(gx + 2, gy + 2)];
+    hud.poll().unwrap();
+    assert_eq!(hud.layout.as_ref().unwrap().bounds, before);
+    hud.windows.inputs = vec![UiInput::Motion(gx + 30, gy + 120)];
+    hud.poll().unwrap();
+    let moved = hud.layout.as_ref().unwrap().bounds;
+    assert!(near(moved.x, before.x + 30) && near(moved.y, before.y + 120), "{moved:?}");
+    assert_eq!(hud.windows.pill_bounds, Some(moved));
+    assert_eq!(hud.windows.cursor, PillCursor::ClosedHand);
+    assert!(actions.next().now_or_never().is_none());
+    hud.windows.inputs = vec![UiInput::Release(gx + 30, gy + 120)];
+    hud.poll().unwrap();
+    assert!(!hud.chrome.open, "a drag never opens the panel");
+    let Some(Some(PanelAction::SetHudPosition(position))) = actions.next().now_or_never() else {
+        panic!("the drop is persisted once");
+    };
+    assert!(actions.next().now_or_never().is_none());
+    assert_eq!(position.monitor, "test");
+    // The stored fractions put the Pill back in the same place.
+    let mut restarted = Hud::new(TestSurfaces::default(), Events::default());
+    restarted.options.position = Some(position);
+    restarted.present(scene(PillState::Ready), true).unwrap();
+    let again = restarted.layout.as_ref().unwrap().bounds;
+    assert!(near(again.x, moved.x) && near(again.y, moved.y), "{again:?} {moved:?}");
+}
+
+#[test]
+fn a_short_click_on_the_body_still_opens_the_panel() {
+    let mut hud = drag_hud();
+    hud.present(scene(PillState::Ready), true).unwrap();
+    let before = hud.layout.as_ref().unwrap().bounds;
+    let point = body_point(&hud);
+    press(&mut hud, point);
+    assert!(!hud.chrome.open);
+    // A jitter under the slop is still a click.
+    hud.windows.inputs = vec![
+        UiInput::Motion(point.0.0 + 1, point.0.1 - 2),
+        UiInput::Release(point.0.0 + 1, point.0.1 - 2),
+    ];
+    hud.poll().unwrap();
+    assert!(hud.chrome.open);
+    assert_eq!(hud.layout.as_ref().unwrap().bounds, before);
+    // Without drag support the click opens the panel at once, as before.
+    let mut fixed = live_hud();
+    fixed.present(scene(PillState::Ready), true).unwrap();
+    let point = body_point(&fixed);
+    press(&mut fixed, point);
+    assert!(fixed.chrome.open);
+}
+
+#[test]
+fn controls_act_on_press_and_never_start_a_drag() {
+    let mut hud = drag_hud();
+    let mut events = hud.events.stream();
+    hud.present(scene(PillState::Running), true).unwrap();
+    let l = hud.layout.as_ref().unwrap().clone();
+    let stop = center(l.stop.unwrap());
+    press(
+        &mut hud,
+        ((l.bounds.x + stop.0, l.bounds.y + stop.1), stop),
+    );
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::StopClicked
+    );
+    hud.windows.inputs = vec![UiInput::Motion(l.bounds.x + 200, l.bounds.y + 200)];
+    hud.poll().unwrap();
+    assert_eq!(hud.layout.as_ref().unwrap().bounds, l.bounds);
+    // Typing and trusted cards never drag either.
+    let mut editing = drag_hud();
+    editing.present(scene(PillState::Editing), true).unwrap();
+    let before = editing.layout.as_ref().unwrap().bounds;
+    let point = body_point(&editing);
+    press(&mut editing, point);
+    editing.windows.inputs = vec![UiInput::Motion(point.0.0 + 60, point.0.1 + 60)];
+    editing.poll().unwrap();
+    assert_eq!(editing.layout.as_ref().unwrap().bounds, before);
+}
+
+#[test]
+fn drag_follows_the_pointer_onto_another_display_and_stays_inside_it() {
+    let monitor = |id: &str, x: i32, primary| crate::desktop::MonitorInfo {
+        id: id.into(),
+        bounds: Rect {
+            x,
+            y: 0,
+            width: 320,
+            height: 480,
+        },
+        scale_factor: 1.,
+        primary,
+        work_area: None,
+    };
+    let mut hud = Hud::new(
+        TestSurfaces {
+            pill_drag: true,
+            monitors: vec![monitor("left", -320, true), monitor("right", 0, false)],
+            ..Default::default()
+        },
+        Events::default(),
+    );
+    let mut actions = hud.shared.actions.stream();
+    hud.present(scene(PillState::Ready), true).unwrap();
+    assert_eq!(hud.dock_id, "left");
+    let point = body_point(&hud);
+    let (gx, gy) = point.0;
+    press(&mut hud, point);
+    // Far past the right display's edge: the Pill clamps inside it.
+    hud.windows.inputs = vec![
+        UiInput::Motion(gx + 900, gy + 900),
+        UiInput::Release(gx + 900, gy + 900),
+    ];
+    hud.poll().unwrap();
+    // The pointer left both displays, so the Pill stays on the left one.
+    assert_eq!(hud.dock_id, "left");
+    let point = body_point(&hud);
+    press(&mut hud, point);
+    hud.windows.inputs = vec![
+        UiInput::Motion(point.0.0 + 330, point.0.1),
+        UiInput::Release(point.0.0 + 330, point.0.1),
+    ];
+    hud.poll().unwrap();
+    assert_eq!(hud.dock_id, "right");
+    let b = hud.layout.as_ref().unwrap().bounds;
+    assert!(b.x >= 0 && b.x + b.width as i32 <= 320 && b.y + b.height as i32 <= 480);
+    let mut last = None;
+    while let Some(Some(action)) = actions.next().now_or_never() {
+        last = Some(action);
+    }
+    let Some(PanelAction::SetHudPosition(position)) = last else {
+        panic!("no drop persisted");
+    };
+    assert_eq!(position.monitor, "right");
+}
+
+#[test]
+fn a_missing_display_keeps_the_fractions_on_the_primary_display() {
+    let mut hud = live_hud();
+    hud.options.position = Some(crate::config::HudPosition::new("unplugged", 1., 1.));
+    hud.present(scene(PillState::Listening), true).unwrap();
+    assert_eq!(hud.dock_id, "test");
+    let b = hud.layout.as_ref().unwrap().bounds;
+    assert_eq!(b.x + b.width as i32, SCREEN.x + SCREEN.width as i32);
+    assert_eq!(b.y + b.height as i32, SCREEN.y + SCREEN.height as i32);
+    // Wider states keep the live Pill's right edge, so Stop stays put.
+    let stop = b.x + hud.layout.as_ref().unwrap().stop.unwrap().x;
+    hud.present(scene(PillState::Editing), true).unwrap();
+    let l = hud.layout.as_ref().unwrap();
+    assert!(l.bounds.width > b.width);
+    assert_eq!(l.bounds.x + l.stop.unwrap().x, stop);
+}
+
+#[test]
+fn stopped_pill_offers_start_once_armed() {
+    let mut hud = live_hud();
+    let mut events = hud.events.stream();
+    show(&mut hud, PillState::Running);
+    show(&mut hud, PillState::Terminated);
+    let l = hud.layout.as_ref().unwrap().clone();
+    assert!(l.stop.is_none());
+    let start = l.resume.expect("a stopped Pill shows Start");
+    assert!(hud.chrome.input(&l).is_some());
+    // The second click of a double click on Stop must not restart.
+    hud.windows.inputs.push(click(Some(start)));
+    hud.poll().unwrap();
+    assert!(events.next().now_or_never().is_none());
+    let (x, y) = center(start);
+    hud.windows.inputs.push(UiInput::Click(
+        x,
+        y,
+        InputSource::Physical,
+        Instant::now() + START_ARM,
+    ));
+    hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::ResumeClicked
+    );
+    // The body opens the Quick Panel, which also offers Start.
+    let body = center(l.status);
+    hud.windows.inputs.push(UiInput::Click(
+        body.0,
+        body.1,
+        InputSource::Physical,
+        Instant::now() + START_ARM,
+    ));
+    hud.poll().unwrap();
+    assert!(hud.chrome.open);
+}
+
+#[test]
+fn a_failed_command_marks_the_paused_pill_until_the_next_turn() {
+    let mut hud = live_hud();
+    let leading = |hud: &Hud<TestSurfaces>| {
+        let p = hud.pill.as_ref().unwrap().pixel(17, 22).unwrap().demultiply();
+        (p.red(), p.green(), p.blue())
+    };
+    show(&mut hud, PillState::Running);
+    show(&mut hud, PillState::Paused);
+    let paused = leading(&hud);
+    hud.request(Command::Outcome(CommandOutcome::Failed)).unwrap();
+    let (r, g, _) = leading(&hud);
+    assert!(r > 200 && g < 120, "red alert glyph, got {r} {g}");
+    show(&mut hud, PillState::Running);
+    show(&mut hud, PillState::Paused);
+    assert_eq!(leading(&hud), paused);
+}
+
+#[test]
+fn hover_and_press_repaint_only_the_control_under_the_pointer() {
+    let mut hud = drag_hud();
+    hud.present(scene(PillState::Running), true).unwrap();
+    let l = hud.layout.as_ref().unwrap().clone();
+    let rest = hud.pill.clone().unwrap();
+    let stop = center(l.stop.unwrap());
+    let global = (l.bounds.x + stop.0, l.bounds.y + stop.1);
+    hud.windows.inputs = vec![UiInput::Motion(global.0, global.1)];
+    hud.poll().unwrap();
+    assert_eq!(hud.pointer.hover, Some(PillPart::Stop));
+    assert_eq!(hud.windows.cursor, PillCursor::Arrow);
+    let hovered = hud.pill.clone().unwrap();
+    assert!(hovered.data() != rest.data());
+    let tint = |p: &Pixmap| p.pixel(stop.0 as u32 - 12, stop.1 as u32).unwrap().red();
+    assert!(tint(&hovered) > tint(&rest));
+    let body = body_point(&hud);
+    hud.windows.inputs = vec![UiInput::Motion(body.0.0, body.0.1)];
+    hud.poll().unwrap();
+    assert_eq!(hud.pointer.hover, Some(PillPart::Body));
+    assert_eq!(hud.windows.cursor, PillCursor::OpenHand);
+    hud.windows.inputs = vec![UiInput::Leave];
+    hud.poll().unwrap();
+    assert_eq!(hud.pointer.hover, None);
+    assert_eq!(hud.windows.cursor, PillCursor::Arrow);
+    assert!(hud.pill.as_ref().unwrap().data() == rest.data());
+}
+
+#[test]
+fn a_capture_hide_mid_drag_keeps_the_drop_and_never_drags_a_released_pointer() {
+    let mut hud = drag_hud();
+    let mut actions = hud.shared.actions.stream();
+    hud.present(scene(PillState::Listening), true).unwrap();
+    let point = body_point(&hud);
+    let (gx, gy) = point.0;
+    press(&mut hud, point);
+    hud.windows.inputs = vec![UiInput::Motion(gx + 20, gy + 60)];
+    hud.poll().unwrap();
+    let dropped = hud.layout.as_ref().unwrap().bounds;
+    hud.request(Command::Hide).unwrap();
+    assert!(!hud.windows.visible);
+    assert!(matches!(
+        actions.next().now_or_never(),
+        Some(Some(PanelAction::SetHudPosition(_)))
+    ));
+    assert_eq!(hud.windows.cursor, PillCursor::Arrow);
+    // The mouse-up went missing while hidden.
+    hud.windows.inputs = vec![UiInput::Release(gx + 20, gy + 60)];
+    hud.poll().unwrap();
+    hud.request(Command::Restore).unwrap();
+    hud.windows.inputs = vec![UiInput::Motion(gx + 200, gy + 200)];
+    hud.poll().unwrap();
+    assert_eq!(hud.layout.as_ref().unwrap().bounds, dropped);
+    assert!(actions.next().now_or_never().is_none());
+    assert!(!hud.chrome.open);
 }

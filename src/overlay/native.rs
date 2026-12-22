@@ -17,7 +17,11 @@ use std::{
 use tiny_skia::Pixmap;
 use tokio::sync::{broadcast, oneshot};
 
-use super::{render::Renderer, *};
+use super::{
+    layout::PillPart,
+    render::{PillLook, Renderer},
+    *,
+};
 
 #[cfg(test)]
 mod clock_tests;
@@ -32,6 +36,13 @@ use animation::{Canvas, FRAME, FeedbackInbox, MotionTrail, VisualReplay};
 
 const LAYOUT_SETTLE: Duration = Duration::from_millis(250);
 const SPEECH_EXPANSION: Duration = Duration::from_millis(160);
+/// A stopped Pill ignores Start this long, so a double click on Stop
+/// cannot stop and restart the session.
+const START_ARM: Duration = Duration::from_millis(600);
+/// A press on the Pill body becomes a drag past this many layout units.
+const DRAG_SLOP: f32 = 4.;
+/// Cross-fade between Pill states of the same size.
+const PILL_FADE: Duration = Duration::from_millis(160);
 
 pub(super) use super::{DrawUpdate, Surfaces};
 
@@ -40,7 +51,7 @@ pub(super) use platform::*;
 mod chrome;
 use super::panel::QuickPanel;
 use crate::{
-    config::{HudAnchor, HudStyle, SkinId},
+    config::{HudAnchor, HudPosition, HudStyle, SkinId},
     control::CommandOutcome,
     i18n::Locale,
     tray::TrayAvailability,
@@ -496,6 +507,33 @@ struct PriorStop {
     drained: bool,
 }
 
+/// A press on the Pill body that may still become a drag.
+struct PillDrag {
+    /// Global pointer position at the press.
+    start: (i32, i32),
+    /// Pill origin at the press.
+    origin: (i32, i32),
+    moved: bool,
+    /// The press passed every click check, so a release in place is a tap.
+    tap: bool,
+}
+
+#[derive(Default)]
+struct PillPointer {
+    /// Last global pointer position over the Pill.
+    at: Option<(i32, i32)>,
+    hover: Option<PillPart>,
+    pressed: Option<PillPart>,
+    drag: Option<PillDrag>,
+}
+
+type PillKey = (
+    std::mem::Discriminant<PillState>,
+    Option<HudPhase>,
+    PillLookKey,
+);
+type PillLookKey = (bool, bool, bool);
+
 struct Hud<S> {
     chrome: Chrome,
     windows: S,
@@ -538,6 +576,13 @@ struct Hud<S> {
     expired_presentation: Option<u64>,
     last_panel_gen: Option<u64>,
     options: HudOptions,
+    pointer: PillPointer,
+    cursor: PillCursor,
+    /// The last command failed. A paused Pill shows the error.
+    failed: bool,
+    start_armed_at: Option<Instant>,
+    pill_key: Option<PillKey>,
+    fade: Option<(Pixmap, Instant)>,
 }
 
 impl<S: Surfaces> Hud<S> {
@@ -608,6 +653,12 @@ impl<S: Surfaces> Hud<S> {
             retired: false,
             deferred: false,
             captures: vec![],
+            pointer: PillPointer::default(),
+            cursor: PillCursor::Arrow,
+            failed: false,
+            start_armed_at: None,
+            pill_key: None,
+            fade: None,
         }
     }
 
@@ -631,6 +682,7 @@ impl<S: Surfaces> Hud<S> {
             self.animation = Animation::default();
             if matches!(scene.pill, PillState::Running | PillState::Listening) {
                 self.chrome.motion.done = None;
+                self.failed = false;
             }
             let running = live && scene.pill == PillState::Running;
             self.shared
@@ -753,7 +805,10 @@ impl<S: Surfaces> Hud<S> {
             }
             Command::Outcome(v) => {
                 self.chrome.motion.done = v.is_success().then(Instant::now);
-                if self.chrome.compact {
+                let failed = v == CommandOutcome::Failed;
+                let changed = failed != self.failed;
+                self.failed = failed;
+                if self.chrome.compact || changed {
                     self.redraw_chrome()?;
                 }
                 Ok(())
@@ -917,6 +972,9 @@ impl<S: Surfaces> Hud<S> {
     }
 
     fn hide(&mut self) -> ResultOf<()> {
+        // Pointer input is dropped while hidden, so a release could be lost:
+        // end the drag here, keeping where the Pill was dropped.
+        self.end_drag();
         if self.hidden == 0 && (self.mapped || self.pending_remap) {
             self.set_focus(false)?;
             self.set_mapped(false)?;
@@ -950,6 +1008,16 @@ impl<S: Surfaces> Hud<S> {
             let now = Instant::now();
             self.pill_presented_instant = Some(now);
             let until = now + LAYOUT_SETTLE;
+            if self
+                .scene
+                .as_ref()
+                .is_some_and(|s| s.pill == PillState::Terminated)
+                && self
+                    .displayed
+                    .is_none_or(|old| old.resume() != next.resume())
+            {
+                self.start_armed_at = Some(now + START_ARM);
+            }
             if let Some((local, screen)) = self.displayed.and_then(|old| old.stop) {
                 if self.prior_stops.len() == 8 {
                     self.prior_stops.remove(0);
@@ -1068,11 +1136,18 @@ impl<S: Surfaces> Hud<S> {
             self.replay = None;
             self.canvas = None;
         }
+        // A dragged Pill stays on its display while that display exists.
         let chosen = self
             .options
-            .monitor_id
-            .as_deref()
-            .and_then(|id| displays.iter().find(|d| d.id == id))
+            .position
+            .as_ref()
+            .and_then(|p| displays.iter().find(|d| d.id == p.monitor))
+            .or_else(|| {
+                self.options
+                    .monitor_id
+                    .as_deref()
+                    .and_then(|id| displays.iter().find(|d| d.id == id))
+            })
             .or_else(|| displays.iter().find(|d| d.primary))
             .or_else(|| displays.first())
             .cloned()
@@ -1238,6 +1313,8 @@ impl<S: Surfaces> Hud<S> {
                     self.expanding_since = None;
                 }
             }
+            let material = self.windows.supports_material();
+            self.chrome.set_material(material);
             self.chrome.ensure_panel_view(
                 layout,
                 &self.options,
@@ -1249,10 +1326,49 @@ impl<S: Surfaces> Hud<S> {
                 PillState::Listening => &self.animation.partial,
                 _ => "",
             };
-            self.pill = Some(
-                self.renderer
-                    .pill(state, layout, text, self.animation.phase())?,
+            if let Some((x, y)) = self.pointer.at {
+                // The layout may have changed under a still pointer.
+                self.pointer.hover = layout.part_at(state, x - layout.bounds.x, y - layout.bounds.y);
+            }
+            let phase = self.animation.phase();
+            let disabled = *state == PillState::Running && phase.is_some_and(HudPhase::disables_pill);
+            let look = PillLook {
+                hover: self.pointer.hover.filter(|_| !disabled || self.pointer.hover == Some(PillPart::Stop)),
+                pressed: self.pointer.pressed,
+                disabled,
+                error: self.failed && *state == PillState::Paused,
+                lifted: self.pointer.drag.as_ref().is_some_and(|d| d.moved),
+                material,
+            };
+            let fresh = self.renderer.pill_with(state, layout, text, phase, look)?;
+            let key = (
+                std::mem::discriminant(state),
+                phase.filter(|_| *state == PillState::Running),
+                (look.disabled, look.error, layout.muted),
             );
+            // Native material backends animate: cross-fade a state change.
+            if material
+                && self.pill_key.is_some_and(|old| old != key)
+                && let Some(old) = &self.pill
+                && (old.width(), old.height()) == (fresh.width(), fresh.height())
+            {
+                self.fade = Some((old.clone(), now));
+            }
+            self.pill_key = Some(key);
+            self.pill = Some(match self.fade.take() {
+                Some((old, start))
+                    if (old.width(), old.height()) == (fresh.width(), fresh.height())
+                        && now.saturating_duration_since(start) < PILL_FADE =>
+                {
+                    let t = now.saturating_duration_since(start).as_secs_f32()
+                        / PILL_FADE.as_secs_f32();
+                    let eased = 1. - (1. - t).powi(3);
+                    let blended = blend(&old, &fresh, eased);
+                    self.fade = Some((old, start));
+                    blended
+                }
+                _ => fresh,
+            });
         }
         let partial = self.windows.supports_partial_canvas_updates();
         let mut cues = self.animation.cues(now, partial);
@@ -1310,7 +1426,6 @@ impl<S: Surfaces> Hud<S> {
             let pill_input = self
                 .chrome
                 .input(layout)
-                .filter(|_| *state != PillState::Terminated)
                 .map(|rect| InputShape {
                     rect,
                     radius_px: if compact { 0 } else { layout.radius() },
@@ -1384,6 +1499,8 @@ impl<S: Surfaces> Hud<S> {
         server: Option<(u32, bool)>,
         (source, captured_at, allow_companion_toggle): (InputSource, Instant, bool),
     ) -> ResultOf<()> {
+        let disabled = self.disabled();
+        let start_armed = self.start_armed(captured_at);
         let Some(layout) = &self.layout else {
             return Ok(());
         };
@@ -1484,15 +1601,192 @@ impl<S: Surfaces> Hud<S> {
             return Ok(());
         }
         if let Some(event) = event {
-            self.emit(event)?;
+            match event {
+                OverlayEvent::BeginEdit if disabled => {}
+                OverlayEvent::ResumeClicked if *state == PillState::Terminated && !start_armed => {}
+                event => self.emit(event)?,
+            }
         } else if source == InputSource::Physical
             && layout.contains(point.0, point.1)
+            && !disabled
             && Chrome::allows_panel(state, &self.context.presentation)
         {
-            self.chrome.toggle(&self.options.skin);
-            self.redraw_chrome()?;
+            // A press that may become a drag opens the panel on release.
+            if let Some(drag) = &mut self.pointer.drag {
+                drag.tap = true;
+            } else {
+                self.chrome.toggle(&self.options.skin);
+                self.redraw_chrome()?;
+            }
         }
         Ok(())
+    }
+
+    fn disabled(&self) -> bool {
+        self.scene
+            .as_ref()
+            .is_some_and(|s| s.pill == PillState::Running)
+            && self.animation.phase().is_some_and(HudPhase::disables_pill)
+    }
+
+    fn start_armed(&self, at: Instant) -> bool {
+        self.start_armed_at.is_none_or(|armed| at >= armed)
+    }
+
+    fn draggable(&self, state: &PillState) -> bool {
+        self.windows.supports_pill_drag()
+            && !self.chrome.compact
+            && !matches!(self.context.presentation, HudPresentation::Trusted(_))
+            && !matches!(state, PillState::Editing | PillState::Reviewing(_))
+            && !self.disabled()
+            && self.layout.as_ref().is_some_and(|l| l.card.is_none())
+    }
+
+    fn part_at(&self, state: &PillState, (x, y): (i32, i32)) -> Option<PillPart> {
+        let layout = self.layout.as_ref()?;
+        layout.part_at(state, x - layout.bounds.x, y - layout.bounds.y)
+    }
+
+    /// A physical press in global pixels. Controls act on the Click in the
+    /// same batch; a press on the body may become a drag.
+    fn pointer_press(&mut self, state: &PillState, at: (i32, i32)) -> bool {
+        let part = self.part_at(state, at);
+        self.pointer.drag = (part == Some(PillPart::Body) && self.draggable(state)).then(|| {
+            let b = self.layout.as_ref().unwrap().bounds;
+            PillDrag {
+                start: at,
+                origin: (b.x, b.y),
+                moved: false,
+                tap: false,
+            }
+        });
+        let changed = self.pointer.pressed != part || self.pointer.hover != part;
+        self.pointer.at = Some(at);
+        self.pointer.pressed = part;
+        self.pointer.hover = part;
+        changed
+    }
+
+    fn pointer_motion(&mut self, state: &PillState, at: (i32, i32)) -> ResultOf<bool> {
+        self.pointer.at = Some(at);
+        let scale = self.layout.as_ref().map_or(1., |l| l.scale);
+        if let Some(drag) = &mut self.pointer.drag {
+            let (dx, dy) = (at.0 - drag.start.0, at.1 - drag.start.1);
+            let first = !drag.moved;
+            if first {
+                let slop = DRAG_SLOP * scale;
+                if ((dx * dx + dy * dy) as f32) < slop * slop {
+                    return Ok(false);
+                }
+                drag.moved = true;
+                self.pointer.pressed = None;
+                self.chrome.close();
+            }
+            let origin = (drag.origin.0 + dx, drag.origin.1 + dy);
+            // drag_to presents the moved Pill; repaint only to lift it.
+            self.drag_to(origin, at)?;
+            return Ok(first);
+        }
+        let part = self.part_at(state, at);
+        let changed = self.pointer.hover != part;
+        self.pointer.hover = part;
+        Ok(changed)
+    }
+
+    fn pointer_release(&mut self, state: &PillState) -> bool {
+        let mut repaint = self.pointer.pressed.take().is_some();
+        match self.pointer.drag.take() {
+            Some(drag) if drag.moved => {
+                self.persist_position();
+                repaint = true;
+            }
+            Some(drag) if drag.tap && Chrome::allows_panel(state, &self.context.presentation) => {
+                self.chrome.toggle(&self.options.skin);
+                repaint = true;
+            }
+            _ => {}
+        }
+        repaint
+    }
+
+    fn persist_position(&self) {
+        if let Some(position) = self.options.position.clone() {
+            self.shared
+                .actions
+                .send(PanelAction::SetHudPosition(position));
+        }
+    }
+
+    /// Drop any press or drag without treating it as a click.
+    fn end_drag(&mut self) {
+        if self.pointer.drag.take().is_some_and(|d| d.moved) {
+            self.persist_position();
+        }
+        self.pointer = PillPointer::default();
+        if self.cursor != PillCursor::Arrow {
+            self.cursor = PillCursor::Arrow;
+            self.windows.set_pill_cursor(PillCursor::Arrow);
+        }
+    }
+
+    /// Move the Pill so its origin follows the pointer, onto the display
+    /// under the pointer, clamped to that display's work area.
+    fn drag_to(&mut self, (left, top): (i32, i32), pointer: (i32, i32)) -> ResultOf<()> {
+        let Some(layout) = &self.layout else {
+            return Ok(());
+        };
+        let displays = &self.renderer.displays;
+        let Some(target) = displays
+            .iter()
+            .find(|d| d.bounds.contains(pointer.0, pointer.1))
+            .or_else(|| displays.iter().find(|d| d.id == self.dock_id))
+        else {
+            return Ok(());
+        };
+        let dock = target
+            .work_area
+            .and_then(|work| layout::intersection(target.bounds, work))
+            .unwrap_or(target.bounds);
+        // The stored position describes the resting live Pill, which shares
+        // the right edge with wider states.
+        let ratio = target.scale_factor as f32 / layout.scale;
+        let live = (layout.live_width() as f32 * ratio).round() as i32;
+        let height = (layout.bounds.height as f32 * ratio).round() as i32;
+        let live_left = left + layout.bounds.width as i32 - layout.live_width() as i32;
+        let fraction = |value: i32, origin: i32, room: i32| {
+            if room > 0 {
+                (value - origin) as f32 / room as f32
+            } else {
+                0.5
+            }
+        };
+        let position = HudPosition::new(
+            target.id.clone(),
+            fraction(live_left, dock.x, dock.width as i32 - live),
+            fraction(top, dock.y, dock.height as i32 - height),
+        );
+        if self.options.position.as_ref() == Some(&position) {
+            return Ok(());
+        }
+        self.options.position = Some(position);
+        match self.scene.clone() {
+            Some(scene) => self.present(scene, false),
+            None => Ok(()),
+        }
+    }
+
+    fn sync_cursor(&mut self, state: &PillState) {
+        let cursor = if self.pointer.drag.as_ref().is_some_and(|d| d.moved) {
+            PillCursor::ClosedHand
+        } else if self.pointer.hover == Some(PillPart::Body) && self.draggable(state) {
+            PillCursor::OpenHand
+        } else {
+            PillCursor::Arrow
+        };
+        if self.cursor != cursor {
+            self.cursor = cursor;
+            self.windows.set_pill_cursor(cursor);
+        }
     }
 
     fn poll(&mut self) -> ResultOf<()> {
@@ -1553,6 +1847,8 @@ impl<S: Surfaces> Hud<S> {
                     let layout = self.layout.as_ref().unwrap();
                     if layout.contains(x, y) {
                         match layout.hit_test(&state, x, y, now, InputSource::Synthetic) {
+                            Some(OverlayEvent::ResumeClicked)
+                                if state == PillState::Terminated && !self.start_armed(now) => {}
                             Some(
                                 event @ (OverlayEvent::StopClicked | OverlayEvent::ResumeClicked),
                             ) => self.emit(event)?,
@@ -1604,6 +1900,14 @@ impl<S: Surfaces> Hud<S> {
                     repaint |= hovered != self.chrome.motion.hovered
                         || matches!(input, UiInput::Release(..));
                 }
+                UiInput::Press(x, y) => repaint |= self.pointer_press(&state, (x, y)),
+                UiInput::Motion(x, y) => repaint |= self.pointer_motion(&state, (x, y))?,
+                UiInput::Release(..) => repaint |= self.pointer_release(&state),
+                UiInput::Leave => {
+                    self.pointer.at = None;
+                    repaint |= self.pointer.hover.take().is_some()
+                        | self.pointer.pressed.take().is_some();
+                }
                 UiInput::Escape | UiInput::FocusLost if self.chrome.open => {
                     self.chrome.close();
                     repaint = true;
@@ -1636,6 +1940,10 @@ impl<S: Surfaces> Hud<S> {
             }
         }
         repaint |= self.last_panel_gen != Some(self.chrome.panel_gen);
+        if let Some(scene) = &self.scene {
+            let state = scene.pill.clone();
+            self.sync_cursor(&state);
+        }
         // A redraw can displace another Stop after this batch has drained.
         for prior in &mut self.prior_stops {
             prior.drained = true;
@@ -1725,7 +2033,11 @@ impl<S: Surfaces> Hud<S> {
                 && self.context.presentation == HudPresentation::None
                 && self.transient
                 && (self.fading || self.shared.trail.lock().unwrap().has_samples());
-            if self.replay.is_some() || continuous || self.expanding_since.is_some() {
+            if self.replay.is_some()
+                || continuous
+                || self.expanding_since.is_some()
+                || self.fade.is_some()
+            {
                 until(self.next_frame);
             }
             if let Some(at) = self.animation.deadline(self.next_frame, partial) {
@@ -1746,7 +2058,8 @@ impl<S: Surfaces> Hud<S> {
         let live = self.live && !self.retired;
         let pending = live && self.shared.feedback.lock().unwrap().has_pending();
         let trail = live && self.shared.trail.lock().unwrap().has_samples();
-        let expanding = self.expanding_since.is_some() && now >= self.next_frame;
+        let expanding = (self.expanding_since.is_some() || self.fade.is_some())
+            && now >= self.next_frame;
         let tick = expanding
             || (now >= self.next_frame
                 && (self.replay.is_some()
@@ -1795,6 +2108,20 @@ impl<S: Surfaces> Hud<S> {
         }
         Ok(())
     }
+}
+
+/// Premultiplied linear interpolation between two equal-sized frames.
+fn blend(from: &Pixmap, to: &Pixmap, t: f32) -> Pixmap {
+    let mut out = to.clone();
+    let t = (t.clamp(0., 1.) * 256.) as u32;
+    for (o, (a, b)) in out
+        .data_mut()
+        .iter_mut()
+        .zip(from.data().iter().zip(to.data()))
+    {
+        *o = ((u32::from(*a) * (256 - t) + u32::from(*b) * t) >> 8) as u8;
+    }
+    out
 }
 
 #[derive(Clone)]
