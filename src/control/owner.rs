@@ -340,7 +340,10 @@ impl Owner {
                 },
                 Some(event) = hud.next() => match event {
                     Ok(event) => self.overlay_event(event, &mut inputs).await,
-                    Err(_) => { let _ = self.interrupt(Terminated).await; }
+                    Err(_) => {
+                        tracing::info!("Session stopped: the overlay connection failed");
+                        let _ = self.interrupt(Terminated).await;
+                    }
                 },
                 control = controls.recv() => match control {
                     Some(control) => self.control(control, &mut inputs).await,
@@ -501,6 +504,7 @@ impl Owner {
                 _ = tokio::time::sleep(Duration::from_millis(50)), if draining_audio => {}
             }
         }
+        tracing::info!("Session stopped: the control channel closed");
         let _ = self.interrupt(Terminated).await;
     }
 
@@ -543,6 +547,7 @@ impl Owner {
                 let _ = reply.send(Ok(self.events.subscribe()));
             }
             Control::Stop(reply) => {
+                tracing::info!("Session stopped by a stop request (CLI, MCP or API)");
                 let _ = reply.send(self.interrupt(Terminated).await);
             }
             Control::BeginEdit(reply) => {
@@ -573,6 +578,7 @@ impl Owner {
                 let result = if self.status.state == Terminated {
                     Err(ControlError::Blocked(Terminated))
                 } else {
+                    tracing::info!("Session paused by a pause request (CLI, MCP or API)");
                     self.interrupt(Paused).await
                 };
                 let _ = reply.send(result);
@@ -629,6 +635,7 @@ impl Owner {
     ) {
         match event {
             OverlayEvent::StopClicked => {
+                tracing::info!("Session stopped from the overlay's stop button");
                 let _ = self.interrupt(Terminated).await;
             }
             OverlayEvent::BeginEdit => {
@@ -801,6 +808,7 @@ impl Owner {
             }
             Pause => {
                 if self.status.state != Terminated {
+                    tracing::info!("Session paused from the quick panel or tray");
                     let _ = self.interrupt(Paused).await;
                 }
             }
@@ -809,6 +817,7 @@ impl Owner {
                 let _ = self.resume().await;
             }
             Stop | Quit => {
+                tracing::info!(?action, "Session stopped from the quick panel or tray");
                 let _ = self.interrupt(Terminated).await;
             }
             ToggleMute => {

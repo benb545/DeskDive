@@ -1544,6 +1544,7 @@ impl Owner {
     pub(super) async fn speech_event(&mut self, input: VoiceInput) {
         let event = match input {
             VoiceInput::Raw(Some(Ok(SpeechEvent::EmergencyStop))) => {
+                tracing::info!(state = ?self.status.state, "Session stopped by three claps");
                 let _ = self.interrupt(Terminated).await;
                 return;
             }
@@ -1603,10 +1604,12 @@ impl Owner {
                     | "стоп"
                     | "остановись"
                     | "экстренная остановка" => {
+                        tracing::info!(heard = %text.trim(), "Session stopped by a spoken stop");
                         let _ = self.interrupt(Terminated).await;
                         return;
                     }
                     "cancel" | "取消" | "отмена" | "отмени" | "отменить" => {
+                        tracing::info!(heard = %text.trim(), "Session paused by a spoken cancel");
                         let _ = self.interrupt(Paused).await;
                         return;
                     }
@@ -1656,6 +1659,9 @@ impl Owner {
                     armed,
                     "Voice transcript"
                 );
+                if wake.is_none() && !armed && self.config.wake_enabled && !text.trim().is_empty() {
+                    tracing::info!(heard = %text.trim(), "Transcript ignored: it does not start with a wake word");
+                }
                 let (check_text, command) = match wake {
                     Some(rest) if self.config.wake_enabled && rest.trim().is_empty() => {
                         // "Claude." alone: the command follows in the next utterance.
