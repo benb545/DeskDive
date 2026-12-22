@@ -218,6 +218,32 @@ pub struct ControlSettings {
     /// Fork: start work on a spoken command before the utterance has ended.
     #[serde(default, skip_serializing_if = "EarlyStartSettings::is_off")]
     pub early_start: EarlyStartSettings,
+    /// Fork: what moving the mouse does to a running command.
+    #[serde(default, skip_serializing_if = "PointerTakeover::is_any")]
+    pub pointer_takeover: PointerTakeover,
+}
+
+/// Fork: `[control] pointer_takeover`, what physical pointer motion does
+/// while a command runs. A click, a key, a scroll and Escape pause it in
+/// every mode.
+///
+/// `any` (the default) pauses at any motion past the 6 px deadband.
+/// `deliberate` pauses only when the pointer travels 150 px or more within
+/// half a second, so a hand settling on the mouse or a bump does not count.
+/// `never` lets the pointer move freely.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PointerTakeover {
+    #[default]
+    Any,
+    Deliberate,
+    Never,
+}
+
+impl PointerTakeover {
+    pub fn is_any(&self) -> bool {
+        *self == Self::Any
+    }
 }
 
 /// Fork: `[control.early_start]`. Off by default.
@@ -232,6 +258,10 @@ pub struct ControlSettings {
 #[serde(default, deny_unknown_fields)]
 pub struct EarlyStartSettings {
     pub mode: EarlyStartMode,
+    /// While the user speaks, transcribe the utterance so far every this
+    /// many milliseconds, one request at a time. 0 (the default)
+    /// transcribes only at pauses. Needs `speech_sensitivity = "neural"`.
+    pub interim_ms: u64,
 }
 
 impl EarlyStartSettings {
@@ -293,6 +323,7 @@ impl Default for ControlSettings {
             speech_eot: None,
             speech_sensitivity: SpeechSensitivity::Standard,
             early_start: EarlyStartSettings::default(),
+            pointer_takeover: PointerTakeover::Any,
         }
     }
 }
@@ -818,6 +849,15 @@ impl AppConfig {
             || self.control.min_speech_ms == 0
         {
             return Err(invalid("Invalid wake words or speech timing"));
+        }
+        let interim = self.control.early_start.interim_ms;
+        if interim != 0
+            && (!(200..=10_000).contains(&interim)
+                || self.control.speech_sensitivity != SpeechSensitivity::Neural)
+        {
+            return Err(invalid(
+                "early_start.interim_ms must be 0 or 200-10000 and needs speech_sensitivity = \"neural\"",
+            ));
         }
         if self.recording.max_disk_mb == Some(0)
             || self.recording.output_dir.as_deref().is_some_and(|dir| {

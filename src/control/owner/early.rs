@@ -1,11 +1,31 @@
 //! Fork: `[control.early_start]`, work started before the user has finished
 //! speaking. `prepare` takes the screenshot and starts the brain's process
 //! at the first addressed interim transcript; neither is visible.
+//! `speculate` also starts the brain's turn on the interim words. Nothing it
+//! asks for reaches the desktop or the HUD until the final transcript: then
+//! each held call runs if it still fits the final words or is answered as not
+//! run, and the final words are steered into the turn when they differ.
 use futures::{FutureExt, future::Shared};
 
-use super::timeline::Timelines;
+use super::dialogue::BrainStep;
+use super::timeline::{Speculation as Verdict, Timelines};
 use super::*;
 use crate::config::EarlyStartMode;
+use crate::models::speech::{agreed_words, leading_words};
+
+/// A speculative turn the final transcript has not resolved by then is dropped.
+const SPECULATION_LIMIT: Duration = Duration::from_secs(20);
+/// More abandoned speculative turns than this in `ABANDON_WINDOW` pause
+/// speculation until older ones age out.
+const MAX_ABANDONS: usize = 3;
+const ABANDON_WINDOW: Duration = Duration::from_secs(10 * 60);
+/// Speculation needs this many words of command after the wake word.
+const MIN_WORDS: usize = 2;
+/// Answer to a held call that no longer fits the final words.
+const NOT_RUN_HELD: &str = "Not run: you planned this before the user finished speaking, and their final words changed the request. Do it again if it is still needed.";
+
+/// Logs of speculative turns, with the utterance and its milliseconds.
+const LOG: &str = "deskdive::early";
 
 /// A prefetched screenshot older than this is taken again at the command.
 const PREFETCH_FRESH: Duration = Duration::from_secs(2);
@@ -39,6 +59,72 @@ pub(super) struct Early {
     acted: u64,
     /// The utterance whose wake word already started the brain's process.
     warmed: Option<u64>,
+    /// The open speculative turn.
+    speculation: Option<Speculation>,
+    /// The utterance that already started one; one per utterance.
+    speculated: Option<u64>,
+    /// The command words of the utterance's previous interim transcript.
+    previous: Option<(Option<u64>, String)>,
+    abandons: VecDeque<Instant>,
+}
+
+/// A turn started on interim words, before the final transcript.
+struct Speculation {
+    utterance: Option<u64>,
+    /// The words it started on: the leading words two interims agreed on.
+    words: String,
+    /// Calls and updates the turn asked for, in order, none run yet.
+    held: Vec<(Envelope, Update, ProposalOrigin)>,
+    /// Text and speech of the turn, shown only if the final words match.
+    text: Vec<String>,
+    audio: Vec<(u64, Pcm)>,
+    started: Instant,
+}
+
+/// How the final words relate to the ones the speculative turn started on.
+fn verdict(started: &str, final_words: &str) -> Verdict {
+    let (count, total) = (agreed_words(started, started), agreed_words(final_words, final_words));
+    match agreed_words(started, final_words) {
+        agreed if agreed == count && total == count => Verdict::Confirmed,
+        agreed if agreed == count => Verdict::Extended,
+        _ => Verdict::Superseded,
+    }
+}
+
+/// Whether a call held for the final words runs once they are known.
+fn releases(update: &Update, verdict: Verdict) -> bool {
+    match verdict {
+        Verdict::Confirmed => true,
+        // More words followed. Opening or focusing an app the shared words
+        // named still fits; so does looking or drawing. Typing, clicking,
+        // keys and stopping were planned on half a request.
+        Verdict::Extended => match update {
+            Update::SemanticAction { intent, .. } => {
+                matches!(intent.as_str(), "launch_app" | "focus_window")
+            }
+            Update::Ready(Action::Stop) => false,
+            other => !gate::acts_on_desktop(other),
+        },
+        Verdict::Superseded | Verdict::Abandoned => {
+            matches!(update, Update::Ready(Action::Inspect { .. } | Action::Wait(_)))
+        }
+    }
+}
+
+fn interim_prompt(words: &str) -> String {
+    format!(
+        "(interim) The user is still speaking; their words so far: \"{words}\". Start on it now. \
+         Your desktop actions wait until the user has finished; then each one runs if it still fits \
+         their request, or comes back as not run. If their final words differ, they come in a message \
+         that starts with \"(final)\"; follow that over these words."
+    )
+}
+
+fn final_prompt(words: &str) -> String {
+    format!(
+        "(final) The user finished speaking. Their full request: \"{words}\". Follow it over the \
+         words so far; actions of yours that no longer fit came back as not run."
+    )
 }
 
 impl Owner {
@@ -109,6 +195,241 @@ impl Owner {
     pub(super) fn early_acted(&mut self) {
         self.early.acted += 1;
         self.early.prefetch = None;
+    }
+
+    /// A speculative turn is open and the final transcript has not come.
+    pub(super) fn early_speculating(&self) -> bool {
+        self.early.speculation.is_some()
+    }
+
+    /// An addressed interim transcript with these command words, which are
+    /// neither local nor instant commands: start the brain's turn on it
+    /// when everything allows.
+    pub(super) fn early_speculate(&mut self, command: &str) {
+        let utterance = self.early.timeline.utterance();
+        let previous = match self.early.previous.replace((utterance, command.to_owned())) {
+            Some((at, words)) if at == utterance => Some(words),
+            _ => None,
+        };
+        if self.early_mode() < EarlyStartMode::Speculate
+            || self.early.speculation.is_some()
+            || self.early.speculated == utterance
+            || !self.models.brain.supports_steer()
+            || !self.early_allowed()
+        {
+            return;
+        }
+        // With interims while speaking, start on the words two in a row agree
+        // on; the last words of one are often cut mid-word. Without, an
+        // interim comes only at a pause and is taken whole.
+        let words = if self.config.interim_ms > 0 {
+            let agreed = previous.as_deref().map_or(0, |p| agreed_words(p, command));
+            leading_words(command, agreed)
+        } else {
+            command.trim()
+        };
+        if agreed_words(words, words) < MIN_WORDS {
+            return;
+        }
+        let now = Instant::now();
+        while self.early.abandons.front().is_some_and(|at| now.duration_since(*at) > ABANDON_WINDOW) {
+            self.early.abandons.pop_front();
+        }
+        if self.early.abandons.len() >= MAX_ABANDONS {
+            return;
+        }
+        // Only with the screen already taken: the turn starts with it or not now.
+        let generation = self.status.generation_id;
+        let Some(frame) = self.early.prefetch.as_ref().and_then(|p| {
+            (p.generation == generation && p.acted == self.early.acted && p.started.elapsed() < PREFETCH_FRESH)
+                .then(|| p.frame.clone().now_or_never())
+                .flatten()
+                .flatten()
+        }) else {
+            return;
+        };
+        let words = words.to_owned();
+        tracing::info!(
+            target: LOG,
+            utt = utterance.unwrap_or_default(),
+            t = self.early.timeline.elapsed_ms() as u64,
+            words = %words,
+            "Early start: Claude begins on the interim words"
+        );
+        self.early.speculated = utterance;
+        self.early.timeline.speculating();
+        self.status.observation_id = Some(frame.observation_id);
+        self.last = Some(frame);
+        self.capture_request = self.config.capture.clone();
+        self.early.speculation = Some(Speculation {
+            utterance,
+            words: words.clone(),
+            held: Vec::new(),
+            text: Vec::new(),
+            audio: Vec::new(),
+            started: now,
+        });
+        self.start_turn(BrainInput::Text(interim_prompt(&words)));
+        if let Some(brain) = &mut self.dialogue {
+            brain.deadline = Some(Instant::now() + SPECULATION_LIMIT);
+        }
+    }
+
+    /// What the speculative turn sends is held, buffered or ends it; None
+    /// when nothing more is to be done with the event.
+    pub(super) fn early_hold(&mut self, event: BrainEvent, origin: &ProposalOrigin) -> Option<BrainEvent> {
+        let Some(speculation) = &mut self.early.speculation else {
+            return Some(event);
+        };
+        match event {
+            BrainEvent::Update { envelope, update } => {
+                if matches!(update, Update::Cancelled(_)) {
+                    speculation.held.retain(|(held, ..)| held.command_id != envelope.command_id);
+                } else {
+                    tracing::info!(
+                        target: LOG,
+                        utt = speculation.utterance.unwrap_or_default(),
+                        t = self.early.timeline.elapsed_ms() as u64,
+                        command_id = %envelope.command_id,
+                        "Early start: held until the user finishes"
+                    );
+                    speculation.held.push((envelope, update, origin.clone()));
+                    self.early.timeline.tool_call();
+                    self.early.timeline.held();
+                }
+                None
+            }
+            BrainEvent::ToolWithdrawn { command_id, .. } => {
+                speculation.held.retain(|(held, ..)| held.command_id != command_id);
+                None
+            }
+            BrainEvent::TextDelta(text) => {
+                speculation.text.push(text);
+                None
+            }
+            BrainEvent::Audio(pcm) => {
+                speculation.audio.push((origin.turn_id, pcm));
+                None
+            }
+            BrainEvent::Compaction(_) | BrainEvent::Interrupted => {
+                self.early_abandon("the conversation was compacted or stopped");
+                None
+            }
+            other => Some(other),
+        }
+    }
+
+    /// The speculative turn ends unseen: its stream is dropped, which stops
+    /// the turn and keeps the conversation.
+    pub(super) fn early_abandon(&mut self, why: &str) {
+        let Some(speculation) = self.early.speculation.take() else {
+            return;
+        };
+        tracing::info!(
+            target: LOG,
+            utt = speculation.utterance.unwrap_or_default(),
+            t = self.early.timeline.elapsed_ms() as u64,
+            held = speculation.held.len(),
+            ran_ms = speculation.started.elapsed().as_millis() as u64,
+            why,
+            "Early start abandoned; nothing it asked for ran"
+        );
+        self.early.timeline.resolved(Verdict::Abandoned);
+        self.early.abandons.push_back(Instant::now());
+        self.dialogue = None;
+    }
+
+    /// The final transcript was accepted as a command while a speculative
+    /// turn is open: it becomes the command. False when this command should
+    /// run as usual instead (the speculation is then abandoned).
+    pub(super) async fn early_commit(&mut self, text: &str) -> bool {
+        let Some(speculation) = &self.early.speculation else {
+            return false;
+        };
+        let verdict = verdict(&speculation.words, text);
+        let words = speculation.words.clone();
+        let connected = self.dialogue.as_ref().is_some_and(|brain| brain.live());
+        if !connected || self.acquire_voice_grant().is_err() {
+            self.early_abandon("the turn or the voice grant was lost");
+            return false;
+        }
+        let speculation = self.early.speculation.take().unwrap();
+        self.early.timeline.command_started();
+        self.early.timeline.resolved(verdict);
+        self.begin_turn();
+        self.command_acted = false;
+        self.command_origin = Some(CommandOrigin::CommittedSpeech);
+        self.status.state = Running;
+        self.hud_command = Some(Arc::from(text));
+        let finished = self.dialogue.as_ref().is_some_and(|brain| brain.finished());
+        let (mut released, mut refused) = (0, 0);
+        if finished && verdict != Verdict::Confirmed {
+            // It already answered other words. The final ones run as a turn of
+            // their own in the same conversation.
+            self.dialogue = None;
+            self.prepare_brain(BrainInput::Text(final_prompt(text)), None);
+        } else {
+            let revision = self.status.scene_revision;
+            let timeout = self.brain_timeout;
+            let brain = self.dialogue.as_mut().unwrap();
+            brain.deadline = Some(Instant::now() + timeout);
+            if verdict != Verdict::Confirmed {
+                // Read with the first of the answers below.
+                brain.enqueue(BrainInput::Steer(final_prompt(text)), None, revision);
+            }
+            let mut run = Vec::new();
+            let mut refusals = Vec::new();
+            for (envelope, update, origin) in speculation.held {
+                if releases(&update, verdict) {
+                    run.push(BrainStep::Event(BrainEvent::Update { envelope, update }, origin));
+                } else if !matches!(update, Update::Begin(_) | Update::Delta(_)) {
+                    refusals.push(envelope.command_id);
+                }
+            }
+            (released, refused) = (run.len(), refusals.len());
+            for command_id in refusals {
+                let result = self.nack(NOT_RUN_HELD);
+                self.dialogue
+                    .as_mut()
+                    .unwrap()
+                    .enqueue(BrainInput::ToolResult { command_id, result }, None, revision);
+            }
+            self.dialogue.as_mut().unwrap().release(run);
+            if verdict == Verdict::Confirmed {
+                for text in speculation.text {
+                    let _ = self.events.send(SessionEvent::Text(text));
+                }
+                self.audio_queue.extend(speculation.audio);
+                self.start_playback();
+            }
+        }
+        tracing::info!(
+            target: LOG,
+            utt = speculation.utterance.unwrap_or_default(),
+            t = self.early.timeline.elapsed_ms() as u64,
+            verdict = ?verdict,
+            started_on = %words,
+            final_words = %text.trim(),
+            released,
+            not_run = refused,
+            head_start_ms = speculation.started.elapsed().as_millis() as u64,
+            "Early start resolved by the final words"
+        );
+        if let Err(error) = self.present().await {
+            self.report_error(error);
+        }
+        self.feedback().send(HudCueKind::Phase(HudPhase::Thinking));
+        true
+    }
+
+    /// The turn ended or was replaced: a speculative turn still open is abandoned.
+    pub(super) fn early_clear(&mut self) {
+        if self.early.speculation.is_some() {
+            self.early.speculation.take();
+            self.early.timeline.resolved(Verdict::Abandoned);
+            self.early.abandons.push_back(Instant::now());
+            tracing::info!(target: LOG, "Early start abandoned with the turn");
+        }
     }
 
     /// The prefetched screenshot, while it still shows the screen as it is.

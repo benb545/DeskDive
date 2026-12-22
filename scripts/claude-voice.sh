@@ -73,7 +73,7 @@ case "${1:-start}" in
       # Each transcript and whether it carried the wake word goes to the daemon
       # log (~/.config/deskdive/run/daemon.log), with every speech segment, every
       # dropped transcript and the cause of every stop. Override with DESKDIVE_LOG.
-      RUST_LOG="${DESKDIVE_LOG:-warn,deskdive::control::owner=info,deskdive::control::owner::dialogue=debug,deskdive::models::brain::claude_agent=info,deskdive::desktop::macos::monitor=info,deskdive::models::speech=info}" \
+      RUST_LOG="${DESKDIVE_LOG:-warn,deskdive::control::owner=info,deskdive::control::owner::dialogue=debug,deskdive::early=info,deskdive::models::brain::claude_agent=info,deskdive::desktop::macos::monitor=info,deskdive::models::speech=info}" \
         DESKDIVE_CLAUDE_COMPACT_WINDOW="${DESKDIVE_CLAUDE_COMPACT_WINDOW:-200000}" \
         "$deskdive" daemon start
     fi

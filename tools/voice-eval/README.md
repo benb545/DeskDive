@@ -29,7 +29,7 @@ Everything goes to `target/voice-eval/` (`--out` changes it).
 | Command | What it does |
 |---|---|
 | `ve corpus` | Synthesizes `corpus.toml` (cached in `tts/`) and builds 54 scenes, 609 s in all: 25 commands plus a scene of noises and one of triple claps, each at `quiet` (speech 350-650 RMS while talking over a 160-200 floor, the levels measured at input volume 27) and `loud` (3x, about input volume 85). Commands have mid-sentence pauses of 0.4-1.2 s. The noises are coughs, a throat clear, desk taps, claps, typing, a breath and seven macOS alert sounds. |
-| `ve gate --mode neural --silence 1000 --early 300 --server http://127.0.0.1:8181/v1 --prompt "…" --label NAME` | Plays every scene through `speech::open_controlled` with the user's wake words, at `--speed` (1 = real time; 3 is fine for detection, but interim transcripts then arrive too late to steer the pause). `--language` and `--prompt` are added to each upload by a recording proxy. Writes `reports/NAME.md` (per scene) and `.json`. |
+| `ve gate --mode neural --silence 1000 --early 300 --server http://127.0.0.1:8181/v1 --prompt "…" --label NAME` | Plays every scene through `speech::open_controlled` with the user's wake words, at `--speed` (1 = real time; 3 is fine for detection, but interim transcripts then arrive too late to steer the pause). `--language` and `--prompt` are added to each upload by a recording proxy. `--interim N` sets `[control.early_start] interim_ms` and adds an early-start line to the summary (when interims, the first addressed one and two agreeing ones arrived, prefix stability, recognizer load, and how long the final waited). Writes `reports/NAME.md` (per scene) and `.json`. |
 | `ve rescore NAME` | Scores a saved `gate` run again after changing the scoring or the wake matcher. |
 | `ve asr --server … --name NAME --language he --prompt "…" [--condition loud]` | Transcribes each command cut exactly (±300 ms) and each noise alone, which isolates the recognizer from the detector. Prints per-language tables and the median request time. |
 | `ve interim --server … --prompt "…"` | Interim transcripts: request time for 2, 4 and 8 s of speech (5 runs each), and how many words of one interim transcript survive in the next, for every pause of 300 ms or more. |
@@ -125,6 +125,33 @@ earlier words), 38% of the earlier words came back as an unchanged prefix,
 64% came back in order, and 3 pairs kept the whole earlier transcript. Most
 changes are the first word (the wake word heard as "Callode", "そう") and
 Hebrew spellings ("תפתוב" → "תכתוב").
+
+### Early start (`gate --speed 1 --interim N`, neural, silence 1000, early 300)
+
+The same 42 commands in real time with `[control.early_start] interim_ms` at
+0, 500 and 700, after `8e313b6` stopped taking interims once the voice has
+faded. One run each, on a loaded machine (load average 11 to 15), so the
+timings are noisy; the counts are not. Times are from the end of speech,
+medians.
+
+| | 0 | 500 | 700 |
+|---|---|---|---|
+| first interim | +1215 ms (42) | -2237 ms (42) | -2366 ms (41) |
+| first addressed interim (`prepare`) | +1271 ms (28) | -2138 ms (32) | -2047 ms (33) |
+| two command words agreed twice (`speculate` starts) | +1215 ms (5) | +179 ms (24) | +597 ms (23) |
+| final transcript | +1381 ms | +1378 ms | +1397 ms |
+| final minus speculation start | +66 ms | +1217 ms | +995 ms |
+| command words kept by the next interim | 52% | 57% | 58% |
+| agreed words the final kept | 100% | 89% | 88% |
+| requests per command | 1.4 | 6.2 | 4.9 |
+| recognizer busy while speaking | 7% | 72% | 60% |
+| commands whose final waited behind an interim | 0 | 12, worst 233 ms | 4, worst 1607 ms |
+
+Missed, clipped, cut, wake hits, executed ok and WER were identical in all
+three. Before `8e313b6`, interims taken in the detector's tail after the last
+word made the final wait in 36 of 42 commands at 700 (median 456 ms, worst
+1.9 s) and in all 42 at 500, and the median final moved from +1376 ms to
++2196 ms and +1648 ms.
 
 ## Limits
 

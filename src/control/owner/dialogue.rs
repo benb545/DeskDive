@@ -9,6 +9,7 @@ use tokio::sync::Notify;
 
 use super::*;
 use crate::frame::TransmittedObservations;
+use crate::overlay::CaptionAddress;
 use crate::models::{
     AddressabilityVerdict, OutputId, PlaybackKey, SPEECH_STOP, TurnAuthority,
     brain::{PromptEpoch, history::SessionMemory},
@@ -440,7 +441,24 @@ impl Dialogue {
         !self.eof && !self.input.is_closed()
     }
 
-    fn enqueue(&mut self, input: BrainInput, latest: Option<&Observation>, revision: u64) {
+    /// Fork: the stream still runs its turn (early start).
+    pub(super) fn live(&self) -> bool {
+        self.connected() && !self.dormant
+    }
+
+    /// Fork: the brain ended the turn and the owner has not finished it yet.
+    pub(super) fn finished(&self) -> bool {
+        self.finishing > 0
+    }
+
+    /// Fork: held steps of a speculative turn, run first and in their order.
+    pub(super) fn release(&mut self, steps: Vec<BrainStep>) {
+        for step in steps.into_iter().rev() {
+            self.deferred.push_front(step);
+        }
+    }
+
+    pub(super) fn enqueue(&mut self, input: BrainInput, latest: Option<&Observation>, revision: u64) {
         self.pending_feedback.push_back(input);
         if let Some(observation) = latest {
             self.frames.offer(observation, revision);
@@ -552,6 +570,16 @@ impl<'a> RememberIntent<'a> {
 
 fn addressed<'a>(config: &ControlConfig, text: &'a str) -> Option<&'a str> {
     crate::control::wake::addressed(config, text)
+}
+
+/// Fork: a spoken stop or cancel, which never starts or steers a turn.
+fn stop_word(command: &str) -> bool {
+    let word = command.trim().trim_end_matches(['.', '!', '。', '！']).to_lowercase();
+    matches!(
+        word.as_str(),
+        "stop" | "emergency stop" | "停止" | "停" | "стоп" | "остановись" | "экстренная остановка"
+            | "cancel" | "取消" | "отмена" | "отмени" | "отменить"
+    )
 }
 
 #[cfg(test)]
@@ -799,7 +827,7 @@ impl Owner {
             && self.job.is_none()
             && self.dialogue.as_ref().is_some_and(|brain| brain.dormant)
         {
-            self.partial(String::new());
+            self.partial_over();
             self.repeats.reset();
             self.progress = gate::ProgressGuard::default();
             self.status.state = Running;
@@ -1153,6 +1181,11 @@ impl Owner {
     }
 
     pub(super) async fn brain_event(&mut self, step: Result<BrainStep, String>) {
+        if self.early_speculating() && !matches!(step, Ok(BrainStep::Event(..))) {
+            // Fork: a speculative turn that fails or is cancelled ends unseen.
+            self.early_abandon("the turn failed or was cancelled");
+            return;
+        }
         let (event, origin) = match step {
             Ok(BrainStep::Cancelled) => {
                 self.record_outcome(CommandOutcome::Cancelled);
@@ -1168,7 +1201,7 @@ impl Owner {
                 return;
             }
             Ok(BrainStep::Event(event, origin)) => (event, origin),
-            Ok(BrainStep::Reject(envelope, origin)) => {
+            Ok(BrainStep::Reject(envelope, origin)) if !self.early_speculating() => {
                 self.respond(
                     Destination {
                         tool: Some(envelope.command_id),
@@ -1178,10 +1211,14 @@ impl Owner {
                 );
                 return;
             }
+            Ok(BrainStep::Reject(..)) => return,
             Err(error) => {
                 self.brain_error(error).await;
                 return;
             }
+        };
+        let Some(event) = self.early_hold(event, &origin) else {
+            return;
         };
         if matches!(event, BrainEvent::Update { ref update, .. }
             if !matches!(update, Update::Cancelled(_) | Update::Ready(Action::Stop)))
@@ -1435,6 +1472,10 @@ impl Owner {
     }
 
     pub(super) async fn finish_if_idle(&mut self) -> bool {
+        // Fork: a speculative turn waits for the final transcript.
+        if self.early_speculating() {
+            return false;
+        }
         if let Some(brain) = &self.dialogue
             && !brain.dormant
         {
@@ -1547,12 +1588,13 @@ impl Owner {
         }
     }
 
-    pub(super) fn partial(&mut self, text: String) {
-        if self.status.state != Listening || (text.is_empty() && !self.has_partial) {
-            return;
-        }
-        self.has_partial = !text.is_empty();
-        self.feedback().send(HudCueKind::Partial(text));
+    /// The utterance heard live is over or no longer the user's: epoch
+    /// rotation may go ahead. Fork: nothing is sent. Speech is shown as
+    /// captions, which the overlay ends on their final transcript,
+    /// `CaptionCleared`, a new generation or an interrupt; an empty
+    /// `Partial` would end one that is still valid.
+    pub(super) fn partial_over(&mut self) {
+        self.has_partial = false;
     }
 
     fn check_address(&mut self, check_text: String, command_text: String) {
@@ -1605,8 +1647,26 @@ impl Owner {
                     || self.status.state == Reviewing
                     || (self.voice_grant.is_none() && self.authority.current_owner().is_some())
                 {
+                    self.early_abandon("the final words are not a command");
                     self.early.timeline.dropped();
+                    self.caption_rejected();
                     return;
+                }
+                self.caption.deciding = false;
+                if self.early_speculating() {
+                    let usual = self.status.state == Running
+                        || self.job.is_some()
+                        || stop_word(&text)
+                        || (self.desktop.capabilities().capture && instant::parse(&text).is_some());
+                    if !usual && self.early_commit(&text).await {
+                        self.speech
+                            .as_mut()
+                            .unwrap()
+                            .recent
+                            .append(format!("user: {text}"));
+                        return;
+                    }
+                    self.early_abandon("the final words run as a command of their own");
                 }
                 self.speech
                     .as_mut()
@@ -1678,21 +1738,38 @@ impl Owner {
                     return;
                 }
                 let wake = addressed(&self.config, &text);
-                let heard = !text.trim().is_empty() && (wake.is_some() || mic.armed());
+                let armed = mic.armed();
+                let heard = !text.trim().is_empty() && (wake.is_some() || armed);
                 let command = match wake {
                     Some(command) => command,
                     None if mic.armed() => text.trim(),
                     None => "",
                 }
                 .to_owned();
-                self.partial(command);
                 if !text.trim().is_empty() {
                     self.early_interim(heard);
                 }
+                if heard
+                    && RememberIntent::parse(&command).is_none()
+                    && dictation(&command).is_none()
+                    && !super::compaction::compact_request(&command)
+                    && !stop_word(&command)
+                    && instant::parse(&command).is_none()
+                {
+                    self.early_speculate(&command);
+                }
+                let address = if wake.is_some() {
+                    CaptionAddress::Addressed
+                } else if armed {
+                    CaptionAddress::Armed
+                } else {
+                    CaptionAddress::Unaddressed
+                };
+                self.caption_interim(&text, address);
                 return;
             }
             Some(Ok(SpeechEvent::Final(text))) => {
-                self.partial(String::new());
+                self.partial_over();
                 let mic = self.speech.as_mut().unwrap();
                 if mic
                     .started_in
@@ -1700,6 +1777,7 @@ impl Owner {
                     .is_some_and(|generation| generation != self.status.generation_id)
                 {
                     mic.check = None;
+                    self.caption_forget();
                     return;
                 }
                 let voice_end = mic.clock.marks().voice_end;
@@ -1719,8 +1797,17 @@ impl Owner {
                 if wake.is_none() && !armed && self.config.wake_enabled && !text.trim().is_empty() {
                     tracing::info!(heard = %text.trim(), "Transcript ignored: it does not start with a wake word");
                 }
+                let lone_wake = self.config.wake_enabled && wake.is_some_and(|rest| rest.trim().is_empty());
+                let address = match wake {
+                    Some(_) if lone_wake => CaptionAddress::Armed,
+                    Some(_) => CaptionAddress::Addressed,
+                    None if armed => CaptionAddress::Addressed,
+                    None => CaptionAddress::Unaddressed,
+                };
+                let captioned = self.caption_final(&text, address);
+                let mic = self.speech.as_mut().unwrap();
                 let (check_text, command) = match wake {
-                    Some(rest) if self.config.wake_enabled && rest.trim().is_empty() => {
+                    Some(_) if lone_wake => {
                         // "Claude." alone: the command follows in the next utterance.
                         mic.armed_until = Some(Instant::now() + WAKE_ARM);
                         return;
@@ -1734,6 +1821,7 @@ impl Owner {
                     }
                     None => (text.clone(), String::new()),
                 };
+                let mut command = command;
                 if matches!(self.status.state, Paused | Terminated) {
                     // Only an addressed command wakes a paused session.
                     if command.trim().is_empty()
@@ -1742,6 +1830,8 @@ impl Owner {
                     {
                         return;
                     }
+                    // Fork: "continue" carries on what physical input paused.
+                    command = self.continuation(command);
                 }
                 if RememberIntent::parse(&command).is_some() || dictation(&command).is_some() {
                     self.speech.as_mut().unwrap().check = None;
@@ -1749,15 +1839,20 @@ impl Owner {
                     self.command(CommandOrigin::CommittedSpeech, command, None)
                         .await;
                 } else {
+                    // The caption clears if the decider turns the words down.
+                    self.caption.deciding = captioned && !command.trim().is_empty();
                     self.check_address(check_text, command);
                 }
                 return;
             }
             Some(Ok(SpeechEvent::SpeechEnded)) => {
+                // Fork: the utterance ended without a command for the interim words.
+                self.early_abandon("the utterance ended without a command");
                 let mic = self.speech.as_mut().unwrap();
                 mic.started_in = None;
                 mic.check = None;
-                self.partial(String::new());
+                self.partial_over();
+                self.caption_ended();
                 // Whatever this utterance led to has started by now.
                 self.early.timeline.dropped();
                 return;
@@ -1804,7 +1899,7 @@ impl Owner {
                 if self.voice_grant.is_none() && self.authority.current_owner().is_some() {
                     return;
                 }
-                self.partial(String::new());
+                self.partial_over();
                 if self.job.is_some() || self.dialogue.as_ref().is_some_and(|brain| !brain.dormant)
                 {
                     let microphone = self.speech.take();
@@ -1820,7 +1915,8 @@ impl Owner {
                 BrainInput::Audio(onset)
             }
             Some(Ok(SpeechEvent::SpeechStarted)) => {
-                self.partial(String::new());
+                self.partial_over();
+                self.caption_started();
                 self.speech.as_mut().unwrap().check = None;
                 if self.status.state == Running && !self.config.wake_enabled {
                     self.interrupt_speech().await;
@@ -1833,13 +1929,15 @@ impl Owner {
                 return;
             }
             Some(Err(ModelError::DeadlineExceeded)) => {
-                self.partial(String::new());
+                self.partial_over();
+                self.caption_ended();
                 self.speech = None;
                 self.listen();
                 return;
             }
             None | Some(Err(_)) => {
-                self.partial(String::new());
+                self.partial_over();
+                self.caption_ended();
                 if let Some(Err(error)) = event {
                     tracing::warn!("Voice input stopped. {error}");
                 }

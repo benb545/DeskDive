@@ -67,6 +67,8 @@ pub struct Harness {
     pub brain_inputs: Arc<Mutex<Vec<BrainInput>>>,
     /// Fork: Brain::prewarm calls (early start).
     pub prewarms: AtomicU64,
+    /// Fork: the brain takes words in the middle of a turn (early start).
+    pub steer: AtomicBool,
     pub goals: Mutex<Vec<MotorGoal>>,
     pub motor_events: Mutex<Option<Vec<MotorEvent>>>,
     pub checks: Mutex<Vec<Check>>,
@@ -405,7 +407,10 @@ impl Brain for Harness {
         })
     }
 
-    fn compact<'a>(&'a self, _session_id: &'a str) -> BoxFuture<'a, Result<Compaction, ModelError>> {
+    fn compact<'a>(
+        &'a self,
+        _session_id: &'a str,
+    ) -> BoxFuture<'a, Result<Compaction, ModelError>> {
         let (tx, rx) = futures::channel::oneshot::channel();
         self.compactions.lock().unwrap().push(tx);
         Box::pin(async move { rx.await.unwrap_or(Err(ModelError::Cancelled)) })
@@ -414,6 +419,10 @@ impl Brain for Harness {
     fn prewarm(&self, _ctx: Ctx) -> BoxFuture<'static, ()> {
         self.prewarms.fetch_add(1, Ordering::Relaxed);
         Box::pin(async {})
+    }
+
+    fn supports_steer(&self) -> bool {
+        self.steer.load(Ordering::Relaxed)
     }
 
     fn open(&self, ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
@@ -511,19 +520,32 @@ pub fn query_click(label: &str) -> Update {
     })
 }
 
+pub type Heard = Arc<Mutex<UnboundedReceiver<Result<SpeechEvent, ModelError>>>>;
+
 #[derive(Default)]
 pub struct Recorder {
     pub io: Arc<Harness>,
     pub shown: Mutex<Vec<(Scene, HudContext)>>,
     pub cues: Mutex<Vec<HudCue>>,
+    /// Fork: the outcomes the Pill was told about.
+    pub outcomes: Mutex<Vec<deskdive::control::CommandOutcome>>,
     pub recognition: Events<Result<SpeechEvent, ModelError>>,
     pub microphone: Mutex<Option<tokio_util::sync::CancellationToken>>,
+    /// The recognition stream, shared by every microphone opened: Resume
+    /// opens a new one.
+    pub heard: Mutex<Option<Heard>>,
 }
 
 impl Speech for Recorder {
     fn open(&self, ctx: Ctx, _: Input<Pcm>) -> Output<SpeechEvent> {
         *self.microphone.lock().unwrap() = Some(ctx.cancellation_token);
-        self.recognition.stream().boxed()
+        let heard = self
+            .heard
+            .lock()
+            .unwrap()
+            .get_or_insert_with(|| Arc::new(Mutex::new(self.recognition.stream())))
+            .clone();
+        futures::stream::poll_fn(move |cx| heard.lock().unwrap().poll_next_unpin(cx)).boxed()
     }
 }
 
@@ -570,6 +592,10 @@ impl Overlay for Recorder {
 
     fn restore_after_capture(&self) -> BoxFuture<'_, Result<(), OverlayError>> {
         self.io.restore_after_capture()
+    }
+
+    fn set_companion_outcome(&self, outcome: deskdive::control::CommandOutcome) {
+        self.outcomes.lock().unwrap().push(outcome);
     }
 }
 
@@ -627,6 +653,33 @@ impl Recorder {
             .filter_map(|cue| match &cue.kind {
                 HudCueKind::Partial(text) => Some(text.clone()),
                 _ => None,
+            })
+            .collect()
+    }
+
+    /// Fork: the live captions sent, `None` for a cleared one.
+    pub fn caption_updates(&self) -> Vec<Option<deskdive::overlay::CaptionUpdate>> {
+        self.cues
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|cue| match &cue.kind {
+                HudCueKind::Caption(update) => Some(Some(update.clone())),
+                HudCueKind::CaptionCleared => Some(None),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Fork: the captions sent as text: an interim as heard, a final one
+    /// after "final: ", and "cleared".
+    pub fn captions(&self) -> Vec<String> {
+        self.caption_updates()
+            .into_iter()
+            .map(|update| match update {
+                Some(u) if u.is_final => format!("final: {}", u.text),
+                Some(u) => u.text,
+                None => "cleared".into(),
             })
             .collect()
     }

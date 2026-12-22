@@ -150,7 +150,7 @@ async fn only_committed_local_memory_rotates_an_existing_epoch() {
         .recognition
         .push(Ok(SpeechEvent::Partial("remember stale".into())));
     tokio::time::timeout(Duration::from_secs(2), async {
-        while recorder.partials().is_empty() {
+        while recorder.captions().is_empty() {
             tokio::task::yield_now().await;
         }
     })
@@ -160,13 +160,13 @@ async fn only_committed_local_memory_rotates_an_existing_epoch() {
     recorder
         .recognition
         .push(Ok(SpeechEvent::Final("remember actual".into())));
-    // Wait for the final transcript to clear the partial, then synchronize
-    // with the Owner after the durable write. Disk sync has no ASR deadline.
+    // Wait for the final transcript's caption, then synchronize with the
+    // Owner after the durable write. Disk sync has no ASR deadline.
     tokio::time::timeout(Duration::from_secs(2), async {
         while recorder
-            .partials()
+            .captions()
             .last()
-            .is_none_or(|text| !text.is_empty())
+            .is_none_or(|text| !text.starts_with("final: "))
         {
             tokio::task::yield_now().await;
         }

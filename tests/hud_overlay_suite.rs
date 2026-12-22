@@ -70,8 +70,10 @@ async fn partials_only_replace_listening_text_and_only_the_final_reaches_the_bra
     for text in ["scroll down", "", "open in"] {
         hud.recognition.push(Ok(SpeechEvent::Partial(text.into())));
     }
-    until(|| hud.partials().len() == 3).await;
-    assert_eq!(hud.partials(), ["scroll down", "", "open in"]);
+    // A retraction leaves the caption for the next interim to revise.
+    until(|| hud.captions().len() == 2).await;
+    assert_eq!(hud.captions(), ["scroll down", "open in"]);
+    assert!(hud.partials().is_empty());
     assert_eq!(control.status().await.unwrap(), listening);
     assert_eq!(hud.shown.lock().unwrap().len(), 1);
     assert!(hud.io.brains.lock().unwrap().is_empty());
@@ -91,7 +93,9 @@ async fn partials_only_replace_listening_text_and_only_the_final_reaches_the_bra
     tokio::time::timeout(Duration::from_secs(2), mic.cancelled())
         .await
         .unwrap();
-    assert_eq!(hud.partials(), ["scroll down", "", "open in", ""]);
+    // Speech while the command runs is not captioned.
+    assert_eq!(hud.captions(), ["scroll down", "open in", "final: open inbox"]);
+    assert!(hud.partials().is_empty());
     let inputs = hud.io.brain_inputs.lock().unwrap();
     assert!(
         matches!(inputs.as_slice(), [BrainInput::Text(text), BrainInput::Observation {..}] if text == "open inbox")
@@ -401,7 +405,7 @@ async fn instant_speech_final_is_shown_once_and_clears_on_listening() {
     until(|| hud.shown.lock().unwrap().len() >= 3).await;
     assert!(hud.io.brains.lock().unwrap().is_empty());
     assert_eq!(hud.io.applied.lock().unwrap().len(), 1);
-    assert_eq!(hud.partials(), ["scroll", ""]);
+    assert_eq!(hud.captions(), ["scroll", "final: scroll down"]);
     let shown = hud.shown.lock().unwrap();
     assert_eq!(shown[1].0.pill, PillState::Running);
     assert_eq!(shown[1].1.command.as_deref(), Some("scroll down"));
@@ -445,7 +449,10 @@ async fn stopping_clears_an_active_transcript_before_queued_partials_can_replace
     }
     control.stop().await.unwrap();
     assert_eq!(hud.last().0.pill, PillState::Terminated);
-    assert_eq!(hud.partials(), ["inbox", ""]);
+    // The overlay drops the caption when the session stops; nothing queued
+    // after the stop is captioned.
+    assert_eq!(hud.captions(), ["inbox"]);
+    assert!(hud.partials().is_empty());
     assert!(hud.io.brains.lock().unwrap().is_empty());
 }
 

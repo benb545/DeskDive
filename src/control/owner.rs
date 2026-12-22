@@ -17,6 +17,7 @@ use SessionState::*;
 
 pub(super) mod admission;
 pub(super) mod authority;
+mod caption;
 mod compaction;
 mod dialogue;
 use dialogue::{Destination, Dialogue, Microphone, ToolCall, TurnWork, next_work};
@@ -27,6 +28,7 @@ use feedback::ActionFeedback;
 use session::Step;
 pub(super) mod review;
 use review::Pending;
+mod takeover;
 mod timeline;
 
 const MAX_AUDIO_CHUNKS: usize = 512;
@@ -126,6 +128,12 @@ pub(super) struct Owner {
     hud_command: Option<Arc<str>>,
     hud_seq: Arc<AtomicU64>,
     has_partial: bool,
+    /// Fork: the live caption of the utterance being heard.
+    caption: caption::Captions,
+    /// Fork: recent physical pointer motion, for `pointer_takeover`.
+    pointer_travel: takeover::PointerTravel,
+    /// Fork: the command physical input paused, for Resume or "continue".
+    paused_task: Option<takeover::PausedTask>,
     review_observation: Option<u64>,
     instant_turn: bool,
     command_origin: Option<CommandOrigin>,
@@ -239,6 +247,9 @@ impl Owner {
             hud_command: None,
             hud_seq: Arc::default(),
             has_partial: false,
+            caption: Default::default(),
+            pointer_travel: Default::default(),
+            paused_task: None,
             review_observation: None,
             instant_turn: false,
             command_origin: None,
@@ -324,6 +335,11 @@ impl Owner {
             tokio::select! {
                 biased;
                 _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
+                    if self.early_speculating() {
+                        // Fork: no final transcript came for the interim words.
+                        self.early_abandon("no final transcript in time");
+                        continue;
+                    }
                     self.pause_with_error(if has_pending {
                         "Confirmation expired. The action was cancelled.".into()
                     } else {
@@ -714,22 +730,27 @@ impl Owner {
             || self.job.is_some() && self.pending.is_none()
             || (self.status.state == Listening
                 && self.takeover_until.is_some_and(|until| event.at <= until));
+        if !running {
+            self.pointer_travel.clear();
+        }
         if let InputKind::Motion { dx, dy } = event.kind
             && dx.hypot(dy) > self.config.deadband_px
             && self.status.state == Running
         {
-            tracing::info!(dx, dy, "Physical pointer motion while running");
+            tracing::debug!(dx, dy, mode = ?self.config.pointer_takeover, "Physical pointer motion while running");
         }
         // Fork: a click, a key or a scroll may change the screen, so a
         // screenshot taken early no longer shows it.
         if !matches!(event.kind, InputKind::Motion { .. }) {
             self.early_acted();
+            // The speculative turn planned on a screen that may be gone.
+            self.early_abandon("the user clicked, scrolled or pressed a key");
         }
-        let input = match &event.kind {
-            InputKind::Motion { .. } => "pointer motion",
-            InputKind::Button { .. } => "mouse button",
-            InputKind::Scroll { .. } => "scroll",
-            InputKind::Key { .. } => "key",
+        let (input, cause) = match &event.kind {
+            InputKind::Motion { .. } => ("pointer motion", takeover::Takeover::Motion),
+            InputKind::Button { .. } => ("mouse button", takeover::Takeover::Button),
+            InputKind::Scroll { .. } => ("scroll", takeover::Takeover::Scroll),
+            InputKind::Key { .. } => ("key", takeover::Takeover::Key),
         };
         let takeover = match event.kind {
             InputKind::Key {
@@ -750,7 +771,7 @@ impl Owner {
                 self.last_escape = Some(event);
                 if !matches!(self.status.state, Paused | Terminated) {
                     tracing::info!("Session paused by Escape");
-                    let _ = self.interrupt(Paused).await;
+                    self.pause_for_takeover(takeover::Takeover::Escape).await;
                 }
                 return;
             }
@@ -779,8 +800,8 @@ impl Owner {
             // The user must be able to move the pointer to a trusted decision.
             InputKind::Motion { dx, dy } => {
                 running
-                    && dx.hypot(dy) > self.config.deadband_px
                     && self.overlay.active_trusted().is_none()
+                    && self.pointer_takes_over(event.at, dx, dy)
             }
             InputKind::Button {
                 pressed,
@@ -790,8 +811,8 @@ impl Owner {
             InputKind::Scroll { delta } => delta != 0,
         };
         if takeover && (running || self.status.state == Reviewing) {
-            tracing::info!(input, "Session paused: physical input took over");
-            let _ = self.interrupt(Paused).await;
+            tracing::info!(input, "Physical input took over");
+            self.pause_for_takeover(cause).await;
         }
     }
 
