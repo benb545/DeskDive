@@ -62,6 +62,12 @@ const SYSTEM: &str = "\
 You are DeskDive, a voice-driven assistant that operates the user's computer \
 through the desktop tools. The user speaks a request; you carry it out on screen.
 
+- The request reaches you through speech recognition, in Hebrew, English or \
+both in one sentence, so app names, product names and technical words are \
+often misspelled or replaced by a word that sounds alike (\"item\" for iTerm). \
+Read the request by sound and by context: what is on screen, which apps \
+exist, what was said earlier in the conversation. Act on the most plausible \
+reading; ask only when two readings would lead to different actions that matter.
 - Each user message and each tool result carries the newest screenshot. It can \
 span several monitors side by side; black areas are gaps between monitors, \
 never click them. Points are fractions of that screenshot: (0,0) top left, \
@@ -1102,6 +1108,46 @@ impl Brain for ClaudeAgent {
         self.settings.usage.snapshot()
     }
 
+    /// Starts the session's sidecar when none runs, so the first command of a
+    /// conversation does not wait for Node and the SDK to start.
+    fn prewarm(&self, ctx: Ctx) -> futures::future::BoxFuture<'static, ()> {
+        let agent = self.clone();
+        Box::pin(async move {
+            let shared = agent
+                .sessions
+                .lock()
+                .await
+                .entry(ctx.session_id.clone())
+                .or_default()
+                .clone();
+            // A stream follows the conversation: its process is already running.
+            let Ok(mut session) = shared.try_lock() else {
+                return;
+            };
+            if session.expired(agent.settings.idle_limit) {
+                session.end_conversation();
+            }
+            if session.sidecar.is_some() {
+                return;
+            }
+            let started = async {
+                session.epoch.initial(&ctx).await?;
+                let mode = session.epoch.mode();
+                agent.sidecar(&mut session, mode).await.map(|_| ())
+            };
+            match started.await {
+                Ok(()) => {
+                    tracing::info!("Claude agent started early, at the wake word");
+                    // Unused, it ends after the quiet spell like any other.
+                    session.active_at = Some(Instant::now());
+                    drop(session);
+                    agent.expire_later(&shared);
+                }
+                Err(error) => tracing::debug!(%error, "Claude agent could not start early"),
+            }
+        })
+    }
+
     fn open(&self, ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
         let agent = self.clone();
         output(ctx.clone(), move |events| async move {
@@ -1330,6 +1376,28 @@ done
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn a_prewarmed_sidecar_serves_the_first_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = fake(dir.path(), SIDECAR_PROTOCOL);
+        agent.prewarm(ctx(1)).await;
+        agent.prewarm(ctx(1)).await;
+        let init = dir.path().join("agent.sh.init");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !std::fs::read_to_string(&init).is_ok_and(|line| line.contains("\"type\":\"init\"")) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the sidecar started before any command");
+        assert_eq!(spawns(dir.path()), 1);
+        assert!(said(&command(&agent, 1, "draw a circle").await.unwrap(), "done"));
+        agent.prewarm(ctx(2)).await;
+        assert!(said(&command(&agent, 2, "and again").await.unwrap(), "done"));
+        assert_eq!(spawns(dir.path()), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn stopping_the_session_starts_a_new_conversation() {
         let dir = tempfile::tempdir().unwrap();
         let agent = fake(dir.path(), SIDECAR_PROTOCOL);
@@ -1455,6 +1523,26 @@ done
         let system = init["system"].as_str().unwrap();
         assert!(system.starts_with(SYSTEM));
         assert!(system.ends_with("The user's own standing instructions:\nAlways answer in French."));
+    }
+
+    #[test]
+    fn the_system_prompt_says_requests_come_through_speech_recognition() {
+        let agent = ClaudeAgent::new(
+            &profile(None, None),
+            MotorMode::Direct,
+            Vision::default(),
+            false,
+        )
+        .unwrap();
+        let system = agent.system_prompt("");
+        for part in [
+            "through speech recognition, in Hebrew, English or both in one sentence",
+            "replaced by a word that sounds alike (\"item\" for iTerm)",
+            "Read the request by sound and by context",
+            "Act on the most plausible reading; ask only when two readings would lead to different actions that matter.",
+        ] {
+            assert!(system.contains(part), "{part:?} missing from the system prompt");
+        }
     }
 
     #[test]

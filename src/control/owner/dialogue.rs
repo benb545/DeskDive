@@ -607,6 +607,8 @@ pub(super) struct Microphone {
     onset: SpeechOnset,
     /// A wake word said on its own addresses the next utterance until then.
     armed_until: Option<Instant>,
+    /// Fork: when the detector heard voice begin and end, for the timeline.
+    clock: crate::models::speech::SpeechClock,
     _cancel: tokio_util::sync::DropGuard,
 }
 
@@ -816,6 +818,9 @@ impl Owner {
             }
             return;
         }
+        if origin == CommandOrigin::CommittedSpeech {
+            self.early.timeline.command_started();
+        }
         self.begin_turn();
         self.command_origin = Some(origin);
         self.command_acted = false;
@@ -871,12 +876,22 @@ impl Owner {
         let cues = self.feedback();
         self.active_command = None;
         let origin = self.proposal_origin();
+        let prefetch = self.take_prefetch();
         self.job = Some(Box::pin(async move {
             let result = async {
                 work.wait(work.overlay.present_hud(scene, context)).await?;
                 cues.send(HudCueKind::Phase(HudPhase::Thinking));
                 if work.desktop.capabilities().capture {
-                    work.capture(request).await?;
+                    // Fork: the screenshot taken while the user was still speaking.
+                    match super::early::prefetched(prefetch).await {
+                        Some(frame) => {
+                            work.capture_request = request;
+                            work.last = Some(frame);
+                        }
+                        None => {
+                            work.capture(request).await?;
+                        }
+                    }
                 }
                 Ok(input)
             }
@@ -914,6 +929,7 @@ impl Owner {
             self.last.as_ref(),
             self.status.scene_revision,
         );
+        self.early.timeline.turn_started();
     }
 
     fn open_brain(&mut self) -> Dialogue {
@@ -1263,6 +1279,9 @@ impl Owner {
                     Update::Begin(_) | Update::Delta(_) | Update::Cancelled(_)
                 ))
                 .then(|| envelope.command_id.clone());
+                if tool.is_some() {
+                    self.early.timeline.tool_call();
+                }
                 self.submit(
                     envelope,
                     update,
@@ -1503,6 +1522,7 @@ impl Owner {
             .boxed();
         let ctx = self.context(CancellationToken::new());
         let (signal, stop) = mpsc::channel(1);
+        let clock = crate::models::speech::SpeechClock::default();
         self.speech = Some(Microphone {
             _cancel: ctx.cancellation_token.clone().drop_guard(),
             started_in: None,
@@ -1510,13 +1530,15 @@ impl Owner {
             recent: SessionMemory::default(),
             onset: SpeechOnset::default(),
             armed_until: None,
+            clock: clock.clone(),
             stop,
             events: SPEECH_STOP.sync_scope(signal, || {
-                crate::models::speech::open_controlled(
+                crate::models::speech::open_clocked(
                     self.models.speech.as_ref(),
                     ctx,
                     pcm,
                     &self.config,
+                    clock,
                 )
             }),
         });
@@ -1583,6 +1605,7 @@ impl Owner {
                     || self.status.state == Reviewing
                     || (self.voice_grant.is_none() && self.authority.current_owner().is_some())
                 {
+                    self.early.timeline.dropped();
                     return;
                 }
                 self.speech
@@ -1598,8 +1621,10 @@ impl Owner {
                         .await;
                 } else {
                     if self.acquire_voice_grant().is_err() {
+                        self.early.timeline.dropped();
                         return;
                     }
+                    self.early.timeline.command_started();
                     self.begin_turn();
                     self.command_acted = false;
                     self.command_origin = Some(CommandOrigin::CommittedSpeech);
@@ -1652,13 +1677,18 @@ impl Owner {
                 if *mic.started_in.get_or_insert(generation) != generation {
                     return;
                 }
-                let command = match addressed(&self.config, &text) {
+                let wake = addressed(&self.config, &text);
+                let heard = !text.trim().is_empty() && (wake.is_some() || mic.armed());
+                let command = match wake {
                     Some(command) => command,
                     None if mic.armed() => text.trim(),
                     None => "",
                 }
                 .to_owned();
                 self.partial(command);
+                if !text.trim().is_empty() {
+                    self.early_interim(heard);
+                }
                 return;
             }
             Some(Ok(SpeechEvent::Final(text))) => {
@@ -1672,6 +1702,9 @@ impl Owner {
                     mic.check = None;
                     return;
                 }
+                let voice_end = mic.clock.marks().voice_end;
+                self.early.timeline.final_transcript(voice_end);
+                let mic = self.speech.as_mut().unwrap();
                 let armed = mic
                     .armed_until
                     .take()
@@ -1725,6 +1758,8 @@ impl Owner {
                 mic.started_in = None;
                 mic.check = None;
                 self.partial(String::new());
+                // Whatever this utterance led to has started by now.
+                self.early.timeline.dropped();
                 return;
             }
             Some(Ok(SpeechEvent::Audio(pcm)))
@@ -1792,6 +1827,8 @@ impl Owner {
                 }
                 if let Some(mic) = &mut self.speech {
                     mic.started_in = Some(self.status.generation_id);
+                    let onset = mic.clock.marks().onset;
+                    self.early.timeline.speech_started(onset);
                 }
                 return;
             }

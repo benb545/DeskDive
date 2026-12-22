@@ -518,6 +518,7 @@ impl Owner {
     }
 
     pub(super) fn finish_command(&mut self) {
+        self.early.timeline.finish(self.turn_outcome);
         self.release_voice_grant();
         let turn = self.turn.take();
         self.dry_run_steps.clear();

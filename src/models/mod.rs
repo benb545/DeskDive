@@ -72,6 +72,13 @@ pub trait Brain: Send + Sync {
         brain::Usage::default()
     }
 
+    /// Fork: the user has begun to address the brain. One that keeps a process
+    /// per conversation may start it now, so the command does not wait for
+    /// it. Nothing reaches the model.
+    fn prewarm(&self, _ctx: Ctx) -> BoxFuture<'static, ()> {
+        Box::pin(std::future::ready(()))
+    }
+
     fn open(&self, ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent>;
 }
 

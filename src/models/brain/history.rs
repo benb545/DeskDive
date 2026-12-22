@@ -543,6 +543,21 @@ impl HttpEpoch {
         self.number += 1;
     }
 
+    /// Fork: installs the first snapshot before any input, as the first
+    /// `prepare` would, so a process can start with the right instructions.
+    pub async fn initial(&mut self, ctx: &Ctx) -> Result<(), ModelError> {
+        if self.snapshot.is_none() {
+            let initial = Arc::new(EpochSnapshot {
+                execution_mode: ctx.execution_mode,
+                anchors: Default::default(),
+                summary: String::new(),
+                memory: load_memory(ctx).await?,
+            });
+            self.install(ctx, initial, SessionMemory::default());
+        }
+        Ok(())
+    }
+
     /// Returns true when the caller must discard the retired transcript.
     pub async fn prepare(
         &mut self,

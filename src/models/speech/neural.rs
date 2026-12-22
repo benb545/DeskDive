@@ -156,6 +156,8 @@ pub(super) fn segments(
         let early = policy.early;
         let minimum = policy.minimum.max(MIN_SPEECH);
         let check = policy.check;
+        let clock = policy.clock.take();
+        let ago = |samples: usize| Duration::from_millis((samples / (RATE / 1000)) as u64);
         let mut voice = Voice::new();
         let mut pre_roll: VecDeque<i16> = VecDeque::with_capacity(PRE_ROLL + FRAME);
         let mut samples: Vec<i16> = Vec::new();
@@ -206,6 +208,9 @@ pub(super) fn segments(
                 began = consumed - pre_roll.len();
                 samples.extend(pre_roll.drain(..));
                 voiced = run * FRAME;
+                if let Some(clock) = &clock {
+                    clock.began(ago(voiced));
+                }
                 voiced_since_roll = voiced;
                 (run, quiet, started, extended) = (0, 0, false, false);
                 tracing::info!(
@@ -282,6 +287,9 @@ pub(super) fn segments(
                 let upload = trimmed(&samples, quiet).to_vec();
                 if voiced >= minimum {
                     log_segment("committed", began, consumed, voiced, "pause");
+                    if let Some(clock) = &clock {
+                        clock.ended(ago(quiet));
+                    }
                     events
                         .emit(Segment::Upload {
                             samples: if voiced_since_roll > 0 { upload } else { Vec::new() },

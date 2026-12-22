@@ -592,7 +592,7 @@ impl Normalizer {
             .collect();
         t = t.replace(['״', '"', '“', '”'], " ").replace(['׳', '’'], "'");
         for (alias, token) in &self.aliases {
-            if alias.chars().all(|c| c.is_ascii()) {
+            if alias.is_ascii() {
                 // Whole words only for Latin aliases.
                 let mut out = String::new();
                 let mut rest = t.as_str();
@@ -1097,7 +1097,7 @@ fn score(manifest: &Manifest, runs: &[(Scene, SceneRun)]) -> (Tally, Vec<String>
                 for term in &item.terms {
                     tally.terms += 1;
                     let token = term.replace(' ', "_");
-                    tally.terms_ok += usize::from(got.iter().any(|t| *t == token));
+                    tally.terms_ok += usize::from(got.contains(&token));
                 }
                 if let Some(u) = mine.last() {
                     tally.end_delay_ms.push(u.end.saturating_sub(item.end) / MS);
@@ -1197,7 +1197,9 @@ async fn asr(out: &Path, server: &str, name: &str, language: Option<&str>, promp
     let norm = Normalizer::new(&manifest.aliases);
     let client = reqwest::Client::new();
     let words = &manifest.wake_words;
-    let mut groups: BTreeMap<String, (usize, usize, usize, usize, usize, usize, usize)> = BTreeMap::new();
+    /// Per group: tallies of the ASR scoring, in the order they are printed.
+    type Counts = (usize, usize, usize, usize, usize, usize, usize);
+    let mut groups: BTreeMap<String, Counts> = BTreeMap::new();
     let mut lines = Vec::new();
     let mut phantoms = Vec::new();
     let mut latency = Vec::new();

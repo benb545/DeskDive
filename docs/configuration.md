@@ -116,6 +116,15 @@ model = "whisper-1"
 - At each pause of `early_asr_ms` the daemon transcribes the utterance so far and offers it as a preview (`Partial`); the final transcript reuses it when no speech followed. Speech that resumes retracts the preview (an empty `Partial`); in `neural` mode the transcript of that pause is still offered when it arrives, as the utterance so far, and is not reused. The neural detector counts a pause from about 350 ms after the last sound, so `early_asr_ms = 300` previews pauses of about 650 ms and `100` pauses of about 450 ms.
 - The last word of a wake word that has at least four letters also matches spellings that sound like it, at the start of a transcript only: "Claude" matches "Clod", "Cloud", "Clawed", "Klaud", "Clause", "קלאוד", "כלוד", "ל-קלוד" and "לוד" (its first consonant clipped), but not "Cloudy", "Closed", "Cold" or "כלומר". A sentence that starts with "Cloud" is therefore addressed. Other wake words keep their exact spelling.
 - The daemon log explains every lost command: each speech segment with its outcome (`committed`, `discarded` and why, `rolled` at 30 s), each dropped transcript with its reason, each transcript ignored for lacking a wake word, and the source of every stop or pause (spoken stop, three claps with their peaks and gaps, overlay button, panel, CLI or MCP request, closed channel).
+- Daemon log lines start with the local date and time to the millisecond. Each voice command adds one `Voice command timeline` line when it finishes (target `deskdive::control::owner::timeline`), with milliseconds from the start of speech to its first interim transcript, first addressed interim, end of speech, final transcript, the brain's turn, its first tool call and the first action on the desktop, then `end_to_action` and how the command ended. With `neural` the start and end of speech are the detector's: about 0.1 s after the first sound and 0.35 s after the last.
+- Early start (fork), off by default, begins work on a spoken command before the utterance has ended:
+
+  ```toml
+  [control.early_start]
+  mode = "prepare"   # off (default) | prepare | speculate
+  ```
+
+  `prepare` changes nothing you can see: at the first interim transcript that starts with the wake word it takes the screenshot the command will need and starts the Claude sidecar if none runs. The command uses that screenshot when it is under 2 s old and nothing was clicked, typed, scrolled or done on the desktop since; otherwise it takes a new one. Nothing happens for speech without the wake word, while a task runs, while paused, muted, editing or compacting.
 - `DESKDIVE_SAVE_CLIPS=<dir>` in the daemon's environment saves each utterance it cut as a WAV file with its transcript in a `.txt` file next to it, including discarded ones and why. Off by default; the files hold your voice, so delete them after tuning.
 - On several monitors, `follow_active_monitor = true` under `[control]` shows the Brain only the monitor holding the active window, checked again on every screenshot, instead of all displays squeezed into one image. `monitor_id`, when set, takes precedence.
 
