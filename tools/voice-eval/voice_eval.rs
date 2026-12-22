@@ -79,6 +79,9 @@ enum Cmd {
         /// Name of the report file.
         #[arg(long)]
         label: Option<String>,
+        /// `[control.early_start] interim_ms`: interims while speaking, 0 for none.
+        #[arg(long, default_value_t = 0)]
+        interim: u64,
     },
     /// Transcribe each command as a perfect detector would cut it.
     Asr {
@@ -768,6 +771,8 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Capture {
 struct Proxy {
     inflight: AtomicUsize,
     requests: AtomicUsize,
+    /// Each request's start and end, for the recognizer's load.
+    spans: Mutex<Vec<(Instant, Instant)>>,
 }
 
 fn multipart_field(boundary: &str, name: &str, value: &str) -> Vec<u8> {
@@ -808,6 +813,7 @@ async fn proxy(
             }
             state.inflight.fetch_add(1, Ordering::SeqCst);
             state.requests.fetch_add(1, Ordering::SeqCst);
+            let began = Instant::now();
             let boundary = content_type.split("boundary=").nth(1).unwrap_or("").to_string();
             let closing = format!("--{boundary}--");
             if let Some(at) = body.windows(closing.len()).rposition(|w| w == closing.as_bytes()) {
@@ -835,6 +841,7 @@ async fn proxy(
                 json.len()
             );
             let _ = socket.get_mut().write_all(response.as_bytes()).await;
+            state.spans.lock().unwrap().push((began, Instant::now()));
             state.inflight.fetch_sub(1, Ordering::SeqCst);
         });
     }
@@ -860,6 +867,9 @@ struct Utterance {
     speech_ms: usize,
     text: Option<String>,
     dropped: Option<String>,
+    /// When the final transcript arrived, in samples of the scene.
+    #[serde(default)]
+    final_at: Option<usize>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -871,6 +881,13 @@ struct SceneRun {
     partials: Vec<String>,
     #[serde(default)]
     extended: Vec<String>,
+    /// Non-empty interim transcripts with the time they arrived, in samples
+    /// of the scene (playback position).
+    #[serde(default)]
+    interims: Vec<(usize, String)>,
+    /// Recognizer requests: start and end, in samples of the scene.
+    #[serde(default)]
+    requests: Vec<(usize, usize)>,
 }
 
 async fn run_scene(
@@ -896,6 +913,9 @@ async fn run_scene(
     let (mic, rx) = futures::channel::mpsc::unbounded::<Vec<i16>>();
     let mut events = speech::open_controlled(stt.as_ref(), context(), rx.boxed(), cfg);
     let period = Duration::from_secs_f64(0.02 / speed);
+    state.spans.lock().unwrap().clear();
+    let fed = Instant::now();
+    let position = move |at: Instant| (at.saturating_duration_since(fed).as_secs_f64() * speed * RATE as f64) as usize;
     let feeder = tokio::spawn(async move {
         let mut tick = tokio::time::interval(period);
         for chunk in pcm.chunks(320) {
@@ -908,14 +928,21 @@ async fn run_scene(
     });
     let mut run = SceneRun::default();
     let mut finals = Vec::new();
+    let mut finals_at = Vec::new();
     let mut idle_since = Instant::now();
     loop {
         tokio::select! {
             event = events.next() => {
                 idle_since = Instant::now();
                 match event {
-                    Some(Ok(SpeechEvent::Final(text))) => finals.push(text),
-                    Some(Ok(SpeechEvent::Partial(text))) => if !text.is_empty() { run.partials.push(text) },
+                    Some(Ok(SpeechEvent::Final(text))) => {
+                        finals.push(text);
+                        finals_at.push(position(Instant::now()));
+                    }
+                    Some(Ok(SpeechEvent::Partial(text))) => if !text.is_empty() {
+                        run.interims.push((position(Instant::now()), text.clone()));
+                        run.partials.push(text)
+                    },
                     Some(Ok(SpeechEvent::EmergencyStop)) => run.stops += 1,
                     Some(Ok(_)) => {}
                     Some(Err(e)) => { eprintln!("  speech error: {e}"); break; }
@@ -932,6 +959,7 @@ async fn run_scene(
         }
     }
     drop(events);
+    run.requests = state.spans.lock().unwrap().iter().map(|&(a, b)| (position(a), position(b))).collect();
     // The feeder's result holds the microphone open until here, so the
     // pipeline never sees an end of stream (which would retract).
     drop(feeder);
@@ -947,6 +975,7 @@ async fn run_scene(
                 speech_ms: num(r, "speech_ms") as usize,
                 text: None,
                 dropped: None,
+                final_at: None,
             }),
             ("Speech segment", Some(other)) if other != "rolled" => run.discarded.push((
                 (num(r, "start_ms") as usize) * MS,
@@ -963,12 +992,12 @@ async fn run_scene(
             _ => {}
         }
     }
-    let mut finals = finals.into_iter();
+    let mut finals = finals.into_iter().zip(finals_at);
     let mut outcomes = outcomes.into_iter();
     for u in &mut run.utterances {
         match outcomes.next() {
             Some(Err(reason)) => u.dropped = Some(reason),
-            _ => u.text = finals.next(),
+            _ => (u.text, u.final_at) = finals.next().map_or((None, None), |(t, at)| (Some(t), Some(at))),
         }
     }
     run
@@ -1125,6 +1154,114 @@ fn score(manifest: &Manifest, runs: &[(Scene, SceneRun)]) -> (Tally, Vec<String>
         }
     }
     (tally, lines)
+}
+
+/// Interim transcripts against the end of each command's speech: when the
+/// first one, the first addressed one and the first one an early start
+/// could act on arrived, when the final did, how settled the words were and
+/// how busy the recognizer was while the user spoke.
+fn early(manifest: &Manifest, runs: &[(Scene, SceneRun)]) -> (String, Vec<String>) {
+    use deskdive::models::speech::agreed_words;
+    let words = &manifest.wake_words;
+    let count = |t: &str| agreed_words(t, t);
+    // The words after the wake word, which whisper spells "Claude" or "קלוד"
+    // from one interim to the next.
+    let rest = |t: &'_ str| -> String { addressed_now(words, t).unwrap_or(t).to_string() };
+    let ms = |samples: i64| samples / MS as i64;
+    let median = |mut v: Vec<i64>| {
+        v.sort_unstable();
+        v.get(v.len() / 2).map_or("-".to_string(), |m| format!("{m:+}"))
+    };
+    let (mut first, mut addressed, mut command, mut finals, mut saved) = (vec![], vec![], vec![], vec![], vec![]);
+    let (mut next_kept, mut next_words, mut settled_kept, mut settled) = (0, 0, 0, 0);
+    let (mut requests, mut busy, mut speaking, mut commands) = (0, 0, 0, 0);
+    let mut lines = Vec::new();
+    for (scene, run) in runs {
+        for item in scene.items.iter().filter(|i| i.kind == "command" && i.wake) {
+            commands += 1;
+            let overlaps = |u: &Utterance| item.phrases.iter().any(|&(a, b)| a < u.end && u.start < b);
+            let last = run.utterances.iter().rfind(|u| overlaps(u));
+            let final_at = last.and_then(|u| u.final_at);
+            let until = final_at.unwrap_or(item.end + 3 * RATE);
+            let heard: Vec<&(usize, String)> =
+                run.interims.iter().filter(|(at, _)| *at >= item.start && *at <= until).collect();
+            let since_end = |at: usize| ms(at as i64 - item.end as i64);
+            let at_first = heard.first().map(|(at, _)| since_end(*at));
+            let at_addressed = heard.iter().find(|(_, t)| addressed_now(words, t).is_some()).map(|(at, _)| since_end(*at));
+            // Addressed, and two words of command as in the interim before.
+            let at_command = heard.windows(2).find_map(|pair| {
+                let (_, previous) = pair[0];
+                let (at, text) = pair[1];
+                addressed_now(words, text)?;
+                (agreed_words(&rest(previous), &rest(text)) >= 2).then(|| since_end(*at))
+            });
+            let at_final = final_at.map(since_end);
+            first.extend(at_first);
+            addressed.extend(at_addressed);
+            command.extend(at_command);
+            finals.extend(at_final);
+            if let (Some(c), Some(f)) = (at_command, at_final) {
+                saved.push(f - c);
+            }
+            let text = last.and_then(|u| u.text.as_deref()).unwrap_or_default();
+            for pair in heard.windows(2) {
+                let (previous, current, text) = (rest(&pair[0].1), rest(&pair[1].1), rest(text));
+                let agreed = agreed_words(&previous, &current);
+                next_kept += agreed;
+                next_words += count(&previous);
+                settled += agreed;
+                settled_kept += agreed.min(agreed_words(&current, &text));
+            }
+            // Recognizer time while the user spoke, overlapping requests once.
+            let (from, to) = (item.start, item.end);
+            let mut spans: Vec<(usize, usize)> =
+                run.requests.iter().map(|&(a, b)| (a.max(from), b.min(to))).filter(|(a, b)| a < b).collect();
+            spans.sort_unstable();
+            let mut covered = 0;
+            let mut reach = from;
+            for (a, b) in spans {
+                covered += b.saturating_sub(a.max(reach));
+                reach = reach.max(b);
+            }
+            busy += covered;
+            speaking += to - from;
+            let sent = run.requests.iter().filter(|&&(a, _)| a >= from && a <= until).count();
+            requests += sent;
+            let show = |v: Option<i64>| v.map_or("-".to_string(), |v| format!("{v:+}"));
+            lines.push(format!(
+                "| {} | {} | {} | {} | {} | {} | {} | {}% |",
+                scene.id,
+                show(at_first),
+                show(at_addressed),
+                show(at_command),
+                show(at_final),
+                heard.len(),
+                sent,
+                100 * covered / (to - from).max(1),
+            ));
+        }
+    }
+    let pct = |a: usize, b: usize| if b == 0 { 0.0 } else { 100.0 * a as f64 / b as f64 };
+    let summary = format!(
+        "early start, ms from the end of speech (median): first interim {} ({} of {commands}) | first addressed {} ({}) | \
+         two command words agreed twice {} ({}) | final {} ({}) | final minus that {} | command words kept by the next interim \
+         {next_kept}/{next_words} ({:.0}%) | words two interims agreed on that the final kept {settled_kept}/{settled} \
+         ({:.0}%) | requests per command {:.1} | recognizer busy while speaking {:.0}%",
+        median(first.clone()),
+        first.len(),
+        median(addressed.clone()),
+        addressed.len(),
+        median(command.clone()),
+        command.len(),
+        median(finals.clone()),
+        finals.len(),
+        median(saved),
+        pct(next_kept, next_words),
+        pct(settled_kept, settled),
+        requests as f64 / commands.max(1) as f64,
+        pct(busy, speaking),
+    );
+    (summary, lines)
 }
 
 fn report(label: &str, tally: &Tally) -> String {
@@ -1386,6 +1523,13 @@ fn write_report(out: &Path, manifest: &Manifest, label: &str, runs: &[(Scene, Sc
         text.push('\n');
     }
     text.push_str(&format!("\nphantoms: {:?}\n", tally.phantoms));
+    let (timing, rows) = early(manifest, runs);
+    text.push_str(&format!("\n## {timing}\n\n| scene | first interim | first addressed | command agreed | final | interims | requests | busy while speaking |\n|---|---|---|---|---|---|---|---|\n"));
+    for row in &rows {
+        text.push_str(row);
+        text.push('\n');
+    }
+    summary.push_str(&format!("\n  {timing}"));
     let reports = out.join("reports");
     std::fs::create_dir_all(&reports).unwrap();
     std::fs::write(reports.join(format!("{label}.md")), &text).unwrap();
@@ -1421,7 +1565,7 @@ async fn main() {
         Cmd::Interim { server, language, prompt } => {
             interim(&cli.out, &server, language.as_deref(), prompt.as_deref()).await
         }
-        Cmd::Gate { mode, server, silence, early, min_speech, speed, language, prompt, only, label } => {
+        Cmd::Gate { mode, server, silence, early, min_speech, speed, language, prompt, only, label, interim } => {
             tracing::subscriber::set_global_default(
                 tracing_subscriber::registry()
                     .with(tracing_subscriber::filter::LevelFilter::DEBUG)
@@ -1442,6 +1586,7 @@ async fn main() {
                 min_silence_ms: silence,
                 min_speech_ms: min_speech,
                 speech_sensitivity: sensitivity,
+                interim_ms: interim,
                 ..Default::default()
             };
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1449,7 +1594,10 @@ async fn main() {
             let state = Arc::new(Proxy::default());
             tokio::spawn(proxy(listener, server.clone(), language.clone(), prompt.clone(), state.clone()));
             let mut runs = Vec::new();
-            let label = label.unwrap_or_else(|| format!("{mode}-s{silence}-e{early}"));
+            let label = label.unwrap_or_else(|| match interim {
+                0 => format!("{mode}-s{silence}-e{early}"),
+                n => format!("{mode}-s{silence}-e{early}-i{n}"),
+            });
             for scene in manifest.scenes.iter().filter(|s| only.as_deref().is_none_or(|o| s.id.contains(o))) {
                 let started = Instant::now();
                 let run = run_scene(scene_pcm(&cli.out, scene), &cfg, &endpoint, &state, speed).await;

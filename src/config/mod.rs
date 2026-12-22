@@ -232,6 +232,10 @@ pub struct ControlSettings {
 #[serde(default, deny_unknown_fields)]
 pub struct EarlyStartSettings {
     pub mode: EarlyStartMode,
+    /// While the user speaks, transcribe the utterance so far every this
+    /// many milliseconds, one request at a time. 0 (the default)
+    /// transcribes only at pauses. Needs `speech_sensitivity = "neural"`.
+    pub interim_ms: u64,
 }
 
 impl EarlyStartSettings {
@@ -818,6 +822,15 @@ impl AppConfig {
             || self.control.min_speech_ms == 0
         {
             return Err(invalid("Invalid wake words or speech timing"));
+        }
+        let interim = self.control.early_start.interim_ms;
+        if interim != 0
+            && (!(200..=10_000).contains(&interim)
+                || self.control.speech_sensitivity != SpeechSensitivity::Neural)
+        {
+            return Err(invalid(
+                "early_start.interim_ms must be 0 or 200-10000 and needs speech_sensitivity = \"neural\"",
+            ));
         }
         if self.recording.max_disk_mb == Some(0)
             || self.recording.output_dir.as_deref().is_some_and(|dir| {

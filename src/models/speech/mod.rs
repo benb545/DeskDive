@@ -113,6 +113,8 @@ pub(super) struct CapturePolicy {
     local_only: Option<Input<Pcm>>,
     /// Fork: the owner's timeline marks.
     clock: Option<SpeechClock>,
+    /// Fork: samples of speech between interim transcripts while speaking; 0 for none.
+    interim: usize,
 }
 
 tokio::task_local! {
@@ -186,6 +188,45 @@ impl SpeechClock {
     }
 }
 
+/// Fork: how many leading words two interim transcripts of one utterance
+/// share, ignoring case and punctuation. Words that two interims in a row
+/// agree on seldom change again, so a consumer can treat them as settled.
+pub fn agreed_words(previous: &str, current: &str) -> usize {
+    let words = |text: &str| {
+        text.split(|c: char| !c.is_alphanumeric() && c != '\'')
+            .filter(|w| !w.is_empty())
+            .map(str::to_lowercase)
+            .collect::<Vec<_>>()
+    };
+    words(previous)
+        .iter()
+        .zip(words(current).iter())
+        .take_while(|(a, b)| a == b)
+        .count()
+}
+
+/// Fork: the first `words` words of `text` as spoken, as counted by
+/// `agreed_words`, without what follows them.
+pub fn leading_words(text: &str, words: usize) -> &str {
+    let word = |c: char| c.is_alphanumeric() || c == '\'';
+    let mut seen = 0;
+    let mut inside = false;
+    for (at, c) in text.char_indices() {
+        if word(c) {
+            if !inside {
+                if seen == words {
+                    return text[..at].trim_end_matches(|c: char| !word(c)).trim_start();
+                }
+                seen += 1;
+            }
+            inside = true;
+        } else {
+            inside = false;
+        }
+    }
+    text.trim()
+}
+
 fn open_policy(
     speech: &dyn Speech,
     ctx: Ctx,
@@ -210,6 +251,7 @@ fn open_policy(
         eot: None,
         local_only,
         clock,
+        interim: samples(config.interim_ms),
     };
     POLICY.sync_scope(std::cell::RefCell::new(Some(policy)), || {
         speech.open(ctx, pcm)

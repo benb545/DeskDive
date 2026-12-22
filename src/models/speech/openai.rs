@@ -286,6 +286,9 @@ pub(super) enum Segment {
     },
     /// Fork: audio the detector opened and then judged not worth uploading.
     Discard { samples: Pcm, reason: String },
+    /// Fork: the utterance so far, taken while the user is still speaking
+    /// (`early_start.interim_ms`).
+    Live(Pcm),
 }
 
 /// Fork: one line per utterance, with its place in the stream, so every
@@ -532,6 +535,8 @@ impl Transcriber {
     ) -> Output<SpeechEvent> {
         let controlled = policy.is_some();
         let neural = policy.as_ref().is_some_and(|p| p.neural);
+        // Fork: interims while speaking (`early_start.interim_ms`).
+        let live_on = policy.as_ref().is_some_and(|p| p.neural && p.interim > 0);
         let free = self.local
             && self
                 .billing
@@ -561,17 +566,42 @@ impl Transcriber {
             // Neural mode: speech went on after the pause the active request
             // covers, so its result is an interim transcript, not reusable.
             let mut interim = false;
+            // Fork: the interim taken while speaking that is in flight, with
+            // the samples it covers, and the newest one waiting for it.
+            let mut live: Option<(futures::future::BoxFuture<'_, Result<String, ModelError>>, usize)> = None;
+            let mut live_next: Option<Pcm> = None;
+            let mut live_requests = 0;
+            // Samples covered by the interim shown last, so an older result
+            // that comes back later never replaces a newer one.
+            let mut shown = 0;
+            let mut active_len = 0;
             loop {
                 tokio::select! {
                     biased;
                     chunk = chunks.next() => match chunk.transpose()? {
                         None => return Ok(()),
-                        Some(Segment::Start) => events.emit(SpeechEvent::SpeechStarted).await?,
+                        Some(Segment::Start) => {
+                            (live, live_next, shown) = (None, None, 0);
+                            events.emit(SpeechEvent::SpeechStarted).await?
+                        }
                         Some(Segment::Early(samples)) => {
+                            // A pause: this request covers more than any waiting.
+                            live_next = None;
                             if !discard {
                                 epoch = hint.epoch();
                                 interim = false;
+                                active_len = samples.len();
                                 active = Some(request(samples, prefix.is_empty()));
+                            }
+                        }
+                        Some(Segment::Live(_)) if discard => {}
+                        Some(Segment::Live(samples)) => {
+                            if live.is_none() {
+                                live_requests += 1;
+                                let len = samples.len();
+                                live = Some((request(samples, false), len));
+                            } else {
+                                live_next = Some(samples);
                             }
                         }
                         Some(Segment::Retract) => {
@@ -592,6 +622,8 @@ impl Transcriber {
                             if let Some(clips) = &mut clips {
                                 clips.extend(&samples);
                             }
+                            // The committed transcript supersedes every interim.
+                            (live, live_next, shown) = (None, None, 0);
                             if std::mem::take(&mut interim) {
                                 active = None;
                             }
@@ -624,9 +656,12 @@ impl Transcriber {
                                 let speech_ms = speech / (RATE / 1000);
                                 if let Some(reason) = dropped {
                                     tracing::info!(heard = %heard.trim(), speech_ms, reason, "Transcript dropped");
+                                } else if live_on {
+                                    tracing::debug!(heard = %heard.trim(), speech_ms, live_requests, "Transcript");
                                 } else {
                                     tracing::debug!(heard = %heard.trim(), speech_ms, "Transcript");
                                 }
+                                live_requests = 0;
                                 if let Some(clips) = &mut clips {
                                     clips.finish(&match dropped {
                                         Some(reason) => format!("dropped: {reason}\n{heard}"),
@@ -648,9 +683,15 @@ impl Transcriber {
                             Ok(done) => {
                                 let mut hypothesis = preview(&prefix);
                                 append_segment(&mut hypothesis, &done);
+                                let stale = live_on && active_len < shown;
+                                if live_on && !stale {
+                                    shown = active_len;
+                                }
                                 if std::mem::take(&mut interim) {
                                     // The utterance so far, after its retraction.
-                                    events.emit(SpeechEvent::Partial(preview(&hypothesis))).await?;
+                                    if !stale {
+                                        events.emit(SpeechEvent::Partial(preview(&hypothesis))).await?;
+                                    }
                                 } else {
                                     hint.offer(epoch, &hypothesis);
                                     events.emit(SpeechEvent::Partial(preview(&hypothesis))).await?;
@@ -659,6 +700,24 @@ impl Transcriber {
                             }
                             Err(_) if std::mem::take(&mut interim) => {}
                             Err(_) => hint.offer_failure(epoch),
+                        }
+                    }
+                    result = async { live.as_mut().unwrap().0.as_mut().await }, if live.is_some() => {
+                        let (_, len) = live.take().unwrap();
+                        match result {
+                            Ok(done) if len > shown && !discard => {
+                                shown = len;
+                                let mut hypothesis = preview(&prefix);
+                                append_segment(&mut hypothesis, &done);
+                                events.emit(SpeechEvent::Partial(preview(&hypothesis))).await?;
+                            }
+                            Ok(_) => {}
+                            Err(error) => tracing::debug!(%error, "Interim transcript failed"),
+                        }
+                        if let Some(next) = live_next.take() {
+                            live_requests += 1;
+                            let len = next.len();
+                            live = Some((request(next, false), len));
                         }
                     }
                 }
