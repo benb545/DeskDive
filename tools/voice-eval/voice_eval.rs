@@ -647,6 +647,20 @@ impl Normalizer {
     }
 }
 
+/// Length of the longest common subsequence of two word lists.
+fn common_subsequence(a: &[String], b: &[String]) -> usize {
+    let mut row = vec![0usize; b.len() + 1];
+    for x in a {
+        let mut diagonal = 0;
+        for (j, y) in b.iter().enumerate() {
+            let above = row[j + 1];
+            row[j + 1] = if x == y { diagonal + 1 } else { row[j + 1].max(row[j]) };
+            diagonal = above;
+        }
+    }
+    row[b.len()]
+}
+
 fn edit_distance(a: &[String], b: &[String]) -> usize {
     let mut row: Vec<usize> = (0..=b.len()).collect();
     for (i, x) in a.iter().enumerate() {
@@ -1273,6 +1287,7 @@ async fn interim(out: &Path, server: &str, language: Option<&str>, prompt: Optio
     // Stability: transcribe each command cut at every pause of 300 ms or more
     // (as the early path would) and compare consecutive interim transcripts.
     let (mut kept, mut compared, mut pairs) = (0usize, 0usize, 0usize);
+    let (mut in_order, mut whole) = (0usize, 0usize);
     for scene in manifest.scenes.iter().filter(|s| s.condition == "quiet") {
         let pcm = scene_pcm(out, scene);
         let item = &scene.items[0];
@@ -1293,14 +1308,26 @@ async fn interim(out: &Path, server: &str, language: Option<&str>, prompt: Optio
                 kept += same;
                 compared += prev.len();
                 pairs += 1;
-                println!("| {} | {:?} -> {:?} | {same}/{} kept |", item.id, prev.join(" "), words.join(" "), prev.len());
+                whole += usize::from(same == prev.len());
+                let common = common_subsequence(prev, &words);
+                in_order += common;
+                println!(
+                    "| {} | {:?} -> {:?} | {same}/{} kept as a prefix, {common} in order |",
+                    item.id,
+                    prev.join(" "),
+                    words.join(" "),
+                    prev.len()
+                );
             }
             previous = Some(words);
         }
     }
     println!(
-        "Earlier words unchanged between consecutive interim transcripts: {kept}/{compared} ({:.0}%) over {pairs} pairs",
-        100.0 * kept as f64 / compared.max(1) as f64
+        "Earlier words unchanged between consecutive interim transcripts: {kept}/{compared} ({:.0}%) as an unchanged \
+         prefix, {in_order}/{compared} ({:.0}%) found again in order; {whole} of {pairs} pairs kept the whole earlier \
+         transcript as a prefix",
+        100.0 * kept as f64 / compared.max(1) as f64,
+        100.0 * in_order as f64 / compared.max(1) as f64
     );
 }
 
