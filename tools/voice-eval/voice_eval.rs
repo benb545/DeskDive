@@ -1175,6 +1175,7 @@ fn early(manifest: &Manifest, runs: &[(Scene, SceneRun)]) -> (String, Vec<String
     let (mut first, mut addressed, mut command, mut finals, mut saved) = (vec![], vec![], vec![], vec![], vec![]);
     let (mut next_kept, mut next_words, mut settled_kept, mut settled) = (0, 0, 0, 0);
     let (mut requests, mut busy, mut speaking, mut commands) = (0, 0, 0, 0);
+    let (mut waits, mut waited) = (Vec::new(), 0);
     let mut lines = Vec::new();
     for (scene, run) in runs {
         for item in scene.items.iter().filter(|i| i.kind == "command" && i.wake) {
@@ -1227,6 +1228,17 @@ fn early(manifest: &Manifest, runs: &[(Scene, SceneRun)]) -> (String, Vec<String
             speaking += to - from;
             let sent = run.requests.iter().filter(|&&(a, _)| a >= from && a <= until).count();
             requests += sent;
+            // Time the requests sent after the speech (the pause's, the
+            // final's) spent behind earlier ones the server was still on.
+            let mut sorted = run.requests.clone();
+            sorted.sort_unstable();
+            let mut wait = 0;
+            for (i, &(a, b)) in sorted.iter().enumerate().filter(|(_, (a, _))| *a > to && *a <= until) {
+                let busy_until = sorted[..i].iter().map(|&(_, e)| e).max().unwrap_or(0);
+                wait += busy_until.min(b).saturating_sub(a);
+            }
+            waited += usize::from(wait > 0);
+            waits.push(ms(wait as i64));
             let show = |v: Option<i64>| v.map_or("-".to_string(), |v| format!("{v:+}"));
             lines.push(format!(
                 "| {} | {} | {} | {} | {} | {} | {} | {}% |",
@@ -1246,7 +1258,8 @@ fn early(manifest: &Manifest, runs: &[(Scene, SceneRun)]) -> (String, Vec<String
         "early start, ms from the end of speech (median): first interim {} ({} of {commands}) | first addressed {} ({}) | \
          two command words agreed twice {} ({}) | final {} ({}) | final minus that {} | command words kept by the next interim \
          {next_kept}/{next_words} ({:.0}%) | words two interims agreed on that the final kept {settled_kept}/{settled} \
-         ({:.0}%) | requests per command {:.1} | recognizer busy while speaking {:.0}%",
+         ({:.0}%) | requests per command {:.1} | recognizer busy while speaking {:.0}% | after the speech, requests \
+         waited behind earlier ones {} ms median, {} ms worst ({waited} of {commands} commands waited)",
         median(first.clone()),
         first.len(),
         median(addressed.clone()),
@@ -1260,6 +1273,8 @@ fn early(manifest: &Manifest, runs: &[(Scene, SceneRun)]) -> (String, Vec<String
         pct(settled_kept, settled),
         requests as f64 / commands.max(1) as f64,
         pct(busy, speaking),
+        median(waits.clone()),
+        waits.iter().max().map_or("-".to_string(), |m| format!("{m:+}")),
     );
     (summary, lines)
 }

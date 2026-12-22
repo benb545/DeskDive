@@ -57,6 +57,12 @@ const LIVE_SPAN: usize = RATE * 8;
 /// ends mid-word, sometimes loops on it for two seconds.
 const CUT_SEARCH: usize = RATE * 3 / 10;
 const CUT_WINDOW: usize = RATE / 50;
+/// An interim is taken while speaking only while the voice is this sure.
+/// Words score 0.85 to 0.96; after the last one the score sinks below 0.8
+/// within about 150 ms but stays above `SUSTAIN` for 200 to 900 ms, and a
+/// clip taken then only delays the pause's own request behind it (whisper
+/// serves one request at a time and finishes those it was told to drop).
+const LIVE_VOICE: f32 = 0.8;
 
 /// Earshot's probabilities, smoothed over a few frames.
 pub(super) struct Voice {
@@ -356,7 +362,7 @@ pub(super) fn segments(
             if cadence > 0
                 && local
                 && started
-                && quiet == 0
+                && probability >= LIVE_VOICE
                 && !rolled
                 && samples.len() >= next_live
                 && samples.len() <= LIVE_SPAN
@@ -594,3 +600,4 @@ mod tests {
         assert_eq!(trimmed(&samples[..10], RATE).len(), 0);
     }
 }
+

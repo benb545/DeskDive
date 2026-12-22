@@ -28,6 +28,9 @@ pub(super) const MAX_SAMPLES: usize = RATE * 30;
 const SILENCE: usize = RATE * 2 / 5;
 const PREVIEW_CHARS: usize = 512;
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(100);
+/// Fork: the longest an interim taken while speaking waits for the one in
+/// flight before it is dropped (`early_start.interim_ms`).
+const LIVE_WAIT: Duration = Duration::from_millis(250);
 
 fn stream_rejected(message: &str) -> bool {
     let status = message
@@ -569,7 +572,7 @@ impl Transcriber {
             // Fork: the interim taken while speaking that is in flight, with
             // the samples it covers, and the newest one waiting for it.
             let mut live: Option<(futures::future::BoxFuture<'_, Result<String, ModelError>>, usize)> = None;
-            let mut live_next: Option<Pcm> = None;
+            let mut live_next: Option<(Pcm, std::time::Instant)> = None;
             let mut live_requests = 0;
             // Samples covered by the interim shown last, so an older result
             // that comes back later never replaces a newer one.
@@ -601,7 +604,7 @@ impl Transcriber {
                                 let len = samples.len();
                                 live = Some((request(samples, false), len));
                             } else {
-                                live_next = Some(samples);
+                                live_next = Some((samples, std::time::Instant::now()));
                             }
                         }
                         Some(Segment::Retract) => {
@@ -714,7 +717,9 @@ impl Transcriber {
                             Ok(_) => {}
                             Err(error) => tracing::debug!(%error, "Interim transcript failed"),
                         }
-                        if let Some(next) = live_next.take() {
+                        // One that waited long may have been cut just before the
+                        // user stopped, and would delay the pause's request.
+                        if let Some((next, _)) = live_next.take().filter(|(_, at)| at.elapsed() <= LIVE_WAIT) {
                             live_requests += 1;
                             let len = next.len();
                             live = Some((request(next, false), len));

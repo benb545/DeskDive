@@ -37,8 +37,14 @@ fn context() -> Ctx {
 /// formants in 250 ms syllables, which the neural detector hears as speech.
 fn voice(seconds: f32, level: f32) -> Vec<i16> {
     let n = (seconds * 16_000.0) as usize;
-    let vowels = [(730.0, 1090.0, 2440.0), (270.0, 2290.0, 3010.0), (300.0, 870.0, 2240.0), (530.0, 1840.0, 2480.0)];
-    let (mut out, mut phase, mut state, mut seed) = (Vec::with_capacity(n), 0.0f32, [[0.0f32; 2]; 3], 12345u32);
+    let vowels = [
+        (730.0, 1090.0, 2440.0),
+        (270.0, 2290.0, 3010.0),
+        (300.0, 870.0, 2240.0),
+        (530.0, 1840.0, 2480.0),
+    ];
+    let (mut out, mut phase, mut state, mut seed) =
+        (Vec::with_capacity(n), 0.0f32, [[0.0f32; 2]; 3], 12345u32);
     for i in 0..n {
         let t = i as f32 / 16_000.0;
         let (f1, f2, f3) = vowels[(t / 0.25) as usize % vowels.len()];
@@ -53,12 +59,20 @@ fn voice(seconds: f32, level: f32) -> Vec<i16> {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         let noise = (seed >> 9) as f32 / (1u32 << 23) as f32 - 0.5;
         let voiced = within < 0.18;
-        let envelope = if voiced { (std::f32::consts::PI * within / 0.18).sin() } else { 0.15 };
+        let envelope = if voiced {
+            (std::f32::consts::PI * within / 0.18).sin()
+        } else {
+            0.15
+        };
         let source = if voiced { pulse * 30.0 } else { noise * 0.6 };
         let mut y = 0.0;
-        for (k, (f, bandwidth)) in [(f1, 80.0), (f2, 100.0), (f3, 120.0)].into_iter().enumerate() {
+        for (k, (f, bandwidth)) in [(f1, 80.0), (f2, 100.0), (f3, 120.0)]
+            .into_iter()
+            .enumerate()
+        {
             let r = (-std::f32::consts::PI * bandwidth / 16_000.0).exp();
-            let v = source * (1.0 - r) + 2.0 * r * (std::f32::consts::TAU * f / 16_000.0).cos() * state[k][0]
+            let v = source * (1.0 - r)
+                + 2.0 * r * (std::f32::consts::TAU * f / 16_000.0).cos() * state[k][0]
                 - r * r * state[k][1];
             state[k] = [v, state[k][0]];
             y += v;
@@ -66,7 +80,9 @@ fn voice(seconds: f32, level: f32) -> Vec<i16> {
         out.push(y * envelope);
     }
     let rms = (out.iter().map(|s| s * s).sum::<f32>() / n as f32).sqrt();
-    out.iter().map(|s| (s * level / rms).round() as i16).collect()
+    out.iter()
+        .map(|s| (s * level / rms).round() as i16)
+        .collect()
 }
 
 fn hiss(seconds: f32, rms: f32, seed: u32) -> Vec<i16> {
@@ -126,7 +142,9 @@ async fn recognizer(delay: Duration) -> (Arc<dyn Speech>, Arc<Mutex<Vec<Seen>>>)
     let log = seen.clone();
     tokio::spawn(async move {
         loop {
-            let Ok((socket, _)) = listener.accept().await else { return };
+            let Ok((socket, _)) = listener.accept().await else {
+                return;
+            };
             let log = log.clone();
             tokio::spawn(async move {
                 let mut socket = BufReader::new(socket);
@@ -147,10 +165,16 @@ async fn recognizer(delay: Duration) -> (Arc<dyn Speech>, Arc<Mutex<Vec<Seen>>>)
                     return;
                 }
                 let start = body.windows(4).position(|w| w == b"RIFF").unwrap();
-                let samples = u32::from_le_bytes(body[start + 40..start + 44].try_into().unwrap()) as usize / 2;
+                let samples = u32::from_le_bytes(body[start + 40..start + 44].try_into().unwrap())
+                    as usize
+                    / 2;
                 let index = {
                     let mut log = log.lock().unwrap();
-                    log.push(Seen { samples, arrived: Instant::now(), answered: None });
+                    log.push(Seen {
+                        samples,
+                        arrived: Instant::now(),
+                        answered: None,
+                    });
                     log.len() - 1
                 };
                 tokio::time::sleep(delay).await;
@@ -169,7 +193,12 @@ async fn recognizer(delay: Duration) -> (Arc<dyn Speech>, Arc<Mutex<Vec<Seen>>>)
 
 /// Feeds the audio at `speed` times real time and returns every event up to
 /// the end of the utterance.
-async fn hear(stt: &dyn Speech, config: &ControlConfig, pcm: Vec<i16>, speed: u32) -> Vec<SpeechEvent> {
+async fn hear(
+    stt: &dyn Speech,
+    config: &ControlConfig,
+    pcm: Vec<i16>,
+    speed: u32,
+) -> Vec<SpeechEvent> {
     let (mic, rx) = unbounded();
     let mut events = speech::open_controlled(stt, context(), rx.boxed(), config);
     let feeder = tokio::spawn(async move {
@@ -182,8 +211,9 @@ async fn hear(stt: &dyn Speech, config: &ControlConfig, pcm: Vec<i16>, speed: u3
         drop(mic);
     });
     let mut seen = Vec::new();
-    while let Ok(Some(event)) =
-        tokio::time::timeout(Duration::from_secs(10), events.try_next()).await.map(Result::unwrap)
+    while let Ok(Some(event)) = tokio::time::timeout(Duration::from_secs(10), events.try_next())
+        .await
+        .map(Result::unwrap)
     {
         let ended = event == SpeechEvent::SpeechEnded;
         seen.push(event);
@@ -196,7 +226,12 @@ async fn hear(stt: &dyn Speech, config: &ControlConfig, pcm: Vec<i16>, speed: u3
 }
 
 fn utterance(seconds: f32) -> Vec<i16> {
-    [hiss(1.0, 180.0, 21), voice(seconds, 450.0), hiss(3.0, 180.0, 22)].concat()
+    [
+        hiss(1.0, 180.0, 21),
+        voice(seconds, 450.0),
+        hiss(3.0, 180.0, 22),
+    ]
+    .concat()
 }
 
 #[tokio::test]
@@ -212,10 +247,16 @@ async fn interims_follow_the_speech_at_the_set_cadence() {
     // 300 ms searched for a quiet place to cut.
     for pair in live.windows(2) {
         let step = pair[1] as i64 - pair[0] as i64;
-        assert!((RATE as i64 * 2 / 10..=RATE as i64 * 8 / 10).contains(&step), "{live:?}");
+        assert!(
+            (RATE as i64 * 2 / 10..=RATE as i64 * 8 / 10).contains(&step),
+            "{live:?}"
+        );
     }
     // Every answer is offered, in order, as the utterance so far, then the final.
-    let partials: Vec<&SpeechEvent> = events.iter().filter(|e| matches!(e, SpeechEvent::Partial(t) if !t.is_empty())).collect();
+    let partials: Vec<&SpeechEvent> = events
+        .iter()
+        .filter(|e| matches!(e, SpeechEvent::Partial(t) if !t.is_empty()))
+        .collect();
     for samples in &live {
         assert!(
             partials.contains(&&SpeechEvent::Partial(format!("heard {samples}"))),
@@ -224,7 +265,10 @@ async fn interims_follow_the_speech_at_the_set_cadence() {
     }
     assert!(last.samples > *live.last().unwrap());
     assert_eq!(events.last(), Some(&SpeechEvent::SpeechEnded));
-    assert_eq!(events[events.len() - 2], SpeechEvent::Final(format!("heard {}", last.samples)));
+    assert_eq!(
+        events[events.len() - 2],
+        SpeechEvent::Final(format!("heard {}", last.samples))
+    );
 }
 
 #[tokio::test]
@@ -253,7 +297,10 @@ async fn one_interim_at_a_time_and_only_the_newest_audio_waits() {
         })
         .collect();
     assert!(shown.windows(2).all(|w| w[0] < w[1]), "{shown:?}");
-    assert!(matches!(events[events.len() - 2], SpeechEvent::Final(_)), "{events:?}");
+    assert!(
+        matches!(events[events.len() - 2], SpeechEvent::Final(_)),
+        "{events:?}"
+    );
 }
 
 #[tokio::test]
@@ -282,17 +329,28 @@ async fn no_interims_after_eight_seconds_of_one_utterance() {
     let seen = seen.lock().unwrap().clone();
     let (live, last) = split(&seen);
     let live: Vec<usize> = live.iter().map(|s| s.samples).collect();
-    assert!(live.len() >= 6 && live.iter().all(|&n| n <= 8 * RATE), "{live:?}");
+    assert!(
+        live.len() >= 6 && live.iter().all(|&n| n <= 8 * RATE),
+        "{live:?}"
+    );
     assert!(last.samples > 12 * RATE, "{seen:?}");
 }
 
 #[test]
 fn interims_need_the_neural_detector_and_a_sane_cadence() {
-    let config = |control: &str| AppConfig::from_toml_str(&format!("version = 1\n[routing]\n[control]\n{control}"));
-    assert!(config("speech_sensitivity = \"neural\"\n[control.early_start]\ninterim_ms = 700").is_ok());
-    assert!(config("speech_sensitivity = \"neural\"\n[control.early_start]\ninterim_ms = 0").is_ok());
+    let config = |control: &str| {
+        AppConfig::from_toml_str(&format!("version = 1\n[routing]\n[control]\n{control}"))
+    };
+    assert!(
+        config("speech_sensitivity = \"neural\"\n[control.early_start]\ninterim_ms = 700").is_ok()
+    );
+    assert!(
+        config("speech_sensitivity = \"neural\"\n[control.early_start]\ninterim_ms = 0").is_ok()
+    );
     assert!(config("[control.early_start]\ninterim_ms = 700").is_err());
-    assert!(config("speech_sensitivity = \"neural\"\n[control.early_start]\ninterim_ms = 50").is_err());
+    assert!(
+        config("speech_sensitivity = \"neural\"\n[control.early_start]\ninterim_ms = 50").is_err()
+    );
     assert!(config("[control.early_start]\nmode = \"speculate\"").is_ok());
     assert!(config("[control.early_start]\nmode = \"act\"").is_err());
 }
@@ -300,9 +358,48 @@ fn interims_need_the_neural_detector_and_a_sane_cadence() {
 #[test]
 fn two_interims_agree_on_their_leading_words() {
     use speech::agreed_words;
-    assert_eq!(agreed_words("Claude, open Chrome", "claude open Chrome and go"), 3);
-    assert_eq!(agreed_words("Claude, open Crome", "Claude, open Chrome and"), 2);
+    assert_eq!(
+        agreed_words("Claude, open Chrome", "claude open Chrome and go"),
+        3
+    );
+    assert_eq!(
+        agreed_words("Claude, open Crome", "Claude, open Chrome and"),
+        2
+    );
     assert_eq!(agreed_words("קלוד, תפתח את", "קלוד תפתח את Chrome"), 3);
     assert_eq!(agreed_words("", "Claude"), 0);
     assert_eq!(agreed_words("Claude, open the", "Claude."), 1);
+}
+
+/// The detector keeps scoring voice for a few hundred milliseconds after the
+/// last sound. An interim taken then would only hold up the pause's own
+/// request at the recognizer, so none is.
+#[tokio::test]
+async fn no_interim_is_taken_once_the_voice_has_stopped() {
+    let (stt, seen) = recognizer(Duration::ZERO).await;
+    // A cadence of one frame: an interim is due at every chance.
+    let config = neural(16);
+    let events = hear(stt.as_ref(), &config, utterance(3.0), 4).await;
+    let seen = seen.lock().unwrap().clone();
+    let (live, last) = split(&seen);
+    assert!(!live.is_empty(), "{seen:?}");
+    // Samples count from 600 ms before the onset, which the detector finds
+    // 48 ms or more into the voice at 1 s: the voice ends at most this far in.
+    let voice_end = RATE * 4 - (RATE + 3 * 256 - RATE * 3 / 5);
+    let hangover = last.samples - RATE * 3 / 10 - voice_end;
+    assert!(
+        hangover > RATE / 10,
+        "the detector lingers: {hangover} samples"
+    );
+    for request in live {
+        assert!(
+            request.samples <= voice_end,
+            "{} > {voice_end}: {seen:?}",
+            request.samples
+        );
+    }
+    assert!(
+        matches!(events[events.len() - 2], SpeechEvent::Final(_)),
+        "{events:?}"
+    );
 }
