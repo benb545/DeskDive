@@ -140,6 +140,8 @@ pub(super) struct Owner {
     caption: caption::Captions,
     /// Fork: recent physical pointer motion, for `pointer_takeover`.
     pointer_travel: takeover::PointerTravel,
+    /// Fork: a drag that started on DeskDive's own windows.
+    overlay_drag: takeover::OverlayDrag,
     /// Fork: the command physical input paused, for Resume or "continue".
     paused_task: Option<takeover::PausedTask>,
     review_observation: Option<u64>,
@@ -260,6 +262,7 @@ impl Owner {
             has_partial: false,
             caption: Default::default(),
             pointer_travel: Default::default(),
+            overlay_drag: Default::default(),
             paused_task: None,
             review_observation: None,
             instant_turn: false,
@@ -770,6 +773,14 @@ impl Owner {
             self.early_abandon("the user clicked, scrolled or pressed a key");
         }
         let motion = matches!(event.kind, InputKind::Motion { .. });
+        if let InputKind::Button {
+            button,
+            pressed,
+            on_overlay,
+        } = event.kind
+        {
+            self.overlay_drag.button(button, pressed, on_overlay);
+        }
         let (input, cause) = match &event.kind {
             InputKind::Motion { .. } => ("pointer motion", takeover::Takeover::Motion),
             InputKind::Button { .. } => ("mouse button", takeover::Takeover::Button),
@@ -822,8 +833,10 @@ impl Owner {
             }
             InputKind::Key { pressed, .. } => pressed,
             // The user must be able to move the pointer to a trusted decision.
+            // Fork: and to drag the Pill, the orb or a card, in every mode.
             InputKind::Motion { dx, dy } => {
                 running
+                    && !self.overlay_drag.held()
                     && self.overlay.active_trusted().is_none()
                     && self.pointer_takes_over(event.at, dx, dy)
             }

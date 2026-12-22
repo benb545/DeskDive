@@ -89,6 +89,32 @@ impl PointerTravel {
     }
 }
 
+/// Fork: mouse buttons pressed on DeskDive's own windows (the Pill, Jupie's
+/// orb, the quick panel, a card) and still held. Pointer motion meanwhile
+/// drags DeskDive's window, it does not take the desktop back.
+#[derive(Default)]
+pub(super) struct OverlayDrag(u8);
+
+impl OverlayDrag {
+    pub(super) fn button(&mut self, button: MouseButton, pressed: bool, on_overlay: bool) {
+        let bit = match button {
+            MouseButton::Left => 1,
+            MouseButton::Right => 2,
+            MouseButton::Middle => 4,
+        };
+        // A press elsewhere also ends a hold whose release went missing.
+        if pressed && on_overlay {
+            self.0 |= bit;
+        } else {
+            self.0 &= !bit;
+        }
+    }
+
+    pub(super) fn held(&self) -> bool {
+        self.0 != 0
+    }
+}
+
 /// "continue", "go on", "המשך", alone after the wake word.
 fn continue_word(command: &str) -> bool {
     let words: Vec<String> = command

@@ -327,6 +327,95 @@ async fn buttons_keys_scroll_and_escape_pause_in_every_mode() {
     }
 }
 
+/// Fork: a drag that starts on DeskDive's own windows (the Pill, Jupie's
+/// orb, the quick panel, a card) moves that window, in every mode. Motion
+/// after the button is let go counts as before.
+#[tokio::test]
+async fn a_drag_that_starts_on_the_overlay_is_not_a_takeover() {
+    use deskdive::config::PointerTakeover::*;
+    let press = |button, pressed, on_overlay| InputKind::Button {
+        button,
+        pressed,
+        on_overlay,
+    };
+    for mode in [Any, Deliberate] {
+        let recorder = Recorder::listening(false);
+        let io = &recorder.io;
+        let control = running(&recorder, Case::BeforeAToolCall, |c| {
+            c.pointer_takeover = mode
+        })
+        .await;
+        // Pressed on the orb and dragged across the screen.
+        io.physical(press(MouseButton::Left, true, true));
+        for _ in 0..12 {
+            io.physical(InputKind::Motion { dx: 40.0, dy: 10.0 });
+        }
+        // A second button pressed and let go on the way keeps the drag.
+        io.physical(press(MouseButton::Right, true, true));
+        io.physical(press(MouseButton::Right, false, false));
+        for _ in 0..12 {
+            io.physical(InputKind::Motion { dx: -40.0, dy: 10.0 });
+        }
+        // Released away from where it started.
+        io.physical(press(MouseButton::Left, false, false));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            control.status().await.unwrap().state,
+            SessionState::Running,
+            "{mode:?}"
+        );
+        assert!(notices(&recorder).is_empty(), "{mode:?}");
+        // Let go: the hand moving on takes the desktop back as before.
+        for _ in 0..6 {
+            io.physical(InputKind::Motion { dx: 30.0, dy: 6.0 });
+        }
+        state_is(&control, SessionState::Paused).await;
+        assert_eq!(
+            notices(&recorder),
+            ["You moved the mouse. Say \u{201c}Claude, continue\u{201d}"],
+            "{mode:?}"
+        );
+    }
+    // A press elsewhere is a click, and the drag it starts still pauses.
+    let recorder = Recorder::listening(false);
+    let io = &recorder.io;
+    let control = running(&recorder, Case::BeforeAToolCall, |_| {}).await;
+    io.physical(press(MouseButton::Left, true, false));
+    state_is(&control, SessionState::Paused).await;
+    assert_eq!(
+        notices(&recorder),
+        ["You clicked. Say \u{201c}Claude, continue\u{201d}"]
+    );
+}
+
+/// A press on the overlay whose release went missing does not hold off
+/// takeovers for good: the next press elsewhere ends it.
+#[tokio::test]
+async fn a_lost_release_ends_at_the_next_press() {
+    let recorder = Recorder::listening(false);
+    let io = &recorder.io;
+    let control = running(&recorder, Case::BeforeAToolCall, |_| {}).await;
+    io.physical(InputKind::Button {
+        button: MouseButton::Left,
+        pressed: true,
+        on_overlay: true,
+    });
+    io.physical(InputKind::Button {
+        button: MouseButton::Left,
+        pressed: true,
+        on_overlay: false,
+    });
+    state_is(&control, SessionState::Paused).await;
+    control.resume().await.unwrap();
+    state_is(&control, SessionState::Running).await;
+    nudge(io);
+    state_is(&control, SessionState::Paused).await;
+    assert_eq!(
+        notices(&recorder).last().unwrap(),
+        "You moved the mouse. Say \u{201c}Claude, continue\u{201d}"
+    );
+}
+
 #[test]
 fn pointer_takeover_is_a_control_setting() {
     use deskdive::config::{AppConfig, PointerTakeover};
