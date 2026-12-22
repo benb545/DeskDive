@@ -195,6 +195,8 @@ pub struct PillLayout {
     pub(super) muted: bool,
     pub(super) recording: Option<RecordingMark>,
     live_width: u32,
+    /// The Jupie face replaces the Pill (`HudStyle::Jupie`).
+    pub(super) jupie: Option<super::jupie::JupieLayout>,
 }
 
 #[derive(Debug, Clone)]
@@ -374,6 +376,7 @@ impl PillLayout {
             muted: false,
             recording: None,
             live_width: 0,
+            jupie: None,
         };
         // The card keeps a 32 LU circular Stop in its header.
         let stop_w = BUTTON;
@@ -591,10 +594,16 @@ impl PillLayout {
     }
 
     pub(super) fn radius(&self) -> u32 {
+        if let Some(j) = &self.jupie {
+            return j.radius();
+        }
         (if self.card.is_some() { 18. } else { 22. } * self.scale).round() as u32
     }
 
     pub(super) fn contains(&self, x: i32, y: i32) -> bool {
+        if let Some(j) = &self.jupie {
+            return j.hits(x, y);
+        }
         InputShape {
             rect: rect(0, 0, self.bounds.width, self.bounds.height),
             radius_px: self.radius(),

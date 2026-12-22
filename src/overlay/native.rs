@@ -60,6 +60,7 @@ pub(super) use super::{DrawUpdate, Surfaces};
 
 mod platform;
 pub(super) use platform::*;
+mod character;
 mod chrome;
 use super::panel::QuickPanel;
 use crate::{
@@ -168,6 +169,8 @@ struct Shared {
     feedback: Arc<Mutex<FeedbackInbox>>,
     trail: Arc<Mutex<MotionTrail>>,
     diagnostics: Arc<Mutex<Option<(f32, CaptureStrategy)>>>,
+    character: Arc<Mutex<super::jupie::Inputs>>,
+    indicator: Arc<Mutex<Option<super::jupie::Indicator>>>,
 }
 
 pub struct NativeOverlay {
@@ -491,6 +494,33 @@ impl Overlay for NativeOverlay {
         self.shared.trail.lock().unwrap().enable(enabled);
         self.wake();
     }
+    fn set_voice_level(&self, level: f32) {
+        let level = if level.is_finite() { level.clamp(0., 1.) } else { 0. };
+        let mut inputs = self.shared.character.lock().unwrap();
+        let quiet = level == 0. && inputs.level != 0.;
+        if !inputs.active || (!quiet && (inputs.level - level).abs() < 0.01) {
+            inputs.level = level;
+            return;
+        }
+        inputs.level = level;
+        inputs.changed = true;
+        drop(inputs);
+        self.wake();
+    }
+    fn reply_shown(&self, chars: usize) {
+        let mut inputs = self.shared.character.lock().unwrap();
+        if !inputs.active || chars == 0 {
+            return;
+        }
+        inputs.reply += chars;
+        inputs.reply_at = Some(Instant::now());
+        inputs.changed = true;
+        drop(inputs);
+        self.wake();
+    }
+    fn indicator(&self) -> Option<super::jupie::Indicator> {
+        self.shared.indicator.lock().unwrap().clone()
+    }
     fn start_visual_replay(&self, steps: HistorySteps) -> BoxFuture<'_, ResultOf<()>> {
         self.request(Command::Replay(steps))
     }
@@ -603,6 +633,8 @@ struct Hud<S> {
     captions: Captions,
     /// The caption moved in the last frame: draw the next one at this time.
     caption_frame: Option<Instant>,
+    /// The Jupie face (`HudStyle::Jupie`).
+    character: character::CharacterState,
 }
 
 impl<S: Surfaces> Hud<S> {
@@ -681,6 +713,7 @@ impl<S: Surfaces> Hud<S> {
             fade: None,
             captions: Captions::default(),
             caption_frame: None,
+            character: Default::default(),
         }
     }
 
@@ -1280,6 +1313,7 @@ impl<S: Surfaces> Hud<S> {
             &self.options,
             &mut layout,
         );
+        self.configure_jupie(&scene.pill, &mut layout);
         if self.canvas_presentation == self.context.presentation
             && let Some(previous) = self.layout.as_ref().and_then(|l| l.card.as_ref())
             && let Some(card) = &mut layout.card
@@ -1403,7 +1437,10 @@ impl<S: Surfaces> Hud<S> {
             self.captions.reset();
             self.caption_frame = None;
         }
-        if repaint && !compact {
+        let mut jupie_dirty = false;
+        if layout.jupie.is_some() {
+            jupie_dirty = self.paint_jupie(now, repaint)?;
+        } else if repaint && !compact {
             layout.muted = self.chrome.model.settings.muted;
             let caption = if self.captions.active() {
                 let metrics = self.renderer.caption_metrics(layout);
@@ -1516,6 +1553,10 @@ impl<S: Surfaces> Hud<S> {
                 _ => fresh,
             });
         }
+        // The Jupie face painted through &mut self: borrow again.
+        let scene = self.scene.as_ref().unwrap();
+        let state = &scene.pill;
+        let layout = self.layout.as_ref().unwrap();
         let partial = self.windows.supports_partial_canvas_updates();
         let mut cues = self.animation.cues(now, partial);
         if !self.live
@@ -1559,7 +1600,7 @@ impl<S: Surfaces> Hud<S> {
         );
         let pill = self.pill.as_ref().unwrap();
         let panel_dirty = self.last_panel_gen != Some(self.chrome.panel_gen);
-        if full || repaint || panel_dirty || !damage.is_empty() {
+        if full || repaint || jupie_dirty || panel_dirty || !damage.is_empty() {
             let face = if matches!(state, PillState::Reviewing(_))
                 || matches!(self.context.presentation, HudPresentation::Trusted(_))
             {
@@ -1593,7 +1634,7 @@ impl<S: Surfaces> Hud<S> {
                 pill,
                 panel: self.chrome.view.as_ref().map(|p| (&p.pixels, p.bounds)),
                 panel_dirty,
-                pill_dirty: repaint,
+                pill_dirty: repaint || jupie_dirty,
                 pill_damage: None,
                 dock_id: &self.dock_id,
                 face,
@@ -1881,6 +1922,9 @@ impl<S: Surfaces> Hud<S> {
         let Some(layout) = &self.layout else {
             return Ok(());
         };
+        if let Some(position) = self.jupie_drag(layout, (left, top), pointer) {
+            return self.move_to(position);
+        }
         let displays = &self.renderer.displays;
         let Some(target) = displays
             .iter()
@@ -2194,6 +2238,9 @@ impl<S: Surfaces> Hud<S> {
             for at in self.caption_frame.into_iter().chain(self.captions.next_event()) {
                 until(at);
             }
+            if let Some(at) = self.jupie_next(now) {
+                until(at);
+            }
         }
         wait
     }
@@ -2249,6 +2296,7 @@ impl<S: Surfaces> Hud<S> {
             || pending
             || self.deferred
             || (self.pending_remap && self.animation.active())
+            || self.jupie_due(now)
         {
             self.paint(now, repaint || self.deferred, self.deferred)?;
             self.deferred = false;

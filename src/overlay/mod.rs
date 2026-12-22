@@ -13,6 +13,7 @@ mod fake;
 #[cfg(test)]
 mod gallery;
 pub mod hud_snapshot;
+pub mod jupie;
 mod layout;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -410,6 +411,14 @@ trait Surfaces {
     }
     /// Show the drag affordance over the Pill body.
     fn set_pill_cursor(&mut self, _cursor: PillCursor) {}
+    /// The backend shows the Jupie character page (`HudStyle::Jupie`).
+    /// Without it that style shows the Pill.
+    fn supports_character(&self) -> bool {
+        false
+    }
+    /// Where the character page goes and what it is told, with the next
+    /// draw when its place changes, at once when only scripts are new.
+    fn set_character(&mut self, _frame: jupie::CharacterFrame) {}
     fn displays(&self) -> ResultOf<Vec<crate::desktop::MonitorInfo>>;
     fn ui_scale(&self, display: &crate::desktop::MonitorInfo) -> ResultOf<f32> {
         Ok(display.scale_factor as f32)
@@ -655,6 +664,17 @@ pub trait Overlay: Send + Sync {
     fn invalidate_feedback(&self, _generation_id: u64) {}
     fn feedback(&self, _cue: HudCue) {}
     fn set_motion_trail(&self, _enabled: bool) {}
+    /// The microphone level, 0 to 1, about 15 times a second while the
+    /// microphone is open. Moves Jupie's aura and mouth; other faces ignore it.
+    fn set_voice_level(&self, _level: f32) {}
+    /// `chars` characters of a text reply were just shown. Jupie speaks while
+    /// a reply streams in; other faces ignore it.
+    fn reply_shown(&self, _chars: usize) {}
+    /// Where the Jupie indicator is and which way message cards should stack
+    /// from it. None for the other faces and before the first frame.
+    fn indicator(&self) -> Option<jupie::Indicator> {
+        None
+    }
     fn start_visual_replay(
         &self,
         _steps: crate::telemetry::history::HistorySteps,

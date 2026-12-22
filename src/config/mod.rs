@@ -352,6 +352,8 @@ pub enum HudStyle {
     #[default]
     Pill,
     TrayOnly,
+    /// The animated orb character with a caption pill (macOS; else the Pill).
+    Jupie,
 }
 
 /// Where the user dragged the Pill: a display and the Pill's offset inside

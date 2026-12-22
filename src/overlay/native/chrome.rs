@@ -186,7 +186,9 @@ impl Chrome {
         options: &HudOptions,
     ) -> bool {
         // A stopped session shows the standalone Pill and its Start control.
-        live && self.resolved_style(options.style) != HudStyle::Pill
+        let style = self.resolved_style(options.style);
+        live && style != HudStyle::Pill
+            && style != HudStyle::Jupie
             && *state != PillState::Terminated
             && Self::allows_panel(state, presentation)
     }
@@ -227,6 +229,9 @@ impl Chrome {
         }
     }
     pub fn input(&self, layout: &PillLayout) -> Option<Rect> {
+        if let Some(j) = &layout.jupie {
+            return Some(j.hit);
+        }
         if !self.compact {
             return Some(Rect {
                 x: 0,
@@ -318,7 +323,9 @@ impl Chrome {
         if model.available_skins.is_empty() {
             model.available_skins.clone_from(&self.available);
         }
-        let anchor = if self.compact {
+        let anchor = if let Some(j) = &layout.jupie {
+            j.orb_in(layout.bounds)
+        } else if self.compact {
             companion::CompanionGeometry::docked(layout.host, options.anchor, layout.scale, 0.)
                 .sprite_bounds
         } else {

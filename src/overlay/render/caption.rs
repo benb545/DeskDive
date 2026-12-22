@@ -106,6 +106,14 @@ impl Renderer {
             }
         };
         let full = layout.speech_cap() as f32;
+        if let Some(j) = &layout.jupie {
+            // Jupie's caption pill has its own widest text area.
+            return RowMetrics {
+                area: j.text_max as f32,
+                gap,
+                scale,
+            };
+        }
         RowMetrics {
             area: layout.status.width as f32 + full - layout.bounds.width as f32,
             gap,

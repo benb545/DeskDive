@@ -213,6 +213,15 @@ const MIN_WIDTH: f32 = 272.;
 const MAX_WIDTH: f32 = 340.;
 
 fn position(style: HudStyle, anchor: Rect, host: Rect, width: u32, height: u32, s: f32) -> Rect {
+    if style == HudStyle::Jupie {
+        // The anchor is Jupie's character box, centred on the orb.
+        let center = (
+            anchor.x + (anchor.width / 2) as i32,
+            anchor.y + (anchor.height / 2) as i32,
+        );
+        let side = crate::overlay::jupie::geometry::side_for(center, host);
+        return crate::overlay::jupie::geometry::menu(center, side, (width, height), host, s).rect;
+    }
     let gap = (8. * s).round() as i32;
     let right = host.x + host.width as i32;
     let bottom = host.y + host.height as i32;
