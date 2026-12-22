@@ -60,6 +60,10 @@ pub struct Harness {
     pub preview_ack: tokio::sync::Mutex<()>,
     pub brains: Mutex<Vec<(Ctx, UnboundedSender<BrainEvent>)>>,
     pub retired: Mutex<Vec<String>>,
+    /// Sessions whose conversation the user ended.
+    pub ended: Mutex<Vec<String>>,
+    /// Requested compactions, answered by the test.
+    pub compactions: Mutex<Vec<futures::channel::oneshot::Sender<Result<Compaction, ModelError>>>>,
     pub brain_inputs: Arc<Mutex<Vec<BrainInput>>>,
     pub goals: Mutex<Vec<MotorGoal>>,
     pub motor_events: Mutex<Option<Vec<MotorEvent>>>,
@@ -386,6 +390,18 @@ impl Brain for Harness {
         Box::pin(async move {
             self.retired.lock().unwrap().push(session_id.into());
         })
+    }
+
+    fn end_conversation<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            self.ended.lock().unwrap().push(session_id.into());
+        })
+    }
+
+    fn compact<'a>(&'a self, _session_id: &'a str) -> BoxFuture<'a, Result<Compaction, ModelError>> {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        self.compactions.lock().unwrap().push(tx);
+        Box::pin(async move { rx.await.unwrap_or(Err(ModelError::Cancelled)) })
     }
 
     fn open(&self, ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {

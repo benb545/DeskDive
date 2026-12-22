@@ -20,6 +20,8 @@ pub enum PanelAction {
     Stop,
     ToggleMute,
     ResetSession,
+    /// Replace the brain's conversation with a summary of itself.
+    CompactConversation,
     ShowAgentPermission,
     SelectSkin(SkinId),
     SetLocale(Locale),

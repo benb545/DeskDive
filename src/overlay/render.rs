@@ -454,6 +454,7 @@ pub(super) fn phase_label(phase: Option<HudPhase>) -> MsgKey {
         Some(HudPhase::Scrolling) => PhaseScrolling,
         Some(HudPhase::Typing) => PhaseTyping,
         Some(HudPhase::Checking) => PhaseChecking,
+        Some(HudPhase::Compacting) => PhaseCompacting,
         None => StatusRunning,
     }
 }

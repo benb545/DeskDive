@@ -125,6 +125,9 @@ impl Owner {
         if matches!(self.status.state, Terminated | Paused) {
             return Err(ControlError::Blocked(self.status.state));
         }
+        if self.compacting() {
+            return Err(ControlError::InvalidRequest(super::compaction::COMPACTING.into()));
+        }
         self.interrupt(Editing).await
     }
 
@@ -277,6 +280,14 @@ impl Owner {
         };
         self.overlay.invalidate_feedback(self.status.generation_id);
         self.retire_generation();
+        self.cancel_compaction();
+        if state == Terminated {
+            // Stopping ends the conversation. A pause keeps it for the next command.
+            self.models
+                .brain
+                .end_conversation(&self.status.session_id)
+                .await;
+        }
         if let Some(mut microphone) = microphone {
             microphone.forget_turn();
             self.speech = Some(microphone);

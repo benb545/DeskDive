@@ -159,6 +159,7 @@ msg_keys! {
     PhaseScrolling,
     PhaseTyping,
     PhaseChecking,
+    PhaseCompacting,
     TuiMemoryAdd,
     TuiMemoryForget,
     TuiMemoryReload,
@@ -588,8 +589,8 @@ mod tests {
     }
 
     #[test]
-    fn all_399_keys_have_clean_translations_and_ascii_fallbacks() {
-        assert_eq!(MsgKey::ALL.len(), 399);
+    fn all_400_keys_have_clean_translations_and_ascii_fallbacks() {
+        assert_eq!(MsgKey::ALL.len(), 400);
         for &key in MsgKey::ALL {
             let expected_slots = slots(I18nCatalog::new(Locale::En).text(key));
             for locale in Locale::ALL {

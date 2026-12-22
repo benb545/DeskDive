@@ -52,6 +52,21 @@ pub trait Brain: Send + Sync {
         Box::pin(std::future::ready(()))
     }
 
+    /// The user stopped the session. A brain that keeps one live conversation
+    /// across commands starts a new one with the next command. The session
+    /// itself, its usage and its identity stay.
+    fn end_conversation<'a>(&'a self, _session_id: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(std::future::ready(()))
+    }
+
+    /// Replaces the session's conversation with a summary of itself, between
+    /// turns. Only brains that keep one conversation across commands can.
+    fn compact<'a>(&'a self, _session_id: &'a str) -> BoxFuture<'a, Result<Compaction, ModelError>> {
+        Box::pin(std::future::ready(Err(ModelError::Unavailable(
+            "This brain has no conversation to compact".into(),
+        ))))
+    }
+
     /// Cumulative usage across completed requests, including retired prompt epochs.
     fn usage(&self) -> brain::Usage {
         brain::Usage::default()
@@ -241,8 +256,34 @@ pub enum BrainEvent {
         command_id: String,
         turn_id: u64,
     },
+    /// The brain compacts its conversation by itself in the middle of a turn.
+    Compaction(CompactionEvent),
     Interrupted,
     Finished,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompactTrigger {
+    /// The user asked for it.
+    Manual,
+    /// The conversation filled the model's context.
+    Auto,
+}
+
+/// A conversation replaced by a summary of itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Compaction {
+    pub trigger: CompactTrigger,
+    pub summary: String,
+    pub pre_tokens: Option<u64>,
+    pub post_tokens: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompactionEvent {
+    Started(CompactTrigger),
+    /// The error says why the conversation stayed as it was.
+    Finished(Result<Compaction, String>),
 }
 
 /// A point is already grounded in the source observation.

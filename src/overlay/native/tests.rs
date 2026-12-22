@@ -837,7 +837,8 @@ async fn feedback_rejects_old_generations_and_sequences_and_cannot_edit_a_draft(
         .pill(
             &PillState::Running,
             hud.layout.as_ref().unwrap(),
-            "open calendar",
+            // The pill draws text outside Listening only for a notice.
+            "",
             None,
         )
         .unwrap();
@@ -1325,6 +1326,31 @@ fn retry_uploads_cleared_canvas_after_draw_error() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn compacting_lasts_until_a_notice_that_widens_the_pill_for_a_while() {
+    let mut hud = live_hud();
+    show(&mut hud, PillState::Running);
+    feedback(&hud, 7, 1, HudCueKind::Phase(HudPhase::Compacting));
+    tokio::time::advance(FRAME).await;
+    hud.poll().unwrap();
+    tokio::time::advance(Duration::from_secs(30)).await;
+    hud.poll().unwrap();
+    assert_eq!(hud.animation.phase(), Some(HudPhase::Compacting));
+    show(&mut hud, PillState::Ready);
+    tokio::time::advance(FRAME).await;
+    hud.poll().unwrap();
+    let narrow = hud.layout.as_ref().unwrap().bounds.width;
+    feedback(&hud, 7, 2, HudCueKind::Notice("We drew a circle on the screen.".into()));
+    tokio::time::advance(FRAME).await;
+    hud.poll().unwrap();
+    assert_eq!(hud.animation.notice(), Some("We drew a circle on the screen."));
+    assert!(hud.layout.as_ref().unwrap().bounds.width > narrow);
+    tokio::time::advance(Duration::from_secs(7)).await;
+    hud.poll().unwrap();
+    assert_eq!(hud.animation.notice(), None);
+    assert_eq!(hud.layout.as_ref().unwrap().bounds.width, narrow);
+}
+
+#[tokio::test(start_paused = true)]
 async fn drag_is_discrete_on_full_frames_and_expires_with_phase() {
     let mut hud = live_hud();
     hud.windows.full_frames_only = true;
@@ -1354,7 +1380,8 @@ async fn drag_is_discrete_on_full_frames_and_expires_with_phase() {
         .pill(
             &PillState::Running,
             hud.layout.as_ref().unwrap(),
-            "open calendar",
+            // The pill draws text outside Listening only for a notice.
+            "",
             None,
         )
         .unwrap();

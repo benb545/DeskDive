@@ -240,12 +240,13 @@ pub enum HudPhase {
     Scrolling,
     Typing,
     Checking,
+    Compacting,
 }
 
 impl HudPhase {
     /// Every phase, so the Pill can reserve room for its longest label.
     /// Keep in step with the enum: `disables_pill` fails to compile otherwise.
-    pub const ALL: [HudPhase; 8] = [
+    pub const ALL: [HudPhase; 9] = [
         Self::Thinking,
         Self::Locating,
         Self::Moving,
@@ -254,6 +255,7 @@ impl HudPhase {
         Self::Scrolling,
         Self::Typing,
         Self::Checking,
+        Self::Compacting,
     ];
 
     /// Phases that dim the Pill and make its body inert: no editor, no
@@ -268,6 +270,8 @@ impl HudPhase {
             | Self::Scrolling
             | Self::Typing
             | Self::Checking => false,
+            // The summary replaces the conversation; nothing new may start.
+            Self::Compacting => true,
         }
     }
 }
@@ -290,6 +294,8 @@ pub enum HudCueKind {
     Click { at: (i32, i32) },
     Shortcut(String),
     ActionFinished,
+    /// A line of text the pill shows for a few seconds.
+    Notice(String),
 }
 
 // The renderer owns trust and labels. OS surfaces only receive committed pixels.
