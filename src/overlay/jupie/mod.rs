@@ -158,6 +158,9 @@ pub struct Character {
     pub last: Option<CharacterFrame>,
     /// What the caption pill was last painted with.
     pub painted: Option<(u32, u8, Content, Rect)>,
+    /// When the face must be painted again without new input: the
+    /// [`Character::next_event`] of the last paint.
+    pub wake_at: Option<Instant>,
 }
 
 impl Default for Character {
@@ -182,6 +185,7 @@ impl Default for Character {
             painter: Default::default(),
             last: None,
             painted: None,
+            wake_at: None,
         }
     }
 }

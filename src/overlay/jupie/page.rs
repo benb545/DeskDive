@@ -110,6 +110,26 @@ mod tests {
         }
     }
 
+    /// The page exactly as the overlay loads it while waiting for the wake
+    /// word, for `assets/jupie/check/render.mjs --page`. Run with
+    /// `DESKDIVE_JUPIE_PAGE=<file> cargo test --lib jupie::page::tests::dump -- --ignored`.
+    #[test]
+    #[ignore = "writes the page for the headless checks"]
+    fn dump() {
+        let path = std::env::var("DESKDIVE_JUPIE_PAGE").expect("DESKDIVE_JUPIE_PAGE=<file>");
+        let mut character = crate::overlay::jupie::Character::default();
+        let view = crate::overlay::jupie::View {
+            visible: true,
+            ..Default::default()
+        };
+        let step = character.update(
+            tokio::time::Instant::now(),
+            &view,
+            &mut Default::default(),
+        );
+        std::fs::write(&path, html(&nonce(), &step.snapshot)).unwrap();
+    }
+
     #[test]
     fn page_inlines_the_unchanged_character_under_a_strict_policy() {
         let n = nonce();

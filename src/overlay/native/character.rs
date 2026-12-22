@@ -120,15 +120,15 @@ impl<S: Surfaces> Hud<S> {
     pub(super) fn jupie_due(&self, now: Instant) -> bool {
         self.layout.as_ref().is_some_and(|l| l.jupie.is_some())
             && (self.shared.character.lock().unwrap().changed
-                || self.character.next_event(now).is_some_and(|at| at <= now))
+                || self.character.wake_at.is_some_and(|at| at <= now))
     }
 
     /// When the Jupie face changes next on its own.
-    pub(super) fn jupie_next(&self, now: Instant) -> Option<Instant> {
+    pub(super) fn jupie_next(&self, _now: Instant) -> Option<Instant> {
         self.layout
             .as_ref()
             .is_some_and(|l| l.jupie.is_some())
-            .then(|| self.character.next_event(now))
+            .then_some(self.character.wake_at)
             .flatten()
     }
 
@@ -283,9 +283,313 @@ impl<S: Surfaces> Hud<S> {
             self.windows.set_character(frame);
         }
         self.character.shown = true;
+        self.character.wake_at = self.character.next_event(now);
         Ok(dirty)
     }
 }
 
 /// The Jupie face's share of the overlay state, owned by the worker.
 pub(super) type CharacterState = jupie::Character;
+
+#[cfg(test)]
+mod gallery;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop::{InputSource, MonitorInfo};
+    use crate::overlay::jupie::Side;
+    use futures::{FutureExt, StreamExt};
+    use serde_json::Value;
+    use std::time::Duration;
+
+    /// A 1512 x 945 point display at 2x, under a 25 point menu bar.
+    pub(super) const DOCK: Rect = Rect {
+        x: 0,
+        y: 0,
+        width: 3024,
+        height: 1890,
+    };
+    pub(super) const WORK: Rect = Rect {
+        x: 0,
+        y: 50,
+        width: 3024,
+        height: 1840,
+    };
+
+    #[derive(Default)]
+    pub(super) struct Fake {
+        character: bool,
+        pub(super) frames: Vec<CharacterFrame>,
+        input: Option<InputShape>,
+        pub(super) panel_input: Option<InputShape>,
+        pill_bounds: Option<Rect>,
+        pub(super) inputs: Vec<UiInput>,
+        visible: bool,
+    }
+
+    impl Surfaces for Fake {
+        fn supports_character(&self) -> bool {
+            self.character
+        }
+        fn set_character(&mut self, frame: CharacterFrame) {
+            self.frames.push(frame);
+        }
+        fn supports_pill_drag(&self) -> bool {
+            true
+        }
+        fn supports_material(&self) -> bool {
+            true
+        }
+        fn displays(&self) -> ResultOf<Vec<MonitorInfo>> {
+            Ok(vec![MonitorInfo {
+                id: "main".into(),
+                bounds: DOCK,
+                scale_factor: 2.,
+                primary: true,
+                work_area: Some(WORK),
+            }])
+        }
+        fn draw_update(&mut self, u: DrawUpdate<'_>) -> ResultOf<()> {
+            assert_eq!((u.pill.width(), u.pill.height()), (u.pill_bounds.width, u.pill_bounds.height));
+            self.input = u.pill_input;
+            self.panel_input = u.panel_input;
+            self.pill_bounds = Some(u.pill_bounds);
+            Ok(())
+        }
+        fn workspace(&self) -> ResultOf<Rect> {
+            Ok(DOCK)
+        }
+        fn draw(&mut self, _: Option<&Pixmap>, _: &Pixmap, _: Rect, b: Rect) -> ResultOf<()> {
+            self.pill_bounds = Some(b);
+            Ok(())
+        }
+        fn set_visible(&mut self, visible: bool) -> ResultOf<()> {
+            self.visible = visible;
+            Ok(())
+        }
+        fn set_editing(&mut self, _: bool) -> ResultOf<()> {
+            Ok(())
+        }
+        fn poll(&mut self) -> ResultOf<Vec<UiInput>> {
+            Ok(std::mem::take(&mut self.inputs))
+        }
+    }
+
+    pub(super) fn hud(character: bool, position: Option<crate::config::HudPosition>) -> Hud<Fake> {
+        Hud::with_options(
+            Fake {
+                character,
+                ..Fake::default()
+            },
+            Events::default(),
+            HudOptions {
+                style: HudStyle::Jupie,
+                position,
+                ..Default::default()
+            },
+            Shared::default(),
+        )
+    }
+
+    pub(super) fn show(hud: &mut Hud<Fake>, pill: PillState) {
+        hud.request(Command::Present(
+            Scene {
+                revision: 1,
+                bounds: DOCK,
+                shapes: Vec::new(),
+                pill,
+            },
+            Some(HudContext {
+                generation_id: 7,
+                ..Default::default()
+            }),
+        ))
+        .unwrap();
+    }
+
+    pub(super) fn orb(hud: &Hud<Fake>) -> (i32, i32) {
+        let layout = hud.layout.as_ref().unwrap();
+        layout.jupie.unwrap().center_in(layout.bounds)
+    }
+
+    pub(super) fn tap(hud: &mut Hud<Fake>, (x, y): (i32, i32)) {
+        let b = hud.layout.as_ref().unwrap().bounds;
+        hud.windows.inputs = vec![
+            UiInput::Press(x, y),
+            UiInput::Click(x - b.x, y - b.y, InputSource::Physical, Instant::now()),
+            UiInput::Release(x, y),
+        ];
+        hud.poll().unwrap();
+    }
+
+    #[test]
+    fn jupie_replaces_the_pill_only_where_the_page_can_show() {
+        let mut pill = hud(false, None);
+        show(&mut pill, PillState::Ready);
+        assert!(pill.layout.as_ref().unwrap().jupie.is_none(), "no web view: the Pill");
+        assert!(pill.windows.frames.is_empty());
+
+        let mut h = hud(true, None);
+        show(&mut h, PillState::Ready);
+        let layout = h.layout.clone().unwrap();
+        let j = layout.jupie.expect("Jupie lays out");
+        assert_eq!(h.windows.pill_bounds, Some(layout.bounds));
+        // Centred under the menu bar by default, the orb fully on screen.
+        let (cx, cy) = j.center_in(layout.bounds);
+        assert_eq!(cx, (WORK.width / 2) as i32);
+        assert!(cy - (geometry::REACH * j.size as f32) as i32 >= WORK.y);
+        // The surface takes the mouse in the orb circle only.
+        let input = h.windows.input.expect("input shape");
+        assert_eq!(input.rect, j.hit);
+        assert_eq!(input.radius_px, j.hit.width / 2);
+        let frame = h.windows.frames.last().unwrap();
+        assert!(frame.shown);
+        assert_eq!(frame.orb, j.orb);
+        assert_eq!(frame.snapshot["mood"]["s"], "idle");
+        let indicator = frame.indicator.clone().unwrap();
+        assert_eq!(indicator.body, j.visible_in(layout.bounds));
+        assert_eq!(indicator.attach, cards::Attach::Auto);
+
+        // Typing a command needs the Pill's editor: Jupie steps aside.
+        show(&mut h, PillState::Editing);
+        assert!(h.layout.as_ref().unwrap().jupie.is_none());
+        let last = h.windows.frames.last().unwrap();
+        assert!(!last.shown);
+        assert_eq!(last.indicator, None);
+    }
+
+    #[test]
+    fn tapping_the_orb_opens_the_panel_beside_it_and_the_eyes_follow() {
+        let mut h = hud(true, None);
+        show(&mut h, PillState::Ready);
+        let (cx, cy) = orb(&h);
+        // Inside the box but outside the circle: nothing.
+        let j = h.layout.as_ref().unwrap().jupie.unwrap();
+        let corner = (cx - j.hit.width as i32 / 2 + 2, cy - j.hit.height as i32 / 2 + 2);
+        tap(&mut h, corner);
+        assert!(!h.chrome.open);
+        tap(&mut h, (cx, cy));
+        assert!(h.chrome.open, "a tap on the orb opens the quick panel");
+        let panel = h.chrome.view.as_ref().unwrap().bounds;
+        let size = j.size as i32;
+        assert!(panel.y > cy + size / 2, "opens under the orb");
+        assert!(panel.x <= cx + size / 2 && panel.x + panel.width as i32 >= cx - size / 2);
+        let frame = h.windows.frames.last().unwrap();
+        assert_eq!(frame.snapshot["lock"][1], 1.);
+        assert!(frame.scripts.iter().any(|s| s.contains("\"cue\":\"menu\"")));
+        let occupied = &frame.indicator.as_ref().unwrap().occupied;
+        assert!(occupied.contains(&panel), "cards keep clear of the panel");
+        tap(&mut h, (cx, cy));
+        assert!(!h.chrome.open);
+        assert_eq!(h.windows.frames.last().unwrap().snapshot["lock"], Value::Null);
+    }
+
+    #[test]
+    fn dragging_the_orb_moves_it_and_keeps_the_place() {
+        let mut h = hud(true, None);
+        let mut actions = h.shared.actions.stream();
+        show(&mut h, PillState::Ready);
+        let (cx, cy) = orb(&h);
+        h.windows.inputs = vec![
+            UiInput::Press(cx, cy),
+            UiInput::Motion(cx + 300, cy + 500),
+            UiInput::Motion(cx + 600, cy + 900),
+            UiInput::Release(cx + 600, cy + 900),
+        ];
+        h.poll().unwrap();
+        assert_eq!(orb(&h), (cx + 600, cy + 900), "the orb follows the pointer");
+        assert!(!h.chrome.open, "a drag is not a tap");
+        let position = h.options.position.clone().expect("a position");
+        match actions.next().now_or_never().flatten() {
+            Some(PanelAction::SetHudPosition(saved)) => assert_eq!(saved, position),
+            other => panic!("expected the position to be saved, got {other:?}"),
+        }
+        // The saved place restores the orb where it was dropped.
+        let mut again = hud(true, Some(position));
+        show(&mut again, PillState::Ready);
+        let (x, y) = orb(&again);
+        assert!((x - cx - 600).abs() <= 1 && (y - cy - 900).abs() <= 1, "{x},{y}");
+    }
+
+    #[test]
+    fn caption_pill_grows_toward_the_roomier_side() {
+        let left = crate::config::HudPosition::new("main", 0.1, 0.5);
+        let right = crate::config::HudPosition::new("main", 0.9, 0.5);
+        for (position, side) in [(left, Side::Right), (right, Side::Left)] {
+            let mut h = hud(true, Some(position));
+            show(&mut h, PillState::Running);
+            let layout = h.layout.clone().unwrap();
+            let j = layout.jupie.unwrap();
+            assert_eq!(j.side, side);
+            let pill = j.capsule(200).pill;
+            match side {
+                Side::Right => assert!(pill.x + pill.width as i32 > j.center.0 + 200),
+                Side::Left => assert!(pill.x < j.center.0 - 200),
+            }
+            // Running shows the thinking face and the label in the pill.
+            let frame = h.windows.frames.last().unwrap();
+            assert_eq!(frame.snapshot["mood"]["s"], "thinking");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_changes_paint_without_new_input() {
+        let mut h = hud(true, None);
+        show(&mut h, PillState::Terminated);
+        let opacity = |h: &Hud<Fake>| h.windows.frames.last().unwrap().capsule.map_or(0., |c| c.1);
+        let mut seen = 0f32;
+        let start = Instant::now();
+        // The "Stopped" label fades in, stays 2 s and fades out, every step
+        // scheduled by the face itself; then nothing wakes the worker.
+        let mut paints = 0;
+        while let Some(at) = h.jupie_next(Instant::now()) {
+            tokio::time::advance(at.saturating_duration_since(Instant::now())).await;
+            h.poll().unwrap();
+            seen = seen.max(opacity(&h));
+            paints += 1;
+            assert!(paints < 200, "the face settles");
+        }
+        assert_eq!(seen, 1.);
+        assert_eq!(opacity(&h), 0.);
+        let took = Instant::now() - start;
+        assert!(took > Duration::from_secs(2) && took < Duration::from_secs(3), "{took:?}");
+        assert_eq!(h.jupie_next(Instant::now()), None, "at rest: no wakeups");
+    }
+
+    #[test]
+    fn a_card_makes_jupie_speak_and_the_voice_level_moves_it() {
+        let mut h = hud(true, None);
+        show(&mut h, PillState::Ready);
+        h.windows.inputs = vec![UiInput::CardShown(80)];
+        h.poll().unwrap();
+        let frame = h.windows.frames.last().unwrap();
+        assert_eq!(frame.snapshot["mood"]["s"], "speaking");
+        assert!(frame.scripts.iter().any(|s| s.contains("\"reply\":12")));
+        // The microphone level reaches the page while speech is heard.
+        let mut h = hud(true, None);
+        let overlay = NativeOverlay {
+            requests: None,
+            shared: h.shared.clone(),
+            events: h.events.clone(),
+            waker: None,
+            supports_confirmation: true,
+            worker: None,
+        };
+        show(&mut h, PillState::Ready);
+        overlay.set_voice_level(0.6);
+        assert!(h.shared.character.lock().unwrap().changed);
+        h.poll().unwrap();
+        let frame = h.windows.frames.last().unwrap();
+        assert_eq!(frame.snapshot["mood"]["s"], "listening");
+        assert_eq!(frame.snapshot["level"], 0.6);
+        assert!(frame.scripts.iter().any(|s| s.contains("\"level\":0.6")));
+        // Other faces ignore both.
+        let mut pill = hud(false, None);
+        show(&mut pill, PillState::Ready);
+        pill.windows.inputs = vec![UiInput::CardShown(80)];
+        pill.poll().unwrap();
+        assert!(pill.windows.frames.is_empty());
+        assert_eq!(pill.shared.character.lock().unwrap().reply, 0);
+    }
+}

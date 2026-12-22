@@ -27,7 +27,6 @@ const RIM_ALPHA: f32 = 0.1;
 const RIM_LIT_ALPHA: f32 = 0.55;
 /// The text fades into the area's start this far when it overflows (`.over`).
 const OVER_FADE: f32 = 40.;
-const EDGE_FADE: f32 = 6.;
 
 /// Glyph rasters kept between frames.
 #[derive(Default)]
@@ -85,21 +84,23 @@ fn words_extent(frame: &CaptionFrame) -> f32 {
     if lo == f32::MAX { 0. } else { (hi - lo.min(0.)).min(frame.area) }
 }
 
-/// A mask over the text area: opaque inside, fading in at the start (more
-/// when the text overflows), with room past the end for overhanging glyphs.
+/// A mask over the text area, the prototype's `.cap-clip`: a hard edge at
+/// the start (a pixel of room for antialiasing), a linear 40-unit fade when
+/// the text overflows (`.over`), room past the end for overhanging glyphs.
 fn clip(size: (u32, u32), text: Rect, scale: f32, over: bool) -> Option<Mask> {
     let mut mask = Mask::new(size.0, size.1)?;
-    let fade = ((if over { OVER_FADE } else { EDGE_FADE }) * scale).max(1.);
-    let left = text.x as f32;
+    let left = text.x as f32 - if over { 0. } else { 1. };
+    let fade = (OVER_FADE * scale).max(1.);
     let right = (text.x + text.width as i32) as f32 + 3. * scale;
     let row: Vec<u8> = (0..size.0)
         .map(|x| {
             let c = x as f32 + 0.5;
             if c < left || c > right {
                 0
+            } else if over {
+                (((c - left) / fade).min(1.) * 255.).round() as u8
             } else {
-                let a = ((c - left) / fade).min(1.);
-                (a * a * (3. - 2. * a) * 255.).round() as u8
+                255
             }
         })
         .collect();
@@ -315,16 +316,17 @@ mod tests {
     }
 
     #[test]
-    fn clip_fades_in_at_the_start_and_stops_after_the_end() {
+    fn clip_cuts_at_the_start_fades_overflow_and_stops_after_the_end() {
         let text = Rect { x: 100, y: 0, width: 200, height: 10 };
         let m = clip((400, 10), text, 1., false).unwrap();
         let row = &m.data()[..400];
-        assert_eq!(row[99], 0);
-        assert!(row[100] < 64);
-        assert_eq!(row[110], 255);
-        assert_eq!(row[300], 255);
-        assert_eq!(row[310], 0);
+        assert_eq!((row[98], row[99], row[100]), (0, 255, 255));
+        assert_eq!(row[302], 255);
+        assert_eq!(row[304], 0);
         let over = clip((400, 10), text, 1., true).unwrap();
-        assert!(over.data()[120] < 200, "overflow fades over 40 units");
+        let row = &over.data()[..400];
+        assert_eq!(row[99], 0);
+        assert_eq!(row[120], 131, "overflow fades in linearly over 40 units");
+        assert_eq!(row[140], 255);
     }
 }
