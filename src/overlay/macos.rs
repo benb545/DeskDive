@@ -296,6 +296,18 @@ impl Surfaces for Panels {
     fn supports_transient_canvas(&self) -> bool {
         true
     }
+    fn supports_pill_drag(&self) -> bool {
+        true
+    }
+    fn supports_material(&self) -> bool {
+        true
+    }
+    fn set_pill_cursor(&mut self, cursor: PillCursor) {
+        let _ = self.call(move |windows| {
+            windows.set_cursor(cursor);
+            Ok(())
+        });
+    }
     fn pointer_position(&self) -> Result<Option<(i32, i32)>, OverlayError> {
         crate::desktop::macos::hud_pointer().map_err(|e| OverlayError::Backend(e.to_string()))
     }

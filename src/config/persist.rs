@@ -46,8 +46,11 @@ pub fn save_runtime_settings(path: &Path, s: &RuntimeSettings) -> io::Result<()>
     save_runtime_settings_patch(path, &patch)
 }
 
-/// Persist only the fields explicitly changed in `patch` after normalizing legacy configs.
-pub fn save_runtime_settings_patch(path: &Path, p: &RuntimeSettingsPatch) -> io::Result<()> {
+/// Lock, normalize a legacy config, apply `edit`, validate, and atomically replace.
+fn edit_document(
+    path: &Path,
+    edit: impl FnOnce(&mut DocumentMut) -> io::Result<()>,
+) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
@@ -65,30 +68,66 @@ pub fn save_runtime_settings_patch(path: &Path, p: &RuntimeSettingsPatch) -> io:
         doc = super::migrate::migrate_document(&source, doc)
             .map_err(|_| io::ErrorKind::InvalidData)?;
     }
-    if let Some(mode) = p.mode {
-        field(&mut doc, "control", "execution_mode", mode)?;
-    }
-    if let Some(pacing) = p.pacing {
-        field(&mut doc, "control", "pacing", pacing)?;
-    }
-    if let Some(locale) = p.locale {
-        field(&mut doc, "ui", "locale", locale)?;
-    }
-    if let Some(skin) = &p.skin {
-        field(&mut doc, "ui", "skin", skin)?;
-    }
-    if let Some(trail) = p.motion_trail {
-        field(&mut doc, "ui", "motion_trail", trail)?;
-    }
-    if let Some(anchor) = p.hud_anchor {
-        field(&mut doc, "ui", "hud_anchor", anchor)?;
-    }
-    if let Some(style) = p.hud_style {
-        field(&mut doc, "ui", "hud_style", style)?;
-    }
+    edit(&mut doc)?;
     let output = doc.to_string();
     AppConfig::from_toml_str(&output).map_err(|_| io::ErrorKind::InvalidData)?;
     credentials::replace(path, output.as_bytes())
+}
+
+/// Persist where the user dragged the Pill as `[ui] hud_position`.
+pub fn save_hud_position(path: &Path, position: &super::HudPosition) -> io::Result<()> {
+    if !position.is_valid() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    edit_document(path, |doc| {
+        let table = doc
+            .entry("ui")
+            .or_insert(Item::Table(Table::new()))
+            .as_table_like_mut()
+            .ok_or(io::ErrorKind::InvalidData)?;
+        // Three decimals place the Pill within a pixel on an 8K display.
+        let round = |v: f32| (f64::from(v) * 1000.).round() / 1000.;
+        let mut inline = InlineTable::new();
+        inline.insert("monitor", Value::from(position.monitor.as_str()));
+        inline.insert("x", Value::from(round(position.x)));
+        inline.insert("y", Value::from(round(position.y)));
+        let mut new = Value::InlineTable(inline);
+        if let Some(old) = table.get("hud_position").and_then(Item::as_value) {
+            *new.decor_mut() = old.decor().clone();
+        }
+        table.insert("hud_position", Item::Value(new));
+        Ok(())
+    })
+}
+
+/// Persist only the fields explicitly changed in `patch` after normalizing legacy configs.
+pub fn save_runtime_settings_patch(path: &Path, p: &RuntimeSettingsPatch) -> io::Result<()> {
+    edit_document(path, |doc| apply_patch(doc, p))
+}
+
+fn apply_patch(doc: &mut DocumentMut, p: &RuntimeSettingsPatch) -> io::Result<()> {
+    if let Some(mode) = p.mode {
+        field(doc, "control", "execution_mode", mode)?;
+    }
+    if let Some(pacing) = p.pacing {
+        field(doc, "control", "pacing", pacing)?;
+    }
+    if let Some(locale) = p.locale {
+        field(doc, "ui", "locale", locale)?;
+    }
+    if let Some(skin) = &p.skin {
+        field(doc, "ui", "skin", skin)?;
+    }
+    if let Some(trail) = p.motion_trail {
+        field(doc, "ui", "motion_trail", trail)?;
+    }
+    if let Some(anchor) = p.hud_anchor {
+        field(doc, "ui", "hud_anchor", anchor)?;
+    }
+    if let Some(style) = p.hud_style {
+        field(doc, "ui", "hud_style", style)?;
+    }
+    Ok(())
 }
 
 fn valid_provider_name(name: &str) -> bool {
@@ -536,6 +575,77 @@ mod tests {
                 assert!(saved.contains(&line.replace("adapter", "kind")), "{saved}");
             }
         }
+    }
+
+    #[test]
+    fn hud_position_round_trips_beside_other_ui_settings_and_rejects_bad_input() {
+        use crate::config::HudPosition;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let source = "version = 1\n# where the HUD lives\n[ui]\nhud_style = 'pill' # look\n[routing]\nbrain = 'disabled'\n";
+        fs::write(&path, source).unwrap();
+        save_hud_position(&path, &HudPosition::new("69733382", 0.12345, 1.)).unwrap();
+        // A second drop replaces the first, in place.
+        save_hud_position(&path, &HudPosition::new("69733382", 0.25, 0.9999)).unwrap();
+        let config = AppConfig::from_file(&path).unwrap();
+        assert_eq!(
+            config.ui.hud_position,
+            Some(HudPosition::new("69733382", 0.25, 1.))
+        );
+        assert_eq!(config.ui.hud_style, crate::config::HudStyle::Pill);
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("# where the HUD lives"), "{saved}");
+        assert!(saved.contains("hud_style = 'pill' # look"), "{saved}");
+        assert_eq!(saved.matches("hud_position").count(), 1, "{saved}");
+        // Another runtime setting keeps the position.
+        save_runtime_settings_patch(
+            &path,
+            &RuntimeSettingsPatch {
+                mode: Some(crate::control::ExecutionMode::Guide),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let config = AppConfig::from_file(&path).unwrap();
+        assert_eq!(
+            config.ui.hud_position,
+            Some(HudPosition::new("69733382", 0.25, 1.))
+        );
+        // Out-of-range or strange values never reach the file.
+        let before = fs::read_to_string(&path).unwrap();
+        for bad in [
+            HudPosition {
+                monitor: "x".into(),
+                x: 1.5,
+                y: 0.,
+            },
+            HudPosition {
+                monitor: "a\nb".into(),
+                x: 0.,
+                y: 0.,
+            },
+            HudPosition {
+                monitor: "m".repeat(65),
+                x: 0.,
+                y: 0.,
+            },
+        ] {
+            assert!(save_hud_position(&path, &bad).is_err());
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        // A hand-edited file with a bad position fails validation.
+        fs::write(
+            &path,
+            "version = 1\n[ui]\nhud_position = { monitor = 'm', x = 2.0, y = 0.5 }\n",
+        )
+        .unwrap();
+        assert!(AppConfig::from_file(&path).is_err());
+        fs::write(
+            &path,
+            "version = 1\n[ui]\nhud_position = { monitor = 'm', x = 0.5, y = 0.5, z = 1 }\n",
+        )
+        .unwrap();
+        assert!(AppConfig::from_file(&path).is_err());
     }
 
     #[test]

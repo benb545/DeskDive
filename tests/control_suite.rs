@@ -15,11 +15,11 @@ use deskdive::{
         Primitive, Receipt, Rect, WindowInfo,
     },
     models::{
-        BrainEvent, BrainInput, Ctx, Input, ModelBundle, ModelCapabilities, ModelError, MotorEvent,
-        MotorGoal, MotorStatus, NoopDecider, Output, ProfileConfig, Target, TimedPointerState,
-        Verdict, verify,
+        BrainEvent, BrainInput, CompactTrigger, Compaction, CompactionEvent, Ctx, Input,
+        ModelBundle, ModelCapabilities, ModelError, MotorEvent, MotorGoal, MotorStatus,
+        NoopDecider, Output, ProfileConfig, Target, TimedPointerState, Verdict, verify,
     },
-    overlay::{HudCueKind, OverlayEvent, OverlayShape, PillState},
+    overlay::{HudCueKind, HudPhase, OverlayEvent, OverlayShape, PillState},
     ui_copy::ERR_DRIFT_CANCELLED,
 };
 use futures::{Stream, StreamExt, future::BoxFuture, stream::BoxStream};
@@ -506,6 +506,32 @@ async fn double_escape_ignores_synthetic_keys_and_escapes_outside_the_window() {
         .await
         .unwrap();
     assert_eq!(io.applied.lock().unwrap().len(), 1);
+    io.hud.push(OverlayEvent::StopClicked);
+    until_state(&control, SessionState::Terminated).await;
+}
+
+#[tokio::test]
+async fn stopped_pill_start_control_brings_the_session_back() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    io.hud.push(OverlayEvent::StopClicked);
+    until_state(&control, SessionState::Terminated).await;
+    assert_eq!(
+        io.scenes.lock().unwrap().last().unwrap().pill,
+        PillState::Terminated
+    );
+    // The stopped Pill's Start and the panel's Start share ResumeClicked.
+    io.hud.push(OverlayEvent::ResumeClicked);
+    until_state(&control, SessionState::Ready).await;
+    assert_ne!(
+        io.scenes.lock().unwrap().last().unwrap().pill,
+        PillState::Terminated
+    );
+    submit(&control, Update::Ready(Action::Text("after start".into())))
+        .await
+        .unwrap();
+    assert_eq!(io.applied.lock().unwrap().len(), 1);
+    // Stop still works after a restart.
     io.hud.push(OverlayEvent::StopClicked);
     until_state(&control, SessionState::Terminated).await;
 }
@@ -7095,4 +7121,177 @@ async fn slow_capture_and_card_presentation_leave_the_full_physical_review_windo
     tokio::time::advance(Duration::from_millis(1)).await;
     assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
     assert!(io.applied.lock().unwrap().is_empty());
+}
+
+fn compaction(trigger: CompactTrigger, summary: &str) -> Compaction {
+    Compaction {
+        trigger,
+        summary: summary.into(),
+        pre_tokens: Some(900),
+        post_tokens: Some(100),
+    }
+}
+
+fn notices(rec: &Recorder) -> Vec<String> {
+    rec.cues
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|cue| match &cue.kind {
+            HudCueKind::Notice(text) => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn shows_compacting(rec: &Recorder) -> bool {
+    rec.cues
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|cue| matches!(cue.kind, HudCueKind::Phase(HudPhase::Compacting)))
+}
+
+async fn until(done: impl Fn() -> bool) {
+    timeout(Duration::from_secs(2), async {
+        while !done() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("condition timed out");
+}
+
+fn held_for_compaction(result: &Result<(), ControlError>) -> bool {
+    matches!(result, Err(ControlError::InvalidRequest(reason)) if reason.contains("compacted"))
+}
+
+#[tokio::test]
+async fn a_requested_compaction_holds_commands_and_then_shows_the_summary() {
+    let rec = Arc::new(Recorder::default());
+    let control = rec.start().await;
+    control.compact_conversation().await.unwrap();
+    until(|| rec.io.compactions.lock().unwrap().len() == 1).await;
+    assert_eq!(rec.last().0.pill, PillState::Running);
+    assert!(shows_compacting(&rec));
+    assert!(held_for_compaction(&control.compact_conversation().await));
+    assert!(held_for_compaction(&control.command("open mail".into()).await));
+    assert!(matches!(
+        control.begin_edit().await,
+        Err(ControlError::InvalidRequest(_))
+    ));
+    assert!(rec.io.brains.lock().unwrap().is_empty());
+    let done = rec.io.compactions.lock().unwrap().pop().unwrap();
+    done.send(Ok(compaction(
+        CompactTrigger::Manual,
+        "<summary>\n1. Primary Request and Intent:\n   - Draw a circle on the screen.\n</summary>",
+    )))
+    .unwrap();
+    until(|| !notices(&rec).is_empty()).await;
+    assert_eq!(notices(&rec), ["Draw a circle on the screen."]);
+    assert_eq!(rec.last().0.pill, PillState::Ready);
+    control.command("delete it".into()).await.unwrap();
+    until(|| rec.io.brains.lock().unwrap().len() == 1).await;
+}
+
+#[tokio::test]
+async fn saying_compact_the_conversation_compacts_instead_of_asking_the_brain() {
+    let rec = Arc::new(Recorder::default());
+    let control = rec.start().await;
+    control
+        .command("Compact the conversation.".into())
+        .await
+        .unwrap();
+    until(|| rec.io.compactions.lock().unwrap().len() == 1).await;
+    assert!(rec.io.brains.lock().unwrap().is_empty());
+    let done = rec.io.compactions.lock().unwrap().pop().unwrap();
+    done.send(Err(ModelError::Unavailable(
+        "There is no conversation with Claude to compact yet".into(),
+    )))
+    .unwrap();
+    until(|| !notices(&rec).is_empty()).await;
+    assert_eq!(
+        notices(&rec),
+        ["There is no conversation with Claude to compact yet"]
+    );
+    control.command("draw a circle".into()).await.unwrap();
+}
+
+#[tokio::test]
+async fn compaction_waits_for_the_running_command() {
+    let rec = Arc::new(Recorder::default());
+    let control = rec.start().await;
+    control.command("draw a circle".into()).await.unwrap();
+    until_inputs(&rec.io, 1).await;
+    let refused = control.compact_conversation().await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(rec.io.compactions.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_pause_stops_waiting_for_a_requested_compaction() {
+    let rec = Arc::new(Recorder::default());
+    let control = rec.start().await;
+    control.compact_conversation().await.unwrap();
+    until(|| rec.io.compactions.lock().unwrap().len() == 1).await;
+    control.pause().await.unwrap();
+    let done = rec.io.compactions.lock().unwrap().pop().unwrap();
+    assert!(done.is_canceled());
+    assert_eq!(rec.last().0.pill, PillState::Paused);
+    control.resume().await.unwrap();
+    control.command("draw a circle".into()).await.unwrap();
+}
+
+#[tokio::test]
+async fn the_brain_compacting_mid_turn_holds_new_commands_until_it_ends() {
+    let rec = Arc::new(Recorder::default());
+    let control = rec.start().await;
+    control.command("draw a circle".into()).await.unwrap();
+    until_inputs(&rec.io, 1).await;
+    let brain = rec.io.brains.lock().unwrap().last().unwrap().1.clone();
+    let started = BrainEvent::Compaction(CompactionEvent::Started(CompactTrigger::Auto));
+    // An attempt the SDK gives up at once passes without a word.
+    brain.unbounded_send(started.clone()).unwrap();
+    brain
+        .unbounded_send(BrainEvent::Compaction(CompactionEvent::Finished(Err(
+            "too_few_groups".into(),
+        ))))
+        .unwrap();
+    until(|| shows_compacting(&rec)).await;
+    until(|| {
+        rec.cues
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|cue| matches!(cue.kind, HudCueKind::Phase(HudPhase::Thinking)))
+            .count()
+            >= 2
+    })
+    .await;
+    assert!(notices(&rec).is_empty());
+    rec.cues.lock().unwrap().clear();
+    brain.unbounded_send(started).unwrap();
+    until(|| shows_compacting(&rec)).await;
+    assert!(held_for_compaction(&control.command("open mail".into()).await));
+    assert_eq!(rec.io.brains.lock().unwrap().len(), 1);
+    brain
+        .unbounded_send(BrainEvent::Compaction(CompactionEvent::Finished(Ok(
+            compaction(CompactTrigger::Auto, "Earlier work."),
+        ))))
+        .unwrap();
+    until(|| notices(&rec) == ["Earlier work."]).await;
+    brain.unbounded_send(BrainEvent::Finished).unwrap();
+    until_state(&control, SessionState::Ready).await;
+    control.command("open mail".into()).await.unwrap();
+}
+
+#[tokio::test]
+async fn stopping_ends_the_brains_conversation_and_pausing_keeps_it() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let session = control.status().await.unwrap().session_id;
+    control.pause().await.unwrap();
+    assert!(io.ended.lock().unwrap().is_empty());
+    control.stop().await.unwrap();
+    assert_eq!(*io.ended.lock().unwrap(), [session]);
 }

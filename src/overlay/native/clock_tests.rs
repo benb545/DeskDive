@@ -522,12 +522,16 @@ async fn quiet_listening_pill_has_no_tick_and_one_press_per_gesture() {
         UiInput::PanelClick(r.x + 5, r.y + 5),
     ];
     h.poll().unwrap();
-    assert!(!h.windows.panel);
+    // A tile keeps the panel open to show its new state.
+    assert!(h.windows.panel);
     assert_eq!(
         actions.next().now_or_never(),
         Some(Some(PanelAction::Pause))
     );
     assert!(actions.next().now_or_never().is_none());
+    h.windows.inputs = vec![UiInput::PillClick(44, 22)];
+    h.poll().unwrap();
+    assert!(!h.windows.panel);
     h.windows.inputs = vec![UiInput::PillClick(0, 0)];
     h.poll().unwrap();
     assert!(!h.windows.panel);

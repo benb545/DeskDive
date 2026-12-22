@@ -9,7 +9,7 @@ use std::{sync::Arc, time::Duration};
 use deskdive::{control::*, desktop::*, models::*, overlay::*};
 use deskdive::{
     i18n::Locale,
-    recording::{RecordingErrorCode, RecordingState, RecordingStatus},
+    recording::{RecordingState, RecordingStatus},
 };
 use futures::future::BoxFuture;
 use support::{Harness, Recorder, envelope, query_click as click};
@@ -889,7 +889,9 @@ async fn agent_permission_paints_only_offered_actions_and_dismisses_cleanly() {
         let click_button = |r: Rect, decision| {
             let x = r.x + r.width as i32 / 2;
             let y = r.y + r.height as i32 / 2;
-            assert_eq!(frame.pill.pixel(x as u32, y as u32).unwrap().alpha(), 255);
+            // Buttons fill their own shape on the card's material.
+            let surface = frame.pill.pixel(frame.pill.width() / 2, 2).unwrap();
+            assert!(frame.pill.pixel(x as u32, y as u32).unwrap() != surface);
             hud.click(x, y);
             OverlayEvent::AgentPermissionDecided {
                 presentation_id,
@@ -1020,6 +1022,9 @@ async fn overlay_companion_opens_without_resume_and_yields_to_trusted_cards() {
         actions.next().now_or_never(),
         Some(Some(PanelAction::Resume))
     );
+    // A tile keeps the panel open to show the new state.
+    assert!(overlay.panel_open());
+    overlay.toggle_quick_panel();
     assert!(!overlay.panel_open());
     for card in [
         TrustedPresentation::DesktopReview {
@@ -1219,15 +1224,13 @@ async fn live_pill_reflows_in_place_and_body_opens_without_editing() {
     assert_eq!(frame.pill.height(), 44);
     assert!(frame.pill.width() < 320);
     assert_eq!(frame.pill.pixel(0, 0).unwrap().alpha(), 0);
+    // One flat dark material reaches the edge: no outline stroke.
     let edge = frame.pill.pixel(frame.pill.width() / 2, 0).unwrap();
-    assert_eq!(
-        [edge.red(), edge.green(), edge.blue(), edge.alpha()],
-        [116, 116, 119, 255]
-    );
-    let inside = frame.pill.pixel(32, 10).unwrap();
+    let inside = frame.pill.pixel(32, 4).unwrap();
+    assert_eq!(edge, inside);
     assert_eq!(
         [inside.red(), inside.green(), inside.blue(), inside.alpha()],
-        [19, 20, 23, 240]
+        [28, 28, 30, 242]
     );
     hud.click(0, 0);
     assert!(!hud.panel_open());
@@ -1285,7 +1288,17 @@ async fn steady_recording_keeps_the_closed_pill_and_stop_fixed_even_at_an_hour()
     hud.set_quick_panel(recording_panel(RecordingState::Recording, 0));
     let start = render();
     assert!(!hud.panel_open());
-    assert_eq!(ink(&start.pill, 21, 31), [217, 78, 40, 255]);
+    // A red dot under the status label, left of every control.
+    let red = |p: &tiny_skia::Pixmap, rgb: [u8; 3]| {
+        (24..p.height()).any(|y| {
+            (36..56).any(|x| {
+                let c = p.pixel(x, y).unwrap().demultiply();
+                [c.red(), c.green(), c.blue()] == rgb
+            })
+        })
+    };
+    assert!(red(&start.pill, [255, 69, 58]));
+    assert!(!red(&off.pill, [255, 69, 58]));
     assert!(start.canvas.data() == off.canvas.data());
     tokio::time::advance(Duration::from_millis(600)).await;
     assert!(render().pill.data() == start.pill.data());
@@ -1308,12 +1321,13 @@ async fn steady_recording_keeps_the_closed_pill_and_stop_fixed_even_at_an_hour()
     hud.set_quick_panel(recording_panel(RecordingState::ProtectedPaused, 779));
     let paused = render();
     assert_eq!(paused.layout.bounds, start.layout.bounds);
+    assert!(!red(&paused.pill, [255, 69, 58]));
     assert!(
         paused
             .pill
             .pixels()
             .iter()
-            .any(|p| [p.red(), p.green(), p.blue()] == [255, 211, 148])
+            .any(|p| [p.red(), p.green(), p.blue()] == [255, 214, 10])
     );
     hud.set_quick_panel(recording_panel(RecordingState::Idle, 779));
     assert!(render().pill.data() == off.pill.data());
@@ -1351,7 +1365,7 @@ async fn watcher_changes_only_the_passive_header_and_keeps_every_popover_hit() {
             let view = render(&model);
             assert_eq!(view.bounds, idle.bounds);
             assert!(view.targets().eq(idle.targets()));
-            let header = view.bounds.width as usize * 64 * 4;
+            let header = view.bounds.width as usize * 54 * 4;
             let (before, rest) = idle.pixels.data().split_at(header);
             let (after, body) = view.pixels.data().split_at(header);
             assert!(before != after);
@@ -1382,7 +1396,16 @@ async fn idle_recording_has_no_extra_surface_or_popover_height() {
     let anchor = PillLayout::new(&scene, scene.bounds).bounds;
     let mut fonts = cosmic_text::FontSystem::new();
     let view = panel::render(&idle, Locale::En, anchor, scene.bounds, 1., &mut fonts).unwrap();
-    assert_eq!((view.bounds.width, view.bounds.height), (336, 424));
+    let plain = panel::render(
+        &panel::QuickPanel::default(),
+        Locale::En,
+        anchor,
+        scene.bounds,
+        1.,
+        &mut fonts,
+    )
+    .unwrap();
+    assert_eq!(view.bounds, plain.bounds);
 }
 
 #[tokio::test]
@@ -1404,14 +1427,17 @@ async fn tray_only_temporarily_shows_a_recording_pill_and_restores_on_stop() {
     hud.set_quick_panel(panel.clone());
     let showing = render();
     assert_eq!(showing.pill.height(), 44);
-    assert_eq!(ink(&showing.pill, 21, 31), [217, 78, 40, 255]);
+    assert!((24..44).any(|y| (36..56).any(|x| {
+        let c = showing.pill.pixel(x, y).unwrap().demultiply();
+        [c.red(), c.green(), c.blue()] == [255, 69, 58]
+    })));
     assert!(showing.layout.stop.is_some());
     hud.toggle_quick_panel();
     hud.render().unwrap();
     assert!(
-        hud.panel_targets().iter().any(
-            |(_, t)| *t == panel::PanelTarget::Action(PanelAction::SetHudStyle(HudStyle::Pill))
-        )
+        hud.panel_targets()
+            .iter()
+            .any(|(_, t)| *t == panel::PanelTarget::Action(PanelAction::Stop))
     );
     hud.toggle_quick_panel();
     panel.recording = RecordingStatus::default();
@@ -1470,7 +1496,7 @@ async fn russian_trusted_cards_keep_one_slot_and_fixed_decisions_during_recordin
         assert_eq!(baseline.layout.stop, rec.layout.stop);
         assert_eq!(baseline.layout.confirm, rec.layout.confirm);
         assert_eq!(baseline.layout.cancel, rec.layout.cancel);
-        let red = [217, 78, 40, 255];
+        let red = [255, 69, 58, 255];
         let stop = rec.layout.stop.unwrap();
         let top = stop.y as u32 + stop.height;
         let bottom = rec.layout.cancel.unwrap().y as u32;
@@ -1484,117 +1510,49 @@ async fn russian_trusted_cards_keep_one_slot_and_fixed_decisions_during_recordin
 }
 
 #[tokio::test]
-async fn recording_row_dispatches_one_explicit_action_and_wraps_localized_errors() {
+async fn reduced_panel_offers_session_controls_only_and_tiles_keep_it_open() {
     use futures::{FutureExt, StreamExt};
-    use panel::PanelTarget::{Action, Language};
+    use panel::PanelTarget::Action;
     let hud = FakeOverlay::with_options(HudOptions {
         locale: Locale::Ru,
         ..Default::default()
     });
-    let scene = companion_scene(PillState::Ready);
-    hud.present_hud(scene.clone(), HudContext::default())
-        .await
-        .unwrap();
-    let mut actions = hud.panel_actions();
-    for (state, expected) in [
-        (RecordingState::Idle, PanelAction::StartRecording),
-        (RecordingState::Failed, PanelAction::StartRecording),
-        (RecordingState::Recording, PanelAction::StopRecording),
-        (RecordingState::ProtectedPaused, PanelAction::StopRecording),
-    ] {
-        hud.set_quick_panel(recording_panel(state, 84));
-        hud.toggle_quick_panel();
-        hud.render().unwrap();
-        gesture(&hud, Action(expected.clone()));
-        assert_eq!(actions.next().now_or_never(), Some(Some(expected)));
-        assert!(!hud.panel_open());
-    }
-    let mut fonts = cosmic_text::FontSystem::new();
-    let mut panel = recording_panel(RecordingState::Idle, 0);
-    let anchor = PillLayout::new(&scene, scene.bounds).bounds;
-    let mut render = |p: &panel::QuickPanel| {
-        panel::render(p, Locale::Ru, anchor, scene.bounds, 1., &mut fonts).unwrap()
-    };
-    let view = render(&panel);
-    let row = view
-        .targets()
-        .find(|(_, t)| **t == Action(PanelAction::StartRecording))
-        .unwrap()
-        .0;
-    assert_eq!(row.height, 36);
-    let language_y = |v: &panel::PanelView| v.targets().find(|(_, t)| **t == Language).unwrap().0.y;
-    assert_eq!(language_y(&view), row.y + 36 + 4);
-    panel.recording.state = RecordingState::Unavailable;
-    let unavailable = render(&panel);
-    assert_eq!(unavailable.hit_test(row.x + 5, row.y + 5), None);
-    assert!(!unavailable.targets().any(|(_, t)| matches!(
-        t,
-        Action(PanelAction::StartRecording | PanelAction::StopRecording)
-    )));
-    panel.recording.error_code = Some(RecordingErrorCode::NoFfmpeg);
-    let error = render(&panel);
-    assert!(language_y(&error) > language_y(&unavailable));
-    assert!(error.bounds.height > unavailable.bounds.height);
-    panel.recording.error_detail = Some("private".into());
-    assert!(error.pixels.data() == render(&panel).pixels.data());
-    panel.recording.error_code = Some(RecordingErrorCode::CleanUnsupported);
-    assert!(error.pixels.data() != render(&panel).pixels.data());
-}
-
-#[tokio::test]
-async fn pill_and_tray_navigate_the_same_picker_and_dispatch_one_exact_trace() {
-    use deskdive::i18n::Locale;
-    use futures::{FutureExt, StreamExt};
-    use panel::PanelTarget::{Action, Language};
-    let hud = FakeOverlay::new();
-    let mut actions = hud.panel_actions();
-    let id = uuid::Uuid::new_v4();
     hud.present_hud(companion_scene(PillState::Listening), HudContext::default())
         .await
         .unwrap();
+    let mut actions = hud.panel_actions();
+    // Recording, history and pickers stay out even when the daemon has them.
     hud.set_quick_panel(panel::QuickPanel {
-        last_trace: Some((id, 105)),
-        ..Default::default()
+        last_trace: Some((uuid::Uuid::new_v4(), 105)),
+        ..recording_panel(RecordingState::Idle, 84)
     });
-    hud.click(21, 22);
-    hud.render().unwrap();
-    gesture(&hud, Language);
-    assert!(actions.next().now_or_never().is_none());
-    hud.render().unwrap();
-    let stale = hud.panel_targets()[1].0;
-    hud.set_locale(Locale::Ja);
-    hud.click_panel(stale.x + 4, stale.y + 4);
-    assert!(actions.next().now_or_never().is_none());
-    hud.render().unwrap();
-    gesture(&hud, Action(PanelAction::SetLocale(Locale::PtBr)));
-    assert_eq!(
-        actions.next().now_or_never(),
-        Some(Some(PanelAction::SetLocale(Locale::PtBr)))
-    );
-    hud.set_locale(Locale::PtBr);
-    hud.render().unwrap();
-    gesture(
-        &hud,
-        Action(PanelAction::ReplayHistory {
-            session_id: id,
-            timestamp_ms: 105,
-        }),
-    );
-    assert_eq!(
-        actions.next().now_or_never(),
-        Some(Some(PanelAction::ReplayHistory {
-            session_id: id,
-            timestamp_ms: 105
-        }))
-    );
-    assert!(!hud.panel_open());
     hud.toggle_quick_panel();
     hud.render().unwrap();
-    gesture(&hud, Action(PanelAction::ToggleMute));
+    let targets: Vec<_> = hud.panel_targets().into_iter().map(|(_, t)| t).collect();
     assert_eq!(
-        actions.next().now_or_never(),
-        Some(Some(PanelAction::ToggleMute))
+        targets,
+        [
+            Action(PanelAction::Pause),
+            Action(PanelAction::ToggleMute),
+            Action(PanelAction::Stop),
+            Action(PanelAction::ResetSession),
+            Action(PanelAction::CompactConversation),
+            Action(PanelAction::Quit),
+        ]
     );
+    for tile in [PanelAction::Pause, PanelAction::ToggleMute] {
+        gesture(&hud, Action(tile.clone()));
+        assert_eq!(actions.next().now_or_never(), Some(Some(tile)));
+        assert!(hud.panel_open());
+        hud.render().unwrap();
+    }
+    for row in [PanelAction::ResetSession, PanelAction::CompactConversation] {
+        gesture(&hud, Action(row.clone()));
+        assert_eq!(actions.next().now_or_never(), Some(Some(row)));
+        assert!(!hud.panel_open());
+        hud.toggle_quick_panel();
+        hud.render().unwrap();
+    }
     assert!(actions.next().now_or_never().is_none());
 }
 

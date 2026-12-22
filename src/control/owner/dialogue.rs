@@ -327,6 +327,7 @@ impl Dialogue {
                     BrainEvent::BarrierReady(_)
                     | BrainEvent::EpochStarted { .. }
                     | BrainEvent::FrameDelivery { .. }
+                    | BrainEvent::Compaction(_)
                     | BrainEvent::Update {
                         update: Update::Ready(Action::Stop),
                         ..
@@ -341,7 +342,9 @@ impl Dialogue {
                 }
             }
             match &event {
-                BrainEvent::Interrupted
+                // Neither ends nor advances a turn, and nothing waits behind it.
+                BrainEvent::Compaction(_)
+                | BrainEvent::Interrupted
                 | BrainEvent::EpochStarted { .. }
                 | BrainEvent::BarrierReady(_)
                 | BrainEvent::FrameDelivery { .. }
@@ -368,6 +371,7 @@ impl Dialogue {
                         | BrainEvent::EpochStarted { .. }
                         | BrainEvent::BarrierReady(_)
                         | BrainEvent::FrameDelivery { .. }
+                        | BrainEvent::Compaction(_)
                         | BrainEvent::Interrupted
                         | BrainEvent::ToolWithdrawn { .. } => false,
                     };
@@ -703,7 +707,12 @@ impl Owner {
             && reply.is_some()
             && self.voice_grant.is_none()
             && self.authority.current_owner() == Some(GrantOwner::Voice);
-        let error = if blocked(self.status.state) || !self.authority.is_active() {
+        let error = if self.compacting() {
+            // Nothing new starts until the summary replaces the conversation.
+            Some(ControlError::InvalidRequest(
+                super::compaction::COMPACTING.into(),
+            ))
+        } else if blocked(self.status.state) || !self.authority.is_active() {
             Some(ControlError::Blocked(self.status.state))
         } else if origin == CommandOrigin::CommittedSpeech
             && self.voice_grant.is_none()
@@ -723,6 +732,20 @@ impl Owner {
         if let Some(error) = error {
             if let Some(reply) = reply {
                 reply.reject(error);
+            }
+            return;
+        }
+        if super::compaction::compact_request(&text) {
+            match (self.compact_conversation().await, reply) {
+                (Ok(()), Some(CommandReply::Accepted(tx))) => {
+                    let _ = tx.send(Ok(()));
+                }
+                (Ok(()), Some(CommandReply::Terminal(tx))) => {
+                    let _ = tx.send(Ok(CommandOutcome::Completed));
+                }
+                (Ok(()), None) => {}
+                (Err(error), Some(reply)) => reply.reject(error),
+                (Err(error), None) => self.report_error(error),
             }
             return;
         }
@@ -1153,6 +1176,7 @@ impl Owner {
             return;
         }
         match event {
+            BrainEvent::Compaction(event) => self.compaction_event(event).await,
             BrainEvent::FrameDelivery { epoch, delivery } => {
                 let brain = self.dialogue.as_mut().unwrap();
                 if brain.epoch == Some(epoch) {

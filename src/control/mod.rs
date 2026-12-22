@@ -528,6 +528,7 @@ enum Control {
     Subscribe(Reply<broadcast::Receiver<SessionEvent>>),
     Command(CommandOrigin, String, CommandReply),
     ResetSession(SessionResetReason, Reply<SessionResetOutcome>),
+    CompactConversation(Reply<()>),
     Pause(Reply<()>),
     SetExecutionMode(ExecutionMode, Reply<()>),
     SetPacing(ActionPacing, Reply<()>),
@@ -700,6 +701,12 @@ impl ControlHandle {
         reason: SessionResetReason,
     ) -> Result<SessionResetOutcome, ControlError> {
         ask(&self.controls, |tx| Control::ResetSession(reason, tx)).await
+    }
+
+    /// Starts replacing the brain's conversation with a summary of itself,
+    /// between commands. Answers once it has started; the HUD shows the end.
+    pub async fn compact_conversation(&self) -> Result<(), ControlError> {
+        ask(&self.controls, Control::CompactConversation).await
     }
 
     /// A proposal requiring review returns a Nack without applying it. Only a

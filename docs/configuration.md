@@ -94,7 +94,11 @@ endpoint = "http://127.0.0.1:8178/v1"   # local whisper.cpp server, no key
 model = "whisper-1"
 ```
 
-- Install the sidecar once with `scripts/install-claude-agent.sh`. It goes to `~/.local/share/deskdive/claude-agent`, or set `DESKDIVE_CLAUDE_AGENT` to another `agent.mjs`. Node 18 or newer is found on `PATH`, in nvm, or through `DESKDIVE_NODE`.
+- Install the sidecar once with `scripts/install-claude-agent.sh`, and again after updating DeskDive: a sidecar older than the daemon is refused with a message saying so. It goes to `~/.local/share/deskdive/claude-agent`, or set `DESKDIVE_CLAUDE_AGENT` to another `agent.mjs`. Node 18 or newer is found on `PATH`, in nvm, or through `DESKDIVE_NODE`.
+- Claude keeps one conversation for the whole session, so a follow-up such as "great, delete it" refers to what it just did. A pause, an interrupted command or the end of a command keep the conversation. A new one starts when you stop or reset the session, change the execution mode (the tools differ), when the sidecar stops or two turns in a row fail, or after 10 minutes without a command. `DESKDIVE_CLAUDE_IDLE_MINUTES` changes that limit; `0` keeps the conversation until the session stops. The daemon log says `Claude agent ready` once per conversation, with the SDK's conversation id.
+- Put standing instructions of your own in `~/.config/deskdive/instructions.md`, next to `deskdive.toml`, for example the browser you use or how to address you. Its text is added after DeskDive's own rules at the start of every conversation; edits apply to the next one. `DESKDIVE_CLAUDE_INSTRUCTIONS` names another file.
+- Compacting replaces the conversation with a summary of itself, so a long session stays fast and cheap. Ask for it by saying or typing "compact" or "compact the conversation", or choose Compact conversation in the Pill's quick panel; clients can send the `CompactConversation` panel action or call `ControlHandle::compact_conversation`. It runs only between commands. The SDK also compacts by itself when a conversation fills the model's context; `DESKDIVE_CLAUDE_COMPACT_WINDOW` (at least `100000` tokens) makes that happen sooner. Either way the pill shows `Compacting`, no command starts until it is done, and then the pill shows the start of the summary for a few seconds. The full summary is in the daemon log. A pause or stop stops waiting for it.
+- `DESKDIVE_CLAUDE_TRACE=1` logs every SDK message type to the daemon log. `DESKDIVE_CLAUDE_CWD` changes the sidecar's working directory, `~/.config/deskdive/claude-agent` by default.
 - Credentials are whatever Claude Code resolves on the machine: `ANTHROPIC_API_KEY` when set, otherwise the local Claude Code login. Anthropic's terms allow the claude.ai login for your own use; a product offered to other people must use an API key.
 - The sidecar loads no Claude Code settings, hooks, skills, plugins, built-in tools or MCP servers other than the desktop tools, and keeps no transcripts on disk.
 - Replies are not spoken by default. `DESKDIVE_CLAUDE_SPEAK=1` speaks them with macOS `say` through DeskDive's own audio output, so the microphone ignores them; `DESKDIVE_CLAUDE_VOICE` picks a voice, and Hebrew replies use Carmit.
@@ -119,7 +123,7 @@ model = "whisper-1"
 
 Under `[control]`:
 - `execution_mode`:
-  - `"yolo"` (fork addition, alias `"no_confirm"`): runs every action directly, including the ones `standard` always confirms (Enter, Delete, Cmd+Q, "send", "delete", shell words). No `Confirm` card appears. Physical takeover, double `Escape`, `Stop` and the repeat guard still interrupt. It can only be chosen locally (settings file, `deskdive ui`, HUD panel); MCP clients and models cannot switch into it.
+  - `"yolo"` (fork addition, alias `"no_confirm"`): runs every action directly, including the ones `standard` always confirms (Enter, Delete, Cmd+Q, "send", "delete", shell words). No `Confirm` card appears. Physical takeover, double `Escape`, `Stop` and the repeat guard still interrupt. It can only be chosen locally (settings file or `deskdive ui`); MCP clients and models cannot switch into it.
   - `"standard"` (default): runs routine actions directly and pauses risky actions at the local `Confirm` card.
   - `"confirm_all"`: asks for local confirmation before every action.
   - `"dry_run"`: plans and reports actions without touching the desktop (`executed = false`).
@@ -131,10 +135,13 @@ Under `[control]`:
 Under `[ui]`:
 - `locale`: `"en"`, `"zh-cn"`, `"ja"`, `"ko"`, `"es"`, `"pt-br"`, `"ru"`
 - `hud_style`: `"pill"`, `"companion"`, `"tray_only"`
-- `hud_anchor`: `"top_left"`, `"top_right"`, `"middle_left"`, `"middle_right"`, `"bottom_left"`, `"bottom_right"`
+- `hud_anchor`: `"top_left"`, `"top_right"`, `"middle_left"`, `"middle_right"`, `"bottom_left"`, `"bottom_right"`. Places the `companion` style; the `pill` style uses `hud_position`.
+- `hud_position`: where the Pill was last dropped, for example `{ monitor = "69733382", x = 0.5, y = 0.0 }`. On macOS, drag the Pill by its body to move it; DeskDive daemon sessions save the drop here. `x` and `y` are fractions (`0.0` to `1.0`) of the free room on that monitor's work area. If the monitor is gone, the same fractions apply on `monitor_id` or the primary monitor. Remove the line to put the Pill back at the top center.
 - `hud_scale`: `0.5` to `3.0`
 
 These preferences can be changed persistently in `deskdive ui` (`4 System`) or by editing `deskdive.toml`, and temporarily overridden per command via `--locale`, `--hud-style`, `--hud-anchor`, `--hud-scale`, and `--skin`.
+
+The Pill's quick panel (click the Pill's body) shows the session status and model route, Pause or Resume, Mic on or off, Stop or Start, New conversation, Compact conversation, and Quit. Compact conversation is dimmed while a command runs, while a compaction is under way, and when the session is stopped. A stopped Pill shows Start, which brings the session back to listening.
 
 ## Optional local recording, watch, EOT, and provider timeouts
 

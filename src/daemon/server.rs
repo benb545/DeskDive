@@ -2,7 +2,7 @@ use super::{watch::Watcher, *};
 use crate::{
     config::{
         AppConfig, MemoryProfileId, MemoryStore, UplinkKind, default_config_dir,
-        persist::save_runtime_settings_patch,
+        persist::{save_hud_position, save_runtime_settings_patch},
     },
     control::{
         CommandOrigin, ControlError, ControlHandle, DesktopClaim, ExecutionMode,
@@ -344,7 +344,8 @@ impl DaemonServer {
                     biased;
                     _ = server.0.cancel.cancelled() => break,
                     Some(action) = actions.next() => {
-                        let urgent = matches!(action, PanelAction::Stop | PanelAction::Pause | PanelAction::Quit | PanelAction::TogglePanel);
+                        // Dispatch these in order. Consecutive drags must persist the last drop.
+                        let urgent = matches!(action, PanelAction::Stop | PanelAction::Pause | PanelAction::Quit | PanelAction::TogglePanel | PanelAction::SetHudPosition(_));
                         let target = server.clone();
                         let dispatch = async move {
                             if let IpcResponse::Error {code, ..} = target.panel_action(action).await {
@@ -476,6 +477,9 @@ impl DaemonServer {
                 recording: s.recording,
                 watch: s.watch,
                 uplink_progress: None,
+                // The status does not carry it. The HUD shows a compaction
+                // as Running, which dims Compact conversation all the same.
+                compacting: false,
             }));
         }
     }
@@ -731,6 +735,12 @@ impl DaemonServer {
             Resume => return self.request(IpcRequest::Resume).await,
             Stop => return self.request(IpcRequest::Stop).await,
             ResetSession => return self.request(IpcRequest::ResetSession).await,
+            CompactConversation => {
+                return match self.control().compact_conversation().await {
+                    Ok(()) => IpcResponse::Accepted,
+                    Err(error) => Failure::from(error).into(),
+                };
+            }
             ReplayHistory {
                 session_id,
                 timestamp_ms,
@@ -763,6 +773,17 @@ impl DaemonServer {
             SetLocale(v) => patch.locale = Some(v),
             SetHudStyle(v) => patch.hud_style = Some(v),
             SetHudAnchor(v) => patch.hud_anchor = Some(v),
+            SetHudPosition(position) => {
+                // The HUD already shows the Pill there. Persist it for the next start.
+                let path = self.0.config.clone();
+                return match tokio::task::spawn_blocking(move || save_hud_position(&path, &position))
+                    .await
+                {
+                    Ok(Ok(())) => IpcResponse::Accepted,
+                    Ok(Err(error)) => Failure::from(error).into(),
+                    Err(_) => Failure::Invalid("settings_unavailable").into(),
+                };
+            }
             ToggleMute => {
                 return self
                     .update_settings(patch, true, true)

@@ -9,6 +9,8 @@ use crate::desktop::{NormPoint, Rect};
 
 pub mod companion;
 mod fake;
+#[cfg(test)]
+mod gallery;
 pub mod hud_snapshot;
 mod layout;
 #[cfg(target_os = "macos")]
@@ -129,6 +131,8 @@ pub struct HudOptions {
     pub skin: crate::config::SkinId,
     pub locale: crate::i18n::Locale,
     pub monitor_id: Option<String>,
+    /// Where the user dragged the Pill. None centers it at `top_offset`.
+    pub position: Option<crate::config::HudPosition>,
 }
 
 impl Default for HudOptions {
@@ -141,6 +145,7 @@ impl Default for HudOptions {
             skin: crate::config::SkinId::default(),
             locale: crate::i18n::Locale::default(),
             monitor_id: None,
+            position: None,
         }
     }
 }
@@ -235,6 +240,40 @@ pub enum HudPhase {
     Scrolling,
     Typing,
     Checking,
+    Compacting,
+}
+
+impl HudPhase {
+    /// Every phase, so the Pill can reserve room for its longest label.
+    /// Keep in step with the enum: `disables_pill` fails to compile otherwise.
+    pub const ALL: [HudPhase; 9] = [
+        Self::Thinking,
+        Self::Locating,
+        Self::Moving,
+        Self::Clicking,
+        Self::Dragging,
+        Self::Scrolling,
+        Self::Typing,
+        Self::Checking,
+        Self::Compacting,
+    ];
+
+    /// Phases that dim the Pill and make its body inert: no editor, no
+    /// Quick Panel, no drag. Stop stays live in every phase.
+    pub fn disables_pill(self) -> bool {
+        match self {
+            Self::Thinking
+            | Self::Locating
+            | Self::Moving
+            | Self::Clicking
+            | Self::Dragging
+            | Self::Scrolling
+            | Self::Typing
+            | Self::Checking => false,
+            // The summary replaces the conversation; nothing new may start.
+            Self::Compacting => true,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -255,6 +294,8 @@ pub enum HudCueKind {
     Click { at: (i32, i32) },
     Shortcut(String),
     ActionFinished,
+    /// A line of text the pill shows for a few seconds.
+    Notice(String),
 }
 
 // The renderer owns trust and labels. OS surfaces only receive committed pixels.
@@ -264,6 +305,17 @@ type ResultOf<T> = Result<T, OverlayError>;
 struct InputShape {
     rect: Rect,
     radius_px: u32,
+}
+
+/// The pointer shape over the standalone Pill.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PillCursor {
+    #[default]
+    Arrow,
+    /// Over the body of a Pill that can be dragged.
+    OpenHand,
+    /// While dragging the Pill.
+    ClosedHand,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -334,6 +386,18 @@ trait Surfaces {
     fn supports_transient_canvas(&self) -> bool {
         false
     }
+    /// The backend reports Press, Motion and Release for the standalone Pill
+    /// in global pixels, so a press on its body may become a drag.
+    fn supports_pill_drag(&self) -> bool {
+        false
+    }
+    /// The backend blurs the desktop behind the Pill and Quick Panel, so
+    /// their fill can be translucent.
+    fn supports_material(&self) -> bool {
+        false
+    }
+    /// Show the drag affordance over the Pill body.
+    fn set_pill_cursor(&mut self, _cursor: PillCursor) {}
     fn displays(&self) -> ResultOf<Vec<crate::desktop::MonitorInfo>>;
     fn ui_scale(&self, display: &crate::desktop::MonitorInfo) -> ResultOf<f32> {
         Ok(display.scale_factor as f32)
