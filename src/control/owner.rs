@@ -18,6 +18,7 @@ use SessionState::*;
 pub(super) mod admission;
 pub(super) mod authority;
 mod caption;
+mod cards;
 mod compaction;
 mod dialogue;
 use dialogue::{Destination, Dialogue, Microphone, ToolCall, TurnWork, next_work};
@@ -60,6 +61,13 @@ enum Completion {
         Destination,
         Result<canvas::Sketch, ControlError>,
         Option<ResultMsg>,
+    ),
+    /// Fork: the screenshot that goes with the user's answer to a card.
+    CardAnswered(
+        ProposalOrigin,
+        String,
+        serde_json::Value,
+        Result<(), ControlError>,
     ),
 }
 
@@ -163,6 +171,8 @@ pub(super) struct Owner {
     compaction: Option<compaction::Compacting>,
     /// Fork: `[control.early_start]` and the voice command timeline.
     early: early::Early,
+    /// Fork: Claude's cards on screen and the question waiting for the user.
+    cards: cards::CardState,
 }
 
 impl Owner {
@@ -174,6 +184,7 @@ impl Owner {
         models: ModelBundle,
         runtime: ControlRuntime,
     ) -> Self {
+        let runtime_cards = runtime.cards.clone();
         let events = broadcast::channel(256).0;
         // A bound session meter checks each route at dispatch, including its FreeLocal exemption.
         let brain_limit = config
@@ -278,6 +289,7 @@ impl Owner {
             active_step: None,
             compaction: None,
             early: early::Early::default(),
+            cards: cards::CardState::new(runtime_cards),
         }
     }
 
@@ -310,6 +322,8 @@ impl Owner {
             None => tokio::sync::watch::channel(crate::tray::TrayAvailability::Unavailable).1,
         };
         let mut watch_tray = self.runtime.tray.is_some();
+        // Fork: clicks on card options and cards that left.
+        let mut card_events = self.cards.handle.events().fuse();
         self.overlay.set_motion_trail(self.config.motion_trail);
         let mut state = self.status.state;
         loop {
@@ -326,7 +340,12 @@ impl Owner {
                 // Preparation has its own cancellable work deadline. Neither the
                 // turn timer nor the review timer runs while the card is drawing.
                 Some(review) => review.pin.as_ref().map(|_| review.prompt.deadline),
-                None => self.dialogue.as_ref().and_then(|brain| brain.deadline),
+                // Fork: while Claude waits for the user's answer, the wait
+                // for the answer is the deadline.
+                None => self
+                    .cards
+                    .ask_deadline()
+                    .or_else(|| self.dialogue.as_ref().and_then(|brain| brain.deadline)),
             };
             let backlogged = self.dialogue.as_ref().and_then(Dialogue::backlogged);
             let has_pending = self.pending.is_some();
@@ -338,6 +357,9 @@ impl Owner {
                     if self.early_speculating() {
                         // Fork: no final transcript came for the interim words.
                         self.early_abandon("no final transcript in time");
+                        continue;
+                    }
+                    if self.card_ask_expired() {
                         continue;
                     }
                     self.pause_with_error(if has_pending {
@@ -373,6 +395,7 @@ impl Owner {
                     Some(control) => self.control(control, &mut inputs).await,
                     None => break,
                 },
+                Some(event) = card_events.next() => self.card_event(event).await,
                 Some(action) = panel.next(), if self.runtime.handle_panel_locally => {
                     self.handle_panel_action(action).await;
                 }
@@ -746,6 +769,7 @@ impl Owner {
             // The speculative turn planned on a screen that may be gone.
             self.early_abandon("the user clicked, scrolled or pressed a key");
         }
+        let motion = matches!(event.kind, InputKind::Motion { .. });
         let (input, cause) = match &event.kind {
             InputKind::Motion { .. } => ("pointer motion", takeover::Takeover::Motion),
             InputKind::Button { .. } => ("mouse button", takeover::Takeover::Button),
@@ -810,7 +834,12 @@ impl Owner {
             } => pressed && !on_overlay,
             InputKind::Scroll { delta } => delta != 0,
         };
-        if takeover && (running || self.status.state == Reviewing) {
+        // Fork: while Claude waits for the user to answer a card, the desktop
+        // is theirs; Escape and "stop" still pause. Just after a click on an
+        // option, the hand leaving the card is no takeover either.
+        let card_hold = self.cards.asking()
+            || (motion && self.cards.in_grace(event.at));
+        if takeover && (running || self.status.state == Reviewing) && !card_hold {
             tracing::info!(input, "Physical input took over");
             self.pause_for_takeover(cause).await;
         }
@@ -946,6 +975,9 @@ impl Owner {
 
     async fn complete(&mut self, completion: Completion) {
         match completion {
+            Completion::CardAnswered(origin, command_id, result, captured) => {
+                self.card_answered(origin, command_id, result, captured);
+            }
             Completion::Prompt(origin, reply, result) => {
                 if !self.permits(&origin) {
                     if let Some(reply) = reply {
@@ -1168,6 +1200,7 @@ impl Owner {
             location: None,
             desktop: self.desktop.clone(),
             overlay: self.overlay.clone(),
+            cards: self.cards.handle.clone(),
             capture_request: self.capture_request.clone(),
             client_frame: false,
             last: self.last.clone(),

@@ -573,6 +573,11 @@ impl<C: Codec> Brain for Client<C> {
                             "This brain takes no words in the middle of a turn".into(),
                         ));
                     }
+                    BrainInput::CardResult { .. } => {
+                        return Err(ModelError::Protocol(
+                            "This brain has no card tool".into(),
+                        ));
+                    }
                 };
                 let finished = std::mem::take(&mut after_finish);
                 if screen.is_none() || history.pending.len() > 1 || finished || (!C::CHAT && !idle)

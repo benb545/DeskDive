@@ -334,7 +334,9 @@ impl Dialogue {
                         ..
                     } => {}
                     // No turn owns this call. Retire the adapter with its pending ID.
-                    BrainEvent::Update { .. } => return Ok(self.end_stream()),
+                    BrainEvent::Update { .. } | BrainEvent::Card { .. } => {
+                        return Ok(self.end_stream());
+                    }
                     BrainEvent::Finished | BrainEvent::Interrupted => {
                         self.authority.advance();
                         continue;
@@ -364,9 +366,9 @@ impl Dialogue {
                             update: Update::Ready(Action::Stop),
                             ..
                         } => reviewing,
-                        BrainEvent::Update { .. } | BrainEvent::TextDelta(_) => {
-                            busy || !self.deferred.is_empty()
-                        }
+                        BrainEvent::Update { .. }
+                        | BrainEvent::TextDelta(_)
+                        | BrainEvent::Card { .. } => busy || !self.deferred.is_empty(),
                         BrainEvent::Audio(_) => reviewing || has_deferred_audio,
                         BrainEvent::Finished
                         | BrainEvent::EpochStarted { .. }
@@ -503,7 +505,9 @@ impl Dialogue {
 fn feedback(item: &BrainInput) -> bool {
     matches!(
         item,
-        BrainInput::ToolResult { .. } | BrainInput::Observation { .. }
+        BrainInput::ToolResult { .. }
+            | BrainInput::Observation { .. }
+            | BrainInput::CardResult { .. }
     )
 }
 
@@ -765,6 +769,8 @@ impl Owner {
             }
             return;
         }
+        // Fork: the cards of the last command leave as this one starts.
+        self.cards_command_started();
         if super::compaction::compact_request(&text) {
             match (self.compact_conversation().await, reply) {
                 (Ok(()), Some(CommandReply::Accepted(tx))) => {
@@ -1318,6 +1324,7 @@ impl Owner {
                 .then(|| envelope.command_id.clone());
                 if tool.is_some() {
                     self.early.timeline.tool_call();
+                    self.card_tool_called();
                 }
                 self.submit(
                     envelope,
@@ -1361,15 +1368,17 @@ impl Owner {
                 command_id,
                 turn_id,
             } => {
-                let Some(brain) = &mut self.dialogue else {
+                let Some(brain) = &self.dialogue else {
                     return;
                 };
-                let authority = &brain.authority;
-                if authority.session_id != self.status.session_id
-                    || authority.generation_id != self.status.generation_id
+                if brain.authority.session_id != self.status.session_id
+                    || brain.authority.generation_id != self.status.generation_id
+                    || self.card_withdrawn(&command_id)
                 {
                     return;
                 }
+                let brain = self.dialogue.as_mut().unwrap();
+                let authority = &brain.authority;
                 let tool = ToolCall {
                     command_id,
                     origin: ProposalOrigin { turn_id, ..origin },
@@ -1423,8 +1432,10 @@ impl Owner {
                     self.deferred_withdrawn();
                 }
             }
-            BrainEvent::TextDelta(text) => {
-                let _ = self.events.send(SessionEvent::Text(text));
+            BrainEvent::TextDelta(text) => self.card_text(text),
+            BrainEvent::Card { command_id, call } => {
+                self.early.timeline.tool_call();
+                self.card_call(command_id, call, origin);
             }
         }
     }
@@ -1495,6 +1506,8 @@ impl Owner {
         if self.draining_audio() {
             return true;
         }
+        // Fork: the turn's last words go on screen.
+        self.show_reply();
         // Standalone submissions keep the client's observation, work generation
         // and progress guard across calls, including a series of queued steps.
         if !self.instant_turn && self.dialogue.as_ref().is_none_or(|brain| brain.dormant) {
@@ -1685,6 +1698,7 @@ impl Owner {
                         return;
                     }
                     self.early.timeline.command_started();
+                    self.cards_command_started();
                     self.begin_turn();
                     self.command_acted = false;
                     self.command_origin = Some(CommandOrigin::CommittedSpeech);
@@ -1794,10 +1808,21 @@ impl Owner {
                     armed,
                     "Voice transcript"
                 );
+                let lone_wake = self.config.wake_enabled && wake.is_some_and(|rest| rest.trim().is_empty());
+                // Fork: words that answer the card prompt on screen.
+                if !lone_wake && !matches!(self.status.state, Paused | Terminated) {
+                    let words = wake.or(armed.then_some(text.as_str()));
+                    if let Some(answer) = self.card_answer(&text, words) {
+                        let mic = self.speech.as_mut().unwrap();
+                        mic.check = None;
+                        mic.recent.append(format!("user: {text}"));
+                        self.card_spoken(&text, answer).await;
+                        return;
+                    }
+                }
                 if wake.is_none() && !armed && self.config.wake_enabled && !text.trim().is_empty() {
                     tracing::info!(heard = %text.trim(), "Transcript ignored: it does not start with a wake word");
                 }
-                let lone_wake = self.config.wake_enabled && wake.is_some_and(|rest| rest.trim().is_empty());
                 let address = match wake {
                     Some(_) if lone_wake => CaptionAddress::Armed,
                     Some(_) => CaptionAddress::Addressed,
@@ -1918,7 +1943,8 @@ impl Owner {
                 self.partial_over();
                 self.caption_started();
                 self.speech.as_mut().unwrap().check = None;
-                if self.status.state == Running && !self.config.wake_enabled {
+                // Fork: speech while Claude waits on a card is the answer.
+                if self.status.state == Running && !self.config.wake_enabled && !self.cards.asking() {
                     self.interrupt_speech().await;
                 }
                 if let Some(mic) = &mut self.speech {

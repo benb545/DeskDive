@@ -69,6 +69,8 @@ pub struct Harness {
     pub prewarms: AtomicU64,
     /// Fork: the brain takes words in the middle of a turn (early start).
     pub steer: AtomicBool,
+    /// Fork: the brain's replies show as cards (`Brain::replies_as_cards`).
+    pub cards: AtomicBool,
     pub goals: Mutex<Vec<MotorGoal>>,
     pub motor_events: Mutex<Option<Vec<MotorEvent>>>,
     pub checks: Mutex<Vec<Check>>,
@@ -423,6 +425,10 @@ impl Brain for Harness {
 
     fn supports_steer(&self) -> bool {
         self.steer.load(Ordering::Relaxed)
+    }
+
+    fn replies_as_cards(&self) -> bool {
+        self.cards.load(Ordering::Relaxed)
     }
 
     fn open(&self, ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {

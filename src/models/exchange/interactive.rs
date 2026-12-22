@@ -1030,6 +1030,9 @@ impl Session {
                     "This brain takes no words in the middle of a turn".into(),
                 ));
             }
+            BrainInput::CardResult { .. } => {
+                return Err(ModelError::Protocol("This brain has no card tool".into()));
+            }
         }
         self.awaiting_turn = true;
         Ok(())

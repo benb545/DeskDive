@@ -99,6 +99,8 @@ impl Owner {
         let takeover = self.takeover_until;
         let drained = self.interrupt(next_state).await;
         self.takeover_until = takeover;
+        // Fork: a new conversation starts with a clear screen.
+        self.cards_clear();
         drained?;
         self.spending_limit_reached();
         self.review_ctrl = false;
@@ -215,6 +217,7 @@ impl Owner {
 
     pub(super) fn clear_turn(&mut self) {
         self.early_clear();
+        self.cards_forget_turn();
         self.partial_over();
         self.caption_forget();
         self.repeats.reset();
@@ -283,6 +286,10 @@ impl Owner {
             None
         };
         self.overlay.invalidate_feedback(self.status.generation_id);
+        if matches!(state, Paused | Terminated) {
+            // Fork: Stop and a pause take Claude's cards off the screen.
+            self.cards_clear();
+        }
         self.retire_generation();
         self.cancel_compaction();
         if state == Terminated {
@@ -415,6 +422,8 @@ impl Owner {
                 Completion::Observed(reply, _) => {
                     let _ = reply.send(Err(interrupted));
                 }
+                // The turn the answer was for is gone.
+                Completion::CardAnswered(..) => {}
             }
         }
         if let Err(error) = &released {

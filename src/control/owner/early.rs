@@ -23,6 +23,8 @@ const ABANDON_WINDOW: Duration = Duration::from_secs(10 * 60);
 const MIN_WORDS: usize = 2;
 /// Answer to a held call that no longer fits the final words.
 const NOT_RUN_HELD: &str = "Not run: you planned this before the user finished speaking, and their final words changed the request. Do it again if it is still needed.";
+/// Fork: the same for a card.
+const NOT_SHOWN_HELD: &str = "Not shown: the user's final words changed the request.";
 
 /// Logs of speculative turns, with the utterance and its milliseconds.
 const LOG: &str = "deskdive::early";
@@ -73,12 +75,28 @@ struct Speculation {
     utterance: Option<u64>,
     /// The words it started on: the leading words two interims agreed on.
     words: String,
-    /// Calls and updates the turn asked for, in order, none run yet.
-    held: Vec<(Envelope, Update, ProposalOrigin)>,
-    /// Text and speech of the turn, shown only if the final words match.
-    text: Vec<String>,
+    /// Calls, cards and text of the turn, in order: none run or shown yet.
+    held: Vec<Held>,
+    /// Speech of the turn, played only if the final words match.
     audio: Vec<(u64, Pcm)>,
     started: Instant,
+}
+
+/// What a speculative turn asked for, kept in order: the text after its
+/// last call is its reply, so text and calls must replay as they came.
+enum Held {
+    Call(Envelope, Update, ProposalOrigin),
+    /// Fork: a `card` call. Shown once the final words keep the request.
+    Card(String, serde_json::Value, ProposalOrigin),
+    /// Shown only if the final words match.
+    Text(String, ProposalOrigin),
+}
+
+impl Held {
+    fn is_call(&self, command_id: &str) -> bool {
+        matches!(self, Held::Call(envelope, ..) if envelope.command_id == command_id)
+            || matches!(self, Held::Card(id, ..) if id == command_id)
+    }
 }
 
 /// How the final words relate to the ones the speculative turn started on.
@@ -216,6 +234,9 @@ impl Owner {
             || self.early.speculated == utterance
             || !self.models.brain.supports_steer()
             || !self.early_allowed()
+            // Fork: the words may answer the card prompt on screen; the
+            // final transcript decides.
+            || self.may_answer_card(command)
         {
             return;
         }
@@ -265,7 +286,6 @@ impl Owner {
             utterance,
             words: words.clone(),
             held: Vec::new(),
-            text: Vec::new(),
             audio: Vec::new(),
             started: now,
         });
@@ -284,7 +304,7 @@ impl Owner {
         match event {
             BrainEvent::Update { envelope, update } => {
                 if matches!(update, Update::Cancelled(_)) {
-                    speculation.held.retain(|(held, ..)| held.command_id != envelope.command_id);
+                    speculation.held.retain(|held| !held.is_call(&envelope.command_id));
                 } else {
                     tracing::info!(
                         target: LOG,
@@ -293,18 +313,28 @@ impl Owner {
                         command_id = %envelope.command_id,
                         "Early start: held until the user finishes"
                     );
-                    speculation.held.push((envelope, update, origin.clone()));
+                    speculation.held.push(Held::Call(envelope, update, origin.clone()));
                     self.early.timeline.tool_call();
                     self.early.timeline.held();
                 }
                 None
             }
             BrainEvent::ToolWithdrawn { command_id, .. } => {
-                speculation.held.retain(|(held, ..)| held.command_id != command_id);
+                speculation.held.retain(|held| !held.is_call(&command_id));
+                None
+            }
+            BrainEvent::Card { command_id, call } => {
+                tracing::info!(
+                    target: LOG,
+                    utt = speculation.utterance.unwrap_or_default(),
+                    %command_id,
+                    "Early start: card held until the user finishes"
+                );
+                speculation.held.push(Held::Card(command_id, call, origin.clone()));
                 None
             }
             BrainEvent::TextDelta(text) => {
-                speculation.text.push(text);
+                speculation.held.push(Held::Text(text, origin.clone()));
                 None
             }
             BrainEvent::Audio(pcm) => {
@@ -329,7 +359,7 @@ impl Owner {
             target: LOG,
             utt = speculation.utterance.unwrap_or_default(),
             t = self.early.timeline.elapsed_ms() as u64,
-            held = speculation.held.len(),
+            held = speculation.held.iter().filter(|h| !matches!(h, Held::Text(..))).count(),
             ran_ms = speculation.started.elapsed().as_millis() as u64,
             why,
             "Early start abandoned; nothing it asked for ran"
@@ -363,6 +393,8 @@ impl Owner {
         self.hud_command = Some(Arc::from(text));
         let finished = self.dialogue.as_ref().is_some_and(|brain| brain.finished());
         let (mut released, mut refused) = (0, 0);
+        // Fork: the cards of the last command leave as this one starts.
+        self.cards_command_started();
         if finished && verdict != Verdict::Confirmed {
             // It already answered other words. The final ones run as a turn of
             // their own in the same conversation.
@@ -379,14 +411,36 @@ impl Owner {
             }
             let mut run = Vec::new();
             let mut refusals = Vec::new();
-            for (envelope, update, origin) in speculation.held {
-                if releases(&update, verdict) {
-                    run.push(BrainStep::Event(BrainEvent::Update { envelope, update }, origin));
-                } else if !matches!(update, Update::Begin(_) | Update::Delta(_)) {
-                    refusals.push(envelope.command_id);
+            let mut card_refusals = Vec::new();
+            for held in speculation.held {
+                match held {
+                    Held::Call(envelope, update, origin) => {
+                        if releases(&update, verdict) {
+                            released += 1;
+                            run.push(BrainStep::Event(BrainEvent::Update { envelope, update }, origin));
+                        } else if !matches!(update, Update::Begin(_) | Update::Delta(_)) {
+                            refusals.push(envelope.command_id);
+                        }
+                    }
+                    // A card changes nothing on the desktop: it shows unless
+                    // the final words ask for something else.
+                    Held::Card(command_id, call, origin) => {
+                        if verdict == Verdict::Superseded {
+                            card_refusals.push(command_id);
+                        } else {
+                            released += 1;
+                            run.push(BrainStep::Event(BrainEvent::Card { command_id, call }, origin));
+                        }
+                    }
+                    // Replayed in place, so the reply is still the text after
+                    // the last call.
+                    Held::Text(text, origin) if verdict == Verdict::Confirmed => {
+                        run.push(BrainStep::Event(BrainEvent::TextDelta(text), origin));
+                    }
+                    Held::Text(..) => {}
                 }
             }
-            (released, refused) = (run.len(), refusals.len());
+            refused = refusals.len() + card_refusals.len();
             for command_id in refusals {
                 let result = self.nack(NOT_RUN_HELD);
                 self.dialogue
@@ -394,11 +448,19 @@ impl Owner {
                     .unwrap()
                     .enqueue(BrainInput::ToolResult { command_id, result }, None, revision);
             }
+            for command_id in card_refusals {
+                self.dialogue.as_mut().unwrap().enqueue(
+                    BrainInput::CardResult {
+                        command_id,
+                        result: serde_json::json!({ "error": NOT_SHOWN_HELD }),
+                        is_error: true,
+                    },
+                    None,
+                    revision,
+                );
+            }
             self.dialogue.as_mut().unwrap().release(run);
             if verdict == Verdict::Confirmed {
-                for text in speculation.text {
-                    let _ = self.events.send(SessionEvent::Text(text));
-                }
                 self.audio_queue.extend(speculation.audio);
                 self.start_playback();
             }

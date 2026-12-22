@@ -27,6 +27,8 @@ pub(super) struct Work {
     pub marker: Option<OverlayShape>,
     pub location: Option<Location>,
     pub overlay: Arc<dyn Overlay>,
+    /// Fork: Claude's cards, left out of every screenshot like the HUD.
+    pub cards: Arc<dyn crate::overlay::cards::Cards>,
     pub capture_request: CaptureRequest,
     /// Client captures return to their own slot and never become Brain feedback.
     pub client_frame: bool,
@@ -138,6 +140,7 @@ impl Work {
         }
         let observe = async {
             self.wait(self.overlay.hide_for_capture()).await?;
+            self.cards_hidden(true).await;
             self.wait(self.desktop.observe(request)).await
         };
         let result = match stop {
@@ -150,6 +153,8 @@ impl Work {
         };
         // Local playback completion must drain restoration without cancelling the command.
         let restored = self.overlay.restore_after_capture().await;
+        // Unpaired when the HUD could not hide; the cards count and ignore it.
+        self.cards_hidden(false).await;
         match result {
             Ok(observation) => {
                 restored?;
@@ -163,6 +168,22 @@ impl Work {
                 Err(ModelError::Cancelled.into())
             }
             Err(err) => Err(err),
+        }
+    }
+
+    /// Fork: a card left in a screenshot only costs Claude a few pixels, so
+    /// a card thread that fails or lags never fails the capture.
+    async fn cards_hidden(&self, hidden: bool) {
+        const CARD_HIDE: Duration = Duration::from_millis(400);
+        let done = if hidden {
+            self.cards.hide_for_capture()
+        } else {
+            self.cards.restore_after_capture()
+        };
+        match tokio::time::timeout(CARD_HIDE, done).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, hidden, "Cards not hidden for a capture"),
+            Err(_) => tracing::warn!(hidden, "Cards took too long to hide for a capture"),
         }
     }
 

@@ -286,7 +286,7 @@ async fn launch(
         });
     }
     let ledger = Arc::new(JsonlLedger::new(root.join("telemetry"))?);
-    let (models, runtime, decision) = bind_runtime(&app, &store, ledger.clone())?;
+    let (models, mut runtime, decision) = bind_runtime(&app, &store, ledger.clone())?;
     let headless = match command {
         Command::Mcp { headless, .. } => *headless || !desktop.capabilities().capture,
         Command::Run { headless, .. } => *headless,
@@ -297,6 +297,10 @@ async fn launch(
     } else {
         overlay::platform_overlay_with_options(hud.clone())?
     };
+    // Fork: Claude's replies and questions, next to the HUD.
+    if !headless && app.control.reply_cards {
+        runtime.cards = Some(overlay::cards::platform_cards());
+    }
     let (audio, recording) = if resident || matches!(command, Command::Run { .. }) {
         let audio_tap = audio::AudioTap::new();
         let audio = if !matches!(

@@ -22,6 +22,10 @@ fi
 
 mkdir -p "$dest"
 cp "$here/sidecar/claude/agent.mjs" "$here/sidecar/claude/package.json" "$dest/"
+# The on-screen skill the sidecar loads when replies show as cards. Replace
+# it whole, so a skill file removed here does not linger there.
+rm -rf "$dest/deskdive-screen"
+cp -R "$here/sidecar/claude/deskdive-screen" "$dest/"
 if [ -f "$here/sidecar/claude/package-lock.json" ]; then
   cp "$here/sidecar/claude/package-lock.json" "$dest/"
 fi
