@@ -8,6 +8,8 @@ use crate::control::SessionState;
 use image::{Rgba, RgbaImage};
 use tiny_skia::{Pixmap, PixmapPaint, Transform};
 
+mod captions;
+
 const HOST: Rect = Rect {
     x: 0,
     y: 0,

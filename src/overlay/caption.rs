@@ -61,18 +61,22 @@ const POP_RESPONSE: f32 = 0.36;
 const POP_DAMPING: f32 = 0.62;
 const POP_FADE: f32 = 0.16;
 const POP_SETTLE: f32 = 0.6;
-const REVISE: f32 = 0.22;
+const REVISE: f32 = 0.18;
 const DISSOLVE: f32 = 0.2;
 const CONFIRM: f32 = 0.3;
-const SCROLL_FADE: f32 = 0.3;
+/// A word scrolling out past the start edge is gone by then, mostly early.
+const SCROLL_FADE: f32 = 0.22;
 const DROP_FADE: f32 = 0.18;
-const CLEAR_FADE: f32 = 0.24;
+const CLEAR_FADE: f32 = 0.2;
 const TINT: f32 = 0.3;
 pub(super) const RIPPLE: f32 = 0.75;
 const WIDTH: f32 = 0.38;
-const WIDTH_DELAY: f32 = 0.1;
+/// Leaving: the words fade first, the label returns once they are mostly
+/// gone, and the Pill narrows after them, so nothing overlaps or travels.
+const LABEL_DELAY: f32 = 0.14;
+const WIDTH_DELAY: f32 = 0.2;
 const PRESENCE_IN: f32 = 0.18;
-const PRESENCE_OUT: f32 = 0.24;
+const PRESENCE_OUT: f32 = 0.22;
 // Holds.
 /// The final caption stays readable this long after the last word.
 pub(super) const HOLD: f32 = 1.5;
@@ -733,6 +737,12 @@ impl Captions {
                 self.begin_utterance(now);
             }
         }
+        // New words wait for a revision or the last utterance to fade first.
+        let mut after = self
+            .gone
+            .iter()
+            .any(|g| g.kind == Exit::Cleared && g.since == now)
+            .then(|| now + secs(CLEAR_FADE * 0.8));
         let old: Vec<String> = self.words[self.prefix..].iter().map(|w| w.text.clone()).collect();
         let old: Vec<&str> = old.iter().map(String::as_str).collect();
         let mut previous = self.words.split_off(self.prefix).into_iter();
@@ -743,6 +753,7 @@ impl Captions {
                     let mut word = previous.next().unwrap();
                     if matches!(word.reveal, Reveal::Shown(_)) && word.x.is_some() {
                         word.revision = Some((word.display.clone(), now));
+                        after = after.max(Some(now + secs(REVISE * 0.6)));
                     }
                     word.text = text;
                     word.width = None;
@@ -804,7 +815,7 @@ impl Captions {
             self.tint.retarget(0., now, TINT);
         }
         self.decide_direction();
-        self.schedule(now);
+        self.schedule(now, after);
         self.relayout(now, measure);
         let revealed = self
             .words
@@ -825,7 +836,10 @@ impl Captions {
             return;
         }
         self.presence.retarget(1., now, PRESENCE_IN);
-        if self.width.to != 1. {
+        if self.reduce_motion {
+            self.width = Spring::rest(1., now, WIDTH);
+        } else if self.width.to != 1. {
+            self.width.omega = TAU / WIDTH;
             self.width.retarget(1., now);
         }
         self.is_final = update.is_final;
@@ -890,7 +904,7 @@ impl Captions {
     }
 
     /// Spread pending words a beat apart after the last revealed one.
-    fn schedule(&mut self, now: Instant) {
+    fn schedule(&mut self, now: Instant, after: Option<Instant>) {
         let pending: Vec<usize> = (0..self.words.len())
             .filter(|&i| matches!(self.words[i].reveal, Reveal::Pending(_)))
             .collect();
@@ -907,7 +921,8 @@ impl Captions {
             Some(last) => (last + secs(beat)).max(now),
             None if self.words.iter().any(|w| w.x.is_some()) => now,
             None => now + secs(FIRST_DELAY),
-        };
+        }
+        .max(after.unwrap_or(now));
         for (k, &i) in pending.iter().enumerate() {
             self.words[i].reveal = Reveal::Pending(first + secs(beat * k as f32));
         }
@@ -958,11 +973,11 @@ impl Captions {
             }
         }
         self.prefix = 0;
-        self.presence.retarget(0., at, PRESENCE_OUT);
+        self.presence.retarget(0., at + secs(LABEL_DELAY), PRESENCE_OUT);
+        self.width.retarget_at(0., at, at + secs(WIDTH_DELAY));
         if self.reduce_motion {
-            self.width = Spring::rest(0., at, WIDTH);
-        } else {
-            self.width.retarget_at(0., at, at + secs(WIDTH_DELAY));
+            // No narrowing motion: one step once the words are gone.
+            self.width.omega = TAU / 0.001;
         }
     }
 
@@ -1176,7 +1191,7 @@ impl Captions {
                 }
             }
             if let Some(at) = w.exit {
-                alpha *= 1. - smooth(progress(at, now, SCROLL_FADE));
+                alpha *= (1. - progress(at, now, SCROLL_FADE)).powi(2);
             }
             let ghost = w
                 .jump
@@ -1257,16 +1272,6 @@ impl Captions {
             .filter(|w| w.x.is_some() && w.exit.is_none())
             .map(|w| w.text.as_str())
             .collect()
-    }
-
-    /// The text the HUD keeps as the heard speech, for the companion.
-    pub(super) fn heard(&self) -> String {
-        self.words
-            .iter()
-            .filter(|w| !self.leaving && matches!(w.reveal, Reveal::Shown(_)))
-            .map(|w| w.text.as_str())
-            .collect::<Vec<_>>()
-            .join(" ")
     }
 }
 

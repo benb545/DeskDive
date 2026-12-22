@@ -404,6 +404,10 @@ trait Surfaces {
     fn supports_material(&self) -> bool {
         false
     }
+    /// The user asked the system for less motion: animations become fades.
+    fn reduce_motion(&self) -> bool {
+        false
+    }
     /// Show the drag affordance over the Pill body.
     fn set_pill_cursor(&mut self, _cursor: PillCursor) {}
     fn displays(&self) -> ResultOf<Vec<crate::desktop::MonitorInfo>>;

@@ -50,9 +50,13 @@ struct TestSurfaces {
     canvas_reset: bool,
     pill_drag: bool,
     cursor: PillCursor,
+    reduce_motion: bool,
 }
 
 impl Surfaces for TestSurfaces {
+    fn reduce_motion(&self) -> bool {
+        self.reduce_motion
+    }
     fn supports_pill_drag(&self) -> bool {
         self.pill_drag
     }
@@ -2937,4 +2941,291 @@ fn a_capture_hide_mid_drag_keeps_the_drop_and_never_drags_a_released_pointer() {
     assert_eq!(hud.layout.as_ref().unwrap().bounds, dropped);
     assert!(actions.next().now_or_never().is_none());
     assert!(!hud.chrome.open);
+}
+
+// Live captions ---------------------------------------------------------------
+
+fn caption(text: &str, stable_words: usize, address: CaptionAddress, is_final: bool) -> HudCueKind {
+    HudCueKind::Caption(CaptionUpdate {
+        text: text.into(),
+        stable_words,
+        address,
+        is_final,
+    })
+}
+
+/// Drive the worker in 60 fps steps for `duration`; the Pill uploads made.
+async fn run_for(hud: &mut Hud<TestSurfaces>, duration: Duration) -> usize {
+    let before = hud.windows.uploads;
+    let end = Instant::now() + duration;
+    while Instant::now() < end {
+        tokio::time::advance(CAPTION_FRAME).await;
+        hud.poll().unwrap();
+    }
+    hud.windows.uploads - before
+}
+
+/// Clearly green pixels around the leading icon: the lit wake indicator.
+fn green_icon(hud: &Hud<TestSurfaces>) -> usize {
+    let pill = hud.pill.as_ref().unwrap();
+    let s = hud.layout.as_ref().unwrap().scale;
+    let size = (44. * s) as u32;
+    (0..size)
+        .flat_map(|y| (0..size).map(move |x| (x, y)))
+        .filter_map(|(x, y)| pill.pixel(x, y))
+        .filter(|c| {
+            let c = c.demultiply();
+            let [r, g, b] = [c.red(), c.green(), c.blue()].map(i32::from);
+            c.alpha() > 200 && g > r + 60 && g > b + 30
+        })
+        .count()
+}
+
+fn right_edge(hud: &Hud<TestSurfaces>) -> i32 {
+    let b = hud.windows.pill_bounds.unwrap();
+    b.x + b.width as i32
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_caption_draws_frames_only_while_it_moves() {
+    let mut hud = live_hud();
+    show(&mut hud, PillState::Listening);
+    assert_eq!(run_for(&mut hud, Duration::from_millis(500)).await, 0);
+    feedback(&hud, 7, 1, caption("open the calendar", 1, CaptionAddress::Addressed, false));
+    // Widening, three words popping in a beat apart, the wake ripple.
+    let moving = run_for(&mut hud, Duration::from_millis(500)).await;
+    assert!(moving >= 28, "about 60 frames a second, got {moving}");
+    run_for(&mut hud, Duration::from_millis(700)).await;
+    assert!(hud.captions.active() && hud.caption_frame.is_none());
+    // At rest the caption waits for words without drawing.
+    assert_eq!(run_for(&mut hud, Duration::from_secs(2)).await, 0);
+    feedback(&hud, 7, 2, caption("open the calendar now", 2, CaptionAddress::Addressed, false));
+    assert!(run_for(&mut hud, Duration::from_millis(300)).await > 10);
+    run_for(&mut hud, Duration::from_millis(700)).await;
+    assert_eq!(run_for(&mut hud, Duration::from_secs(1)).await, 0);
+    // An utterance that never ends leaves on its own, then nothing redraws.
+    run_for(&mut hud, Duration::from_secs(6)).await;
+    assert!(!hud.captions.active());
+    assert_eq!(run_for(&mut hud, Duration::from_secs(1)).await, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_pill_keeps_its_right_edge_while_the_caption_changes() {
+    let mut hud = live_hud();
+    show(&mut hud, PillState::Listening);
+    let right = right_edge(&hud);
+    let narrow = hud.windows.pill_bounds.unwrap().width;
+    let mut widths = vec![];
+    for (seq, (text, stable)) in [
+        ("open", 0),
+        ("open the calendar", 1),
+        ("open the calendar for to", 3),
+        ("open the calendar for tomorrow", 4),
+        ("open the calendar", 3),
+        ("open the internationalization settings", 2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        feedback(&hud, 7, seq as u64 + 1, caption(text, stable, CaptionAddress::Addressed, false));
+        for _ in 0..20 {
+            run_for(&mut hud, CAPTION_FRAME).await;
+            assert_eq!(right_edge(&hud), right);
+            widths.push(hud.windows.pill_bounds.unwrap().width);
+        }
+    }
+    // Widened once, smoothly, then the same width whatever the words.
+    let full = *widths.last().unwrap();
+    assert!(full > narrow);
+    assert!(widths.windows(2).all(|w| w[1] >= w[0]), "{widths:?}");
+    assert!(widths.windows(2).all(|w| w[1] - w[0] < (full - narrow) / 3));
+    assert!(widths[30..].iter().all(|&w| w == full));
+    feedback(&hud, 7, 9, caption("open the settings", 3, CaptionAddress::Addressed, true));
+    run_for(&mut hud, Duration::from_secs(3)).await;
+    assert_eq!(right_edge(&hud), right);
+    assert_eq!(hud.windows.pill_bounds.unwrap().width, narrow);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reduce_motion_shows_the_caption_with_fades_only() {
+    for reduce_motion in [false, true] {
+        let mut hud = Hud::new(
+            TestSurfaces {
+                transient: true,
+                reduce_motion,
+                ..Default::default()
+            },
+            Events::default(),
+        );
+        show(&mut hud, PillState::Listening);
+        let narrow = hud.windows.pill_bounds.unwrap().width;
+        feedback(&hud, 7, 1, caption("open the calendar", 1, CaptionAddress::Addressed, false));
+        // The update and the first frame share an instant; look one later.
+        run_for(&mut hud, 2 * CAPTION_FRAME).await;
+        let first = hud.windows.pill_bounds.unwrap().width;
+        let mut scales = vec![];
+        for _ in 0..40 {
+            run_for(&mut hud, CAPTION_FRAME).await;
+            let frame = hud.with_captions(|c, now, measure| c.frame(now, measure)).flatten();
+            scales.extend(frame.unwrap().words.iter().map(|w| w.scale));
+        }
+        let full = hud.windows.pill_bounds.unwrap().width;
+        assert_eq!(hud.captions.reduce_motion, reduce_motion);
+        if reduce_motion {
+            // No growing Pill and no popping words: they only fade in.
+            assert_eq!(first, full);
+            assert!(scales.iter().all(|&s| s == 1.));
+        } else {
+            assert!(narrow < first && first < full, "{narrow} {first} {full}");
+            assert!(scales.iter().any(|&s| s < 0.9) && scales.iter().any(|&s| s > 1.01));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_wake_indicator_lights_only_when_addressed_or_armed() {
+    let mut hud = live_hud();
+    show(&mut hud, PillState::Listening);
+    let idle = green_icon(&hud);
+    assert_eq!(idle, 0);
+    // Neutral while not addressed.
+    feedback(&hud, 7, 1, caption("so I told him", 2, CaptionAddress::Unaddressed, false));
+    run_for(&mut hud, Duration::from_millis(600)).await;
+    assert_eq!(green_icon(&hud), 0);
+    // The wake word: a one-shot ripple, then a lasting lit icon.
+    feedback(&hud, 7, 2, caption("so I told him Claude", 3, CaptionAddress::Addressed, false));
+    run_for(&mut hud, CAPTION_FRAME).await;
+    assert!(hud.with_captions(|c, now, m| c.frame(now, m)).flatten().unwrap().ripple.is_some());
+    run_for(&mut hud, Duration::from_millis(900)).await;
+    let lit = green_icon(&hud);
+    assert!(lit > 20, "{lit}");
+    assert!(hud.with_captions(|c, now, m| c.frame(now, m)).flatten().unwrap().ripple.is_none());
+    // The utterance ends unaddressed: the caption fades out quietly.
+    feedback(&hud, 7, 3, caption("we said Claude would", 4, CaptionAddress::Unaddressed, true));
+    run_for(&mut hud, Duration::from_secs(2)).await;
+    assert!(!hud.captions.active());
+    assert_eq!(green_icon(&hud), 0);
+    // "Claude" alone arms the microphone: lit for the whole wake window,
+    // without drawing while it waits.
+    feedback(&hud, 7, 4, caption("Claude", 1, CaptionAddress::Armed, true));
+    run_for(&mut hud, Duration::from_secs(1)).await;
+    assert!(green_icon(&hud) > 20);
+    assert_eq!(run_for(&mut hud, Duration::from_secs(5)).await, 0);
+    assert!(hud.captions.active() && green_icon(&hud) > 20);
+    // The window lapses: the owner clears the caption.
+    feedback(&hud, 7, 5, HudCueKind::CaptionCleared);
+    run_for(&mut hud, Duration::from_secs(1)).await;
+    assert!(!hud.captions.active());
+    assert_eq!(green_icon(&hud), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn speech_from_older_callers_becomes_a_caption_that_holds_after_the_retraction() {
+    let mut hud = live_hud();
+    show(&mut hud, PillState::Listening);
+    feedback(&hud, 7, 1, HudCueKind::Partial("open the calendar".into()));
+    run_for(&mut hud, Duration::from_millis(800)).await;
+    assert_eq!(hud.animation.partial, "open the calendar");
+    assert_eq!(hud.captions.visible_text(), ["open", "the", "calendar"]);
+    assert!(green_icon(&hud) > 20);
+    feedback(&hud, 7, 2, HudCueKind::Partial(String::new()));
+    run_for(&mut hud, Duration::from_secs(1)).await;
+    assert_eq!(hud.captions.visible_text(), ["open", "the", "calendar"]);
+    run_for(&mut hud, Duration::from_secs(2)).await;
+    assert!(!hud.captions.active());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_final_caption_stays_while_work_starts_then_leaves() {
+    let mut hud = live_hud();
+    show(&mut hud, PillState::Listening);
+    feedback(&hud, 7, 1, caption("Claude open the calendar", 2, CaptionAddress::Addressed, false));
+    run_for(&mut hud, Duration::from_millis(600)).await;
+    feedback(&hud, 7, 2, caption("Claude open the calendar", 4, CaptionAddress::Addressed, true));
+    run_for(&mut hud, CAPTION_FRAME).await;
+    // The owner starts the command at once; the caption does not wait.
+    show(&mut hud, PillState::Running);
+    assert_eq!(hud.scene.as_ref().unwrap().pill, PillState::Running);
+    // Running has less room on this small screen: the newest words that fit.
+    run_for(&mut hud, Duration::from_millis(400)).await;
+    let held: Vec<String> = hud.captions.visible_text().into_iter().map(Into::into).collect();
+    assert_eq!(held.last().map(String::as_str), Some("calendar"));
+    let wide = hud.windows.pill_bounds.unwrap().width;
+    run_for(&mut hud, Duration::from_millis(800)).await;
+    assert_eq!(hud.captions.visible_text(), held);
+    assert_eq!(hud.windows.pill_bounds.unwrap().width, wide);
+    // 1.5 s after the final transcript: words out, label back, Pill narrows.
+    run_for(&mut hud, Duration::from_millis(1300)).await;
+    assert!(!hud.captions.active());
+    assert!(hud.windows.pill_bounds.unwrap().width < wide);
+    assert_eq!(run_for(&mut hud, Duration::from_secs(1)).await, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn muting_editing_or_a_new_turn_take_the_caption_away() {
+    let mut hud = live_hud();
+    show(&mut hud, PillState::Listening);
+    feedback(&hud, 7, 1, caption("open the", 1, CaptionAddress::Addressed, false));
+    run_for(&mut hud, Duration::from_millis(300)).await;
+    show(&mut hud, PillState::Editing);
+    assert!(!hud.captions.active());
+    show(&mut hud, PillState::Listening);
+    feedback(&hud, 7, 2, caption("open the", 1, CaptionAddress::Addressed, false));
+    run_for(&mut hud, Duration::from_millis(300)).await;
+    assert!(hud.captions.active());
+    let mut panel = QuickPanel::default();
+    panel.settings.muted = true;
+    hud.request(Command::Panel(Box::new(panel))).unwrap();
+    assert!(!hud.captions.active());
+    // Captions are not accepted while muted.
+    feedback(&hud, 7, 3, caption("still talking", 0, CaptionAddress::Addressed, false));
+    run_for(&mut hud, Duration::from_millis(300)).await;
+    assert!(!hud.captions.active());
+    hud.request(Command::Panel(Box::default())).unwrap();
+    feedback(&hud, 7, 4, caption("open the", 1, CaptionAddress::Addressed, true));
+    run_for(&mut hud, Duration::from_millis(300)).await;
+    // The next turn starts while the caption holds: it leaves gracefully.
+    hud.request(Command::Present(
+        scene(PillState::Listening),
+        Some(HudContext {
+            generation_id: 8,
+            ..Default::default()
+        }),
+    ))
+    .unwrap();
+    assert!(hud.captions.active());
+    run_for(&mut hud, Duration::from_secs(1)).await;
+    assert!(!hud.captions.active());
+}
+
+#[test]
+fn a_final_caption_waits_for_a_locked_inbox_instead_of_being_lost() {
+    let overlay =
+        NativeOverlay::start(|| Ok(TestSurfaces::default()), HudOptions::default()).unwrap();
+    let cue = |seq, is_final| HudCue {
+        generation_id: 0,
+        seq,
+        at: Instant::now(),
+        kind: caption("open the calendar", 3, CaptionAddress::Addressed, is_final),
+    };
+    // An interim transcript never waits: a later one repairs a lost one.
+    {
+        let _guard = overlay.shared.feedback.lock().unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| overlay.feedback(cue(1, false))).join().unwrap();
+        });
+    }
+    assert!(overlay.shared.feedback.lock().unwrap().drain(0).is_empty());
+    let (tx, rx) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let guard = overlay.shared.feedback.lock().unwrap();
+        scope.spawn(|| {
+            overlay.feedback(cue(2, true));
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        drop(guard);
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    });
+    assert_eq!(overlay.shared.feedback.lock().unwrap().drain(0).len(), 1);
 }

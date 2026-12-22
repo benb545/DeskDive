@@ -33,6 +33,7 @@ use crate::telemetry::history::HistorySteps;
 pub(super) use animation::Animation;
 pub(super) use animation::Cues;
 use animation::{Canvas, FRAME, FeedbackInbox, MotionTrail, VisualReplay};
+use super::caption::{CaptionAddress, CaptionUpdate, Captions, Measure};
 
 const LAYOUT_SETTLE: Duration = Duration::from_millis(250);
 const SPEECH_EXPANSION: Duration = Duration::from_millis(160);
@@ -43,6 +44,8 @@ const START_ARM: Duration = Duration::from_millis(600);
 const DRAG_SLOP: f32 = 4.;
 /// Cross-fade between Pill states of the same size.
 const PILL_FADE: Duration = Duration::from_millis(160);
+/// Frame interval while the live caption moves: 60 frames a second.
+const CAPTION_FRAME: Duration = Duration::from_nanos(16_666_667);
 
 /// States whose Pill widens for heard speech or a notice. Editing has its own
 /// width; a stopped Pill shows Start instead.
@@ -469,9 +472,13 @@ impl Overlay for NativeOverlay {
             if !trail.has_samples() {
                 return;
             }
-        } else if matches!(&cue.kind, HudCueKind::Partial(text) if text.trim().is_empty()) {
-            // A retraction has no later sample to repair a missed update. Keep
-            // it ordered by the same generation and sequence as the transcript.
+        } else if matches!(&cue.kind, HudCueKind::Partial(text) if text.trim().is_empty())
+            || matches!(&cue.kind, HudCueKind::Caption(update) if update.is_final)
+            || matches!(cue.kind, HudCueKind::CaptionCleared)
+        {
+            // A retraction, a final transcript or a cleared caption has no
+            // later sample to repair a missed update. Keep it ordered by the
+            // same generation and sequence as the transcript.
             self.shared.feedback.lock().unwrap().push(cue);
         } else if let Ok(mut inbox) = self.shared.feedback.try_lock() {
             inbox.push(cue);
@@ -592,6 +599,10 @@ struct Hud<S> {
     start_armed_at: Option<Instant>,
     pill_key: Option<PillKey>,
     fade: Option<(Pixmap, Instant)>,
+    /// The live caption of the utterance being heard.
+    captions: Captions,
+    /// The caption moved in the last frame: draw the next one at this time.
+    caption_frame: Option<Instant>,
 }
 
 impl<S: Surfaces> Hud<S> {
@@ -668,6 +679,8 @@ impl<S: Surfaces> Hud<S> {
             start_armed_at: None,
             pill_key: None,
             fade: None,
+            captions: Captions::default(),
+            caption_frame: None,
         }
     }
 
@@ -687,6 +700,10 @@ impl<S: Surfaces> Hud<S> {
         self.live = live;
         self.retired = false;
         self.accept_pending(context.generation_id);
+        if reset {
+            // A caption held from the last turn makes way for the next one.
+            self.with_captions(|c, now, measure| c.clear(now, measure));
+        }
         if reset || self.scene.as_ref().is_none_or(|old| old.pill != scene.pill) {
             self.animation = Animation::default();
             if matches!(scene.pill, PillState::Running | PillState::Listening) {
@@ -797,6 +814,7 @@ impl<S: Surfaces> Hud<S> {
                 if mute_changed {
                     self.accept_pending(self.context.generation_id);
                     self.animation.partial.clear();
+                    self.captions.reset();
                 }
                 self.chrome.model = *v;
                 self.chrome.invalidate();
@@ -1082,6 +1100,7 @@ impl<S: Surfaces> Hud<S> {
             || self.fading
             || retired
             || due
+            || self.captions.active()
         {
             self.deferred = true;
             self.paint(now, full || changed || retired || due, full)?;
@@ -1096,18 +1115,17 @@ impl<S: Surfaces> Hud<S> {
         let Some(scene) = &self.scene else {
             return false;
         };
+        let pill = scene.pill.clone();
         let mut repaint = false;
         for mut cue in pending {
-            // Speech or a notice widens a narrow Pill, animated like speech.
-            let narrow = self.animation.partial.is_empty()
-                && self.animation.notice().is_none()
-                && !self.chrome.compact;
+            // A notice widens a narrow Pill, animated.
+            let narrow = self.animation.notice().is_none() && !self.chrome.compact;
+            let listening = pill == PillState::Listening
+                && !self.chrome.model.settings.muted
+                && self.context.presentation == HudPresentation::None;
             let (paint, widen) = match &mut cue.kind {
                 HudCueKind::Partial(text) => {
-                    if scene.pill != PillState::Listening
-                        || self.chrome.model.settings.muted
-                        || self.context.presentation != HudPresentation::None
-                    {
+                    if !listening {
                         continue;
                     }
                     if text.contains(char::is_control) || text.trim() != text {
@@ -1116,9 +1134,42 @@ impl<S: Surfaces> Hud<S> {
                     if *text == self.animation.partial {
                         continue;
                     }
-                    (true, true)
+                    // Older callers hand over the command heard after the
+                    // wake word, then retract it when the utterance ends.
+                    if text.is_empty() {
+                        self.with_captions(|c, now, measure| c.end(now, measure));
+                    } else {
+                        let update = CaptionUpdate {
+                            stable_words: text.split(' ').count().saturating_sub(1),
+                            text: text.clone(),
+                            address: CaptionAddress::Addressed,
+                            is_final: false,
+                        };
+                        self.caption(update);
+                    }
+                    (true, false)
                 }
-                HudCueKind::Notice(_) => (true, shows_notice(&scene.pill)),
+                HudCueKind::Caption(update) => {
+                    if !listening {
+                        continue;
+                    }
+                    // The companion only shows that a command is being heard.
+                    self.animation.partial = match update.address {
+                        CaptionAddress::Unaddressed => String::new(),
+                        _ if update.is_final => String::new(),
+                        _ => update.text.split_whitespace().collect::<Vec<_>>().join(" "),
+                    };
+                    self.caption(std::mem::take(update));
+                    repaint = true;
+                    continue;
+                }
+                HudCueKind::CaptionCleared => {
+                    self.animation.partial.clear();
+                    self.with_captions(|c, now, measure| c.clear(now, measure));
+                    repaint = true;
+                    continue;
+                }
+                HudCueKind::Notice(_) => (true, shows_notice(&pill)),
                 HudCueKind::Phase(_) | HudCueKind::ActionFinished => (true, false),
                 _ => (false, false),
             };
@@ -1129,12 +1180,39 @@ impl<S: Surfaces> Hud<S> {
             }
             repaint |= paint;
             self.animation.accept(
-                &scene.pill,
+                &pill,
                 cue,
                 self.windows.supports_partial_canvas_updates(),
             );
         }
         repaint
+    }
+
+    /// Run `f` on the caption with the current row metrics and a way to
+    /// measure words. Nothing happens before the first layout.
+    fn with_captions<R>(
+        &mut self,
+        f: impl FnOnce(&mut Captions, Instant, &mut Measure<'_>) -> R,
+    ) -> Option<R> {
+        let layout = self.layout.as_ref()?;
+        let metrics = self.renderer.caption_metrics(layout);
+        self.captions.set_metrics(metrics);
+        let renderer = &mut self.renderer;
+        let mut measure = |text: &str| renderer.caption_width(text, metrics.scale);
+        Some(f(&mut self.captions, Instant::now(), &mut measure))
+    }
+
+    fn caption(&mut self, update: CaptionUpdate) {
+        if self.chrome.compact {
+            return;
+        }
+        if !self.captions.active() {
+            // Read once per utterance: it needs the main thread on macOS.
+            self.captions.reduce_motion = self.windows.reduce_motion();
+        }
+        self.with_captions(|c, now, measure| c.update(now, update, measure));
+        // Draw the first frame of the change at once.
+        self.caption_frame = Some(Instant::now());
     }
 
     fn layout(&mut self, scene: &Scene) -> ResultOf<PillLayout> {
@@ -1269,6 +1347,7 @@ impl<S: Surfaces> Hud<S> {
         self.shared.feedback.lock().unwrap().drain(minimum);
         self.shared.trail.lock().unwrap().reset(None);
         self.animation = Animation::default();
+        self.with_captions(|c, now, measure| c.clear(now, measure));
         self.context.command = None;
         self.context.presentation = HudPresentation::None;
         true
@@ -1309,24 +1388,45 @@ impl<S: Surfaces> Hud<S> {
             )?);
         }
         let layout = self.layout.as_mut().unwrap();
-        if (self.animation.partial.is_empty() && self.animation.notice().is_none()) || compact {
+        if self.animation.notice().is_none() || compact {
             self.expanding_since = None;
+        }
+        // A caption shows over the status label of a Pill that can widen. It
+        // may outlive Listening: the final words stay while work starts.
+        let captioned = !compact
+            && shows_notice(state)
+            && !self.chrome.model.settings.muted
+            && self.context.presentation == HudPresentation::None
+            && layout.card.is_none();
+        if !captioned {
+            self.captions.reset();
+            self.caption_frame = None;
         }
         if repaint && !compact {
             layout.muted = self.chrome.model.settings.muted;
-            // A notice widens the pill like speech does. Without one the width
-            // stays the state's own.
+            let caption = if self.captions.active() {
+                let metrics = self.renderer.caption_metrics(layout);
+                self.captions.set_metrics(metrics);
+                let renderer = &mut self.renderer;
+                let mut measure = |text: &str| renderer.caption_width(text, metrics.scale);
+                let frame = self.captions.frame(now, &mut measure);
+                // A frame drawn once nothing moves shows the caption at rest:
+                // the last one until the next word or the time to leave.
+                self.caption_frame = self
+                    .captions
+                    .animating(now)
+                    .then_some(now + CAPTION_FRAME);
+                frame
+            } else {
+                self.caption_frame = None;
+                None
+            };
+            // A notice widens the pill like a caption does. Without one the
+            // width stays the state's own.
             let wide = shows_notice(state);
-            let speech = *state == PillState::Listening
-                && !layout.muted
-                && !self.animation.partial.is_empty();
-            // Heard speech takes the notice's place until it is committed.
-            let notice = wide
-                .then(|| self.animation.notice())
-                .flatten()
-                .filter(|_| !speech);
+            let notice = wide.then(|| self.animation.notice()).flatten();
             if wide && layout.card.is_none() {
-                let fraction = if !speech && notice.is_none() {
+                let fraction = if notice.is_none() {
                     0.
                 } else if let Some(start) = self.expanding_since {
                     let t = now.saturating_duration_since(start).as_secs_f32()
@@ -1335,14 +1435,21 @@ impl<S: Surfaces> Hud<S> {
                 } else {
                     1.
                 };
-                // Speech grows to the cap; a notice only as far as it needs.
-                let want = notice.map_or(u32::MAX, |text| {
+                // A notice grows only as far as it needs; a caption to the cap.
+                let mut want = notice.map_or(0, |text| {
                     let error = self.failed && *state == PillState::Paused;
                     let key = state_label(state, self.animation.phase(), error, layout.muted);
                     let label = I18nCatalog::new(layout.locale).text(key);
                     layout.notice_width(&mut self.renderer.fonts, label, text)
                 });
-                if !layout.widen_to(want, fraction) {
+                let mut fraction = fraction;
+                if let Some(frame) = &caption {
+                    let width = layout.caption_width(frame.width);
+                    if width >= want * (fraction > 0.) as u32 {
+                        (want, fraction) = (width, 1.);
+                    }
+                }
+                if !layout.widen_to(want, fraction) && caption.is_none() {
                     self.expanding_since = None;
                 }
             }
@@ -1354,9 +1461,9 @@ impl<S: Surfaces> Hud<S> {
                 state,
                 &mut self.renderer.fonts,
             )?;
+            // Heard speech is drawn as the caption.
             let text = match state {
                 PillState::Editing => self.command.as_str(),
-                _ if speech => &self.animation.partial,
                 _ => "",
             };
             if let Some((x, y)) = self.pointer.at {
@@ -1373,7 +1480,15 @@ impl<S: Surfaces> Hud<S> {
                 lifted: self.pointer.drag.as_ref().is_some_and(|d| d.moved),
                 material,
             };
-            let fresh = self.renderer.pill_with(state, layout, text, phase, notice, look)?;
+            let fresh = self.renderer.pill_frame(
+                state,
+                layout,
+                text,
+                phase,
+                notice,
+                look,
+                caption.as_ref(),
+            )?;
             let key = (
                 std::mem::discriminant(state),
                 phase.filter(|_| *state == PillState::Running),
@@ -2076,6 +2191,11 @@ impl<S: Surfaces> Hud<S> {
             if let Some(at) = self.animation.deadline(self.next_frame, partial) {
                 until(at);
             }
+            // The caption asks for frames only while it moves; at rest it
+            // waits for the next word or for the time to leave.
+            for at in self.caption_frame.into_iter().chain(self.captions.next_event()) {
+                until(at);
+            }
         }
         wait
     }
@@ -2091,8 +2211,14 @@ impl<S: Surfaces> Hud<S> {
         let live = self.live && !self.retired;
         let pending = live && self.shared.feedback.lock().unwrap().has_pending();
         let trail = live && self.shared.trail.lock().unwrap().has_samples();
-        let expanding = (self.expanding_since.is_some() || self.fade.is_some())
-            && now >= self.next_frame;
+        let caption = self
+            .caption_frame
+            .into_iter()
+            .chain(self.captions.next_event())
+            .any(|at| at <= now);
+        let expanding = ((self.expanding_since.is_some() || self.fade.is_some())
+            && now >= self.next_frame)
+            || caption;
         let tick = expanding
             || (now >= self.next_frame
                 && (self.replay.is_some()

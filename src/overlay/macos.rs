@@ -302,6 +302,9 @@ impl Surfaces for Panels {
     fn supports_material(&self) -> bool {
         true
     }
+    fn reduce_motion(&self) -> bool {
+        self.call(|_| Ok(appkit::reduce_motion())).unwrap_or(false)
+    }
     fn set_pill_cursor(&mut self, cursor: PillCursor) {
         let _ = self.call(move |windows| {
             windows.set_cursor(cursor);

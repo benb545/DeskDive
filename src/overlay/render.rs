@@ -6,9 +6,12 @@ use cosmic_text::{
 };
 use tiny_skia::{FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
+use super::caption::CaptionFrame;
 use super::layout::PillPart;
 use super::*;
 use crate::i18n::{I18nCatalog, MsgKey};
+
+mod caption;
 
 const INK: Color = Color::rgb(244, 241, 234);
 const ACCENT: Color = Color::rgb(217, 78, 40);
@@ -521,6 +524,12 @@ pub(super) struct Renderer {
     cache: SwashCache,
     pub(super) displays: Vec<crate::desktop::MonitorInfo>,
     recording_type: Option<RecordingType>,
+    /// Caption word rasters by text, scale and height.
+    words: std::collections::HashMap<(String, u32, u32), caption::WordRaster>,
+    /// Whether a script's own face is installed.
+    families: std::collections::HashMap<&'static str, bool>,
+    /// The space between caption words at a scale.
+    caption_gap: Option<(f32, f32)>,
 }
 
 #[derive(Clone, Copy)]
@@ -748,6 +757,9 @@ impl Renderer {
             cache: SwashCache::new(),
             displays: vec![],
             recording_type: None,
+            words: Default::default(),
+            families: Default::default(),
+            caption_gap: None,
         }
     }
 
@@ -1186,7 +1198,24 @@ impl Renderer {
         notice: Option<&str>,
         look: PillLook,
     ) -> Result<Pixmap, OverlayError> {
+        self.pill_frame(state, layout, command, phase, notice, look, None)
+    }
+
+    /// The Pill with a live caption in place of its label, if there is one.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn pill_frame(
+        &mut self,
+        state: &PillState,
+        layout: &PillLayout,
+        command: &str,
+        phase: Option<HudPhase>,
+        notice: Option<&str>,
+        look: PillLook,
+        caption: Option<&CaptionFrame>,
+    ) -> Result<Pixmap, OverlayError> {
         use MsgKey::*;
+        // A caption never shows over the editor or a muted microphone.
+        let caption = caption.filter(|_| *state != PillState::Editing && !layout.muted);
         let s = layout.scale;
         let c = I18nCatalog::new(layout.locale);
         let mut p = raster(layout.bounds)?;
@@ -1223,6 +1252,9 @@ impl Renderer {
                 PillState::Editing => glyph::pencil(&mut p, (x, y), s, ink),
                 PillState::Listening if layout.muted => {
                     glyph::mic_off(&mut p, (x, y), s, alpha(TEXT_2, dim));
+                }
+                PillState::Listening if caption.is_some() => {
+                    self.wake_icon(&mut p, (x, y), s, caption.unwrap(), dim);
                 }
                 PillState::Listening => {
                     let heard = !command.is_empty();
@@ -1272,7 +1304,9 @@ impl Renderer {
                         p.fill_rect(cursor, &paint(SYSTEM_BLUE), Transform::identity(), None);
                     }
                 }
-                (PillState::Listening, _) if !layout.muted && !command.is_empty() => {
+                (PillState::Listening, _)
+                    if !layout.muted && !command.is_empty() && caption.is_none() =>
+                {
                     self.text(
                         &mut p,
                         layout.status,
@@ -1283,17 +1317,25 @@ impl Renderer {
                     );
                 }
                 _ => {
+                    // The caption takes the label's place, cross-fading.
+                    let shown = 1. - caption.map_or(0., |c| c.presence);
                     let label = self.text(
                         &mut p,
                         layout.status,
                         c.text(key),
-                        if *state == PillState::Terminated { alpha(TEXT, 0.72) } else { ink },
+                        alpha(
+                            if *state == PillState::Terminated { alpha(TEXT, 0.72) } else { ink },
+                            shown,
+                        ),
                         (size, Weight::SEMIBOLD, Align::Left),
                         false,
                     );
                     // A notice follows the label as secondary text and keeps
                     // its start; the end gives way to an ellipsis.
-                    if let Some(notice) = notice.filter(|n| !n.trim().is_empty()) {
+                    if let Some(notice) = notice
+                        .filter(|n| !n.trim().is_empty())
+                        .filter(|_| shown > 0.004)
+                    {
                         let r = layout.status;
                         let x = r.x + label + (NOTICE_GAP * s).round() as i32;
                         let rest = Rect {
@@ -1305,12 +1347,15 @@ impl Renderer {
                             &mut p,
                             rest,
                             notice,
-                            alpha(TEXT_2, dim),
+                            alpha(alpha(TEXT_2, dim), shown),
                             (size, Weight::NORMAL, Align::Left),
                             false,
                         );
                     }
                 }
+            }
+            if let Some(frame) = caption {
+                self.caption(&mut p, layout, frame);
             }
             if *state != PillState::Editing
                 && let Some(r) = layout.editor

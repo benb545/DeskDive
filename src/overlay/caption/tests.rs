@@ -499,9 +499,9 @@ fn reduce_motion_fades_instead_of_scaling_and_sliding() {
     let one = Rig::word(&frame, "one");
     assert_eq!(one.x, 0., "the leaving word fades where it is");
     rig.update(1500, "one two three four five six", 6, Addressed, true);
-    // The width snaps on leaving.
-    let leaving = rig.frame(1500 + 1500 + 100).unwrap();
-    assert_eq!(leaving.width, 0.);
+    // On leaving the width keeps still while the words fade, then steps.
+    assert_eq!(rig.frame(3000 + 150).unwrap().width, 1.);
+    assert_eq!(rig.frame(3000 + 210).unwrap().width, 0.);
 }
 
 #[test]
@@ -523,12 +523,15 @@ fn clear_leaves_gracefully_and_reset_is_immediate() {
     rig.update(0, "open Chrome", 0, Addressed, false);
     rig.frame(500);
     rig.captions.clear(rig.at(500), &mut measure);
+    // The words fade first; the label returns once they are mostly gone.
     let frame = rig.frame(550).unwrap();
-    assert!(frame.presence < 1. && frame.words.iter().all(|w| w.alpha < 1.));
-    assert!(rig.frame(1200).is_none());
-    rig.update(1300, "again", 0, Addressed, false);
+    assert!(frame.presence == 1. && frame.words.iter().all(|w| w.alpha < 1.));
+    let frame = rig.frame(700).unwrap();
+    assert!(frame.presence < 1. && frame.words.iter().all(|w| w.alpha < 0.05));
+    assert!(rig.frame(1400).is_none());
+    rig.update(1500, "again", 0, Addressed, false);
     rig.captions.reset();
-    assert!(rig.frame(1300).is_none() && !rig.captions.active());
+    assert!(rig.frame(1500).is_none() && !rig.captions.active());
 }
 
 #[test]
