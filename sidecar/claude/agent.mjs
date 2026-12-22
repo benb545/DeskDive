@@ -36,10 +36,11 @@
 //       it starts one.
 //
 // sidecar -> DeskDive
-//   {"type":"ready","protocol":2,"model":"...","auth":"...","session":"..."}  once, when the conversation starts
+//   {"type":"ready","protocol":3,"model":"...","auth":"...","session":"..."}  once, when the conversation starts
 //   {"type":"text","text":"..."}
 //   {"type":"tool_call","id":"call_1","name":"click","args":{...}}
 //   {"type":"turn_end","ok":true,"model":"...","cost_usd":0.001,"session_cost_usd":0.004,"usage":{...},"error":null}
+//       "continues":true when held "steer" words run next as part of the same turn
 //   {"type":"interrupted","cost_usd":0.001|null,"usage":{...}|null}
 //   {"type":"steered"}  Claude has read the words of a "steer"
 //   {"type":"compact_start","trigger":"manual"|"auto"}

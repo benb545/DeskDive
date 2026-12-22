@@ -125,6 +125,27 @@ model = "whisper-1"
   ```
 
   `prepare` changes nothing you can see: at the first interim transcript that starts with the wake word it takes the screenshot the command will need and starts the Claude sidecar if none runs. The command uses that screenshot when it is under 2 s old and nothing was clicked, typed, scrolled or done on the desktop since; otherwise it takes a new one. Nothing happens for speech without the wake word, while a task runs, while paused, muted, editing or compacting.
+
+  `interim_ms` (`0`, off, by default; `200` to `10000`, and only with `speech_sensitivity = "neural"`) also transcribes the utterance so far every `interim_ms` of speech while the user is still talking, up to 8 s into it. One request runs at a time and only the newest snapshot waits for it; each snapshot ends between words, and none is taken after the last word, while the detector still scores the fading voice. The Pill's caption then follows the speech, and `prepare` takes its screenshot at the first addressed interim, about 2.1 s before the end of speech instead of about 1.4 s after it. `speculate` starts Claude's turn once two interims in a row agree on at least two words of the command; with `500` that happened in 24 of 42 recorded commands, a median 0.2 s after the end of speech and 1.2 s before the final transcript. The cost is recognizer time, and only while you speak: about 6 requests per command, the recognizer busy 72% of the time. whisper-server serves one request at a time and finishes requests the daemon has dropped, so an interim still running when you stop can delay the final transcript; with `500` that happened in 12 of 42 commands, by at most 0.23 s, and the median final transcript arrived no later than without interims (measured in `tools/voice-eval/README.md`). `500` is the suggested value; `700` loads the recognizer less (5 requests per command) and starts Claude's turn later (a median 0.6 s after the end of speech).
+
+  `speculate` (the `claude-agent` brain only) also starts Claude's turn on the interim words. Nothing it asks for reaches the desktop or the HUD until the final transcript, and its text and speech wait too. Then:
+  - the same words: the held actions run in order and the turn goes on;
+  - more words after the interim ones: the final words are sent into the running turn; opening or focusing an app, looking, waiting and drawing run, and typing, clicks, keys and stop are answered as not run, for Claude to redo if they still fit;
+  - other words: they are sent into the turn and only looking and waiting run.
+
+  It starts at most once per utterance, on at least two words of command (with `interim_ms`, words two interims in a row agree on), only while nothing runs and once the early screenshot is taken, and never for stop, cancel, remember, dictation, compaction or instant commands. A speculative turn that gets no command is stopped unseen: speech that turns out unaddressed or turned down, a click, key or scroll, an utterance that ends without a transcript, 20 s without a final one, an error or a compaction. The conversation keeps its interim message. After three of those in ten minutes speculation waits until the oldest is ten minutes old. Log target `deskdive::early` records each start, held action and outcome, and the timeline line adds `speculative=+ms speculation=confirmed|extended|superseded|abandoned held=N`. Suggested lines:
+
+  ```toml
+  [control]
+  speech_sensitivity = "neural"
+  min_silence_ms = 1000
+  early_asr_ms = 300
+
+  [control.early_start]
+  mode = "speculate"   # or "prepare" to only take the screenshot early
+  interim_ms = 500
+  ```
+- The Pill captions what the microphone hears while the session is listening, the wake word included: neutral for speech without it, so you can see it was heard and ignored, lit once the wake word is heard, and still lit after a lone wake word until the command that follows. Words that two transcripts in a row agree on count as settled. The caption clears when the words are turned down as not a command or the utterance ends without a transcript. Speech while a task runs is not captioned.
 - `pointer_takeover` under `[control]` (fork) sets what moving the mouse does while a command runs: `any` (the default) pauses at any motion past 6 px, as upstream does; `deliberate` pauses only when the pointer travels 150 px or more within half a second, so resting a hand on the mouse or bumping it does not count; `never` lets it move freely. A click, a key, a scroll and Escape pause in every mode. The Pill then says why next to "Paused", without the error look, for example "You moved the mouse. Say “Claude, continue”" (with the first wake word; without wake words, "Press Resume to go on"), and the command is kept: Resume, or the wake word followed by "continue" ("Claude, continue", "קלוד, תמשיך"), carries it on. Claude starts it again if it had not read it yet, and otherwise continues with a note that the screen may have changed. Any other command replaces it.
 - `DESKDIVE_SAVE_CLIPS=<dir>` in the daemon's environment saves each utterance it cut as a WAV file with its transcript in a `.txt` file next to it, including discarded ones and why. Off by default; the files hold your voice, so delete them after tuning.
 - On several monitors, `follow_active_monitor = true` under `[control]` shows the Brain only the monitor holding the active window, checked again on every screenshot, instead of all displays squeezed into one image. `monitor_id`, when set, takes precedence.
