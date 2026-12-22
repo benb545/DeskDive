@@ -1,5 +1,6 @@
 mod eot;
 mod keyword;
+mod neural;
 mod openai;
 
 pub use eot::with_eot;
@@ -105,6 +106,8 @@ pub(super) struct CapturePolicy {
     silence: usize,
     minimum: usize,
     sensitive: bool,
+    /// Fork: speech_sensitivity = "neural".
+    neural: bool,
     check: Option<TurnCheck>,
     // When wake is required, only a verified local recognizer can take PCM.
     local_only: Option<Input<Pcm>>,
@@ -142,6 +145,7 @@ pub fn open_with_turncheck(
         silence: samples(config.min_silence_ms),
         minimum: samples(config.min_speech_ms),
         sensitive: config.speech_sensitivity == crate::config::SpeechSensitivity::High,
+        neural: config.speech_sensitivity == crate::config::SpeechSensitivity::Neural,
         check,
         eot: None,
         local_only,

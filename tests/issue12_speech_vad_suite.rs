@@ -956,3 +956,230 @@ async fn high_sensitivity_hears_a_soft_voice_and_keeps_its_soft_start() {
     let lead = wav.iter().position(|&s| s == 500).unwrap();
     assert!(lead >= 20 * BLOCK, "only {lead} samples before the voice");
 }
+
+// Fork: speech_sensitivity = "neural". A crude formant synthesizer stands in
+// for a voice: a 120 Hz glottal pulse train through three vowel formants, in
+// 250 ms syllables. The neural detector hears it as speech and white noise not.
+fn voice(seconds: f32, level: f32) -> Vec<i16> {
+    let n = (seconds * 16_000.0) as usize;
+    let vowels = [(730.0, 1090.0, 2440.0), (270.0, 2290.0, 3010.0), (300.0, 870.0, 2240.0), (530.0, 1840.0, 2480.0)];
+    let (mut out, mut phase, mut state, mut seed) = (Vec::with_capacity(n), 0.0f32, [[0.0f32; 2]; 3], 12345u32);
+    for i in 0..n {
+        let t = i as f32 / 16_000.0;
+        let (f1, f2, f3) = vowels[(t / 0.25) as usize % vowels.len()];
+        let within = t % 0.25;
+        phase += (120.0 + 15.0 * (std::f32::consts::TAU * 0.7 * t).sin()) / 16_000.0;
+        let pulse = if phase >= 1.0 {
+            phase -= 1.0;
+            1.0
+        } else {
+            0.0
+        };
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let noise = (seed >> 9) as f32 / (1u32 << 23) as f32 - 0.5;
+        let voiced = within < 0.18;
+        let envelope = if voiced { (std::f32::consts::PI * within / 0.18).sin() } else { 0.15 };
+        let source = if voiced { pulse * 30.0 } else { noise * 0.6 };
+        let mut y = 0.0;
+        for (k, (f, bandwidth)) in [(f1, 80.0), (f2, 100.0), (f3, 120.0)].into_iter().enumerate() {
+            let r = (-std::f32::consts::PI * bandwidth / 16_000.0).exp();
+            let v = source * (1.0 - r) + 2.0 * r * (std::f32::consts::TAU * f / 16_000.0).cos() * state[k][0]
+                - r * r * state[k][1];
+            state[k] = [v, state[k][0]];
+            y += v;
+        }
+        out.push(y * envelope);
+    }
+    let rms = (out.iter().map(|s| s * s).sum::<f32>() / n as f32).sqrt();
+    out.iter().map(|s| (s * level / rms).round() as i16).collect()
+}
+
+fn hiss(seconds: f32, rms: f32, seed: u32) -> Vec<i16> {
+    let mut seed = seed;
+    let raw: Vec<f32> = (0..(seconds * 16_000.0) as usize)
+        .map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 9) as f32 / (1u32 << 23) as f32 - 0.5
+        })
+        .collect();
+    let now = (raw.iter().map(|s| s * s).sum::<f32>() / raw.len() as f32).sqrt();
+    raw.iter().map(|s| (s * rms / now).round() as i16).collect()
+}
+
+fn neural(silence_ms: u64, early_ms: u64) -> deskdive::control::ControlConfig {
+    deskdive::control::ControlConfig {
+        speech_sensitivity: deskdive::config::SpeechSensitivity::Neural,
+        min_silence_ms: silence_ms,
+        early_asr_ms: early_ms,
+        ..Default::default()
+    }
+}
+
+/// Serves one reply per request, in order, and returns the uploaded audio.
+fn serve(listener: TcpListener, replies: &[&str]) -> tokio::task::JoinHandle<Vec<Vec<i16>>> {
+    let replies: Vec<String> = replies.iter().map(|r| format!(r#"{{"text":"{r}"}}"#)).collect();
+    tokio::spawn(async move {
+        let mut wavs = Vec::new();
+        for json in replies {
+            wavs.push(reply(&listener, true, "200 OK", &json).await);
+        }
+        wavs
+    })
+}
+
+#[tokio::test]
+async fn neural_hears_a_quiet_voice_at_any_gain_and_keeps_its_start() {
+    for (level, floor) in [(400.0, 180.0), (1500.0, 550.0)] {
+        let (stt, listener) = local_base().await;
+        let server = serve(listener, &["Claude, open a new tab."]);
+        let speech = voice(1.5, level);
+        let pcm = [hiss(1.0, floor, 1), speech.clone(), hiss(3.0, floor, 2)].concat();
+        let events = speech::open_controlled(
+            stt.as_ref(),
+            context(),
+            stream::iter([pcm]).chain(stream::pending()).boxed(),
+            &neural(1000, 1000),
+        )
+        .take(3)
+        .try_collect::<Vec<_>>();
+        let events = tokio::time::timeout(Duration::from_secs(5), events)
+            .await
+            .expect("the voice was not transcribed")
+            .unwrap();
+        assert_eq!(events, transcript("Claude, open a new tab."));
+        let wav = server.await.unwrap().remove(0);
+        // The room before the onset rides along, so a soft first consonant is
+        // not clipped. This voice fades in, so it is detected late; speech
+        // is detected within 160 ms, leaving more than 400 ms of lead.
+        let lead = wav.windows(64).position(|w| w == &speech[100..164]).unwrap() - 100;
+        assert!(lead >= 4_000, "only {lead} samples before the voice at {level}");
+        // In a quiet room the upload ends 300 ms after the detector's last
+        // voiced frame (it lingers on this synthetic voice), not after the
+        // whole pause. Loud white hiss scores as voice now and then, which
+        // keeps more of the pause; the utterance still ends.
+        if floor < 200.0 {
+            assert!(wav.len() <= lead + speech.len() + 20_000, "{} samples", wav.len());
+        }
+    }
+}
+
+#[tokio::test]
+async fn neural_stays_idle_on_noise_and_drops_a_short_sound() {
+    // A loud floor at startup is not speech (the "high" energy gate opens on
+    // it and never closes), and neither is a knock on the desk.
+    let (stt, listener) = local_base().await;
+    let knock: Vec<i16> = (0..1_600)
+        .map(|i| {
+            let t = i as f32 / 16_000.0;
+            (6_000.0 * (std::f32::consts::TAU * 220.0 * t).sin() * (-t / 0.012).exp()) as i16
+        })
+        .collect();
+    let floor = |seed| hiss(1.5, 550.0, seed);
+    let pcm = [floor(3), knock.clone(), floor(4), knock, floor(5)].concat();
+    let mut events = speech::open_controlled(
+        stt.as_ref(),
+        context(),
+        stream::iter([pcm]).chain(stream::pending()).boxed(),
+        &neural(600, 300),
+    );
+    tokio::select! {
+        event = events.try_next() => panic!("noise produced {event:?}"),
+        _ = listener.accept() => panic!("noise was uploaded"),
+        _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+    }
+}
+
+#[tokio::test]
+async fn neural_keeps_one_utterance_through_a_pause_shorter_than_the_silence() {
+    let (stt, listener) = local_base().await;
+    let server = serve(listener, &["Claude, open Chrome and go to kela.com."]);
+    let pcm = [
+        hiss(1.0, 180.0, 5),
+        voice(1.0, 450.0),
+        hiss(0.8, 180.0, 6),
+        voice(1.0, 450.0),
+        hiss(2.5, 180.0, 7),
+    ]
+    .concat();
+    let events = speech::open_controlled(
+        stt.as_ref(),
+        context(),
+        stream::iter([pcm]).chain(stream::pending()).boxed(),
+        &neural(1000, 1000),
+    )
+    .take(3)
+    .try_collect::<Vec<_>>();
+    let events = tokio::time::timeout(Duration::from_secs(5), events).await.unwrap().unwrap();
+    assert_eq!(events, transcript("Claude, open Chrome and go to kela.com."));
+    let wav = server.await.unwrap().remove(0);
+    assert!(wav.len() > 2 * 16_000 + 12_800, "the second phrase is missing");
+}
+
+/// A 1.8 s pause: longer than the 1 s silence plus the detector's hangover,
+/// shorter than twice the silence.
+async fn long_pause(interim: &str) -> Vec<SpeechEvent> {
+    let (stt, listener) = local_base().await;
+    // Interim transcripts at each pause, then (if cut) the second phrase.
+    let server = serve(listener, &[interim, "Claude, open Chrome and go to kela.com.", "go to kela.com."]);
+    let pcm = [
+        hiss(1.0, 180.0, 8),
+        voice(1.0, 450.0),
+        hiss(1.8, 180.0, 9),
+        voice(1.0, 450.0),
+        hiss(3.0, 180.0, 10),
+    ];
+    // Real time, so the interim transcript of the pause arrives in time.
+    let (mic, rx) = unbounded();
+    let mut events = speech::open_controlled(stt.as_ref(), context(), rx.boxed(), &neural(1000, 300));
+    tokio::spawn(async move {
+        for chunk in pcm.concat().chunks(320) {
+            mic.unbounded_send(chunk.to_vec()).unwrap();
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        std::future::pending::<()>().await;
+        drop(mic);
+    });
+    let mut seen = Vec::new();
+    while let Ok(Some(event)) = tokio::time::timeout(Duration::from_secs(3), events.try_next()).await.map(Result::unwrap)
+    {
+        seen.push(event);
+    }
+    drop(server);
+    seen
+}
+
+#[tokio::test]
+async fn neural_waits_longer_when_the_interim_transcript_stops_mid_phrase() {
+    let events = long_pause("Claude, open Chrome and").await;
+    let finals: Vec<_> = events.iter().filter(|e| matches!(e, SpeechEvent::Final(_))).collect();
+    assert_eq!(finals, [&SpeechEvent::Final("Claude, open Chrome and go to kela.com.".into())], "{events:?}");
+    // The interim transcript of the pause was offered as a preview first.
+    assert!(events.contains(&SpeechEvent::Partial("Claude, open Chrome and".into())), "{events:?}");
+}
+
+#[tokio::test]
+async fn neural_ends_a_finished_phrase_after_the_configured_silence() {
+    let events = long_pause("Claude, open Chrome.").await;
+    let finals = events.iter().filter(|e| matches!(e, SpeechEvent::Final(_))).count();
+    assert_eq!(finals, 2, "{events:?}");
+}
+
+#[tokio::test]
+async fn neural_drops_recognizer_phantoms() {
+    for phantom in ["*cough*", "Thank you.", "[Music]"] {
+        let (stt, listener) = local_base().await;
+        let server = serve(listener, &[phantom]);
+        let pcm = [hiss(1.0, 180.0, 11), voice(0.8, 450.0), hiss(2.0, 180.0, 12)].concat();
+        let events = speech::open_controlled(
+            stt.as_ref(),
+            context(),
+            stream::iter([pcm]).chain(stream::pending()).boxed(),
+            &neural(600, 600),
+        )
+        .take(2)
+        .try_collect::<Vec<_>>();
+        let events = tokio::time::timeout(Duration::from_secs(5), events).await.unwrap().unwrap();
+        assert_eq!(events, [SpeechEvent::SpeechStarted, SpeechEvent::SpeechEnded], "{phantom}");
+        server.await.unwrap();
+    }
+}

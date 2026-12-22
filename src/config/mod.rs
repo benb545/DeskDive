@@ -211,7 +211,8 @@ pub struct ControlSettings {
     pub x11_repeat_key_gap_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speech_eot: Option<SpeechEotConfig>,
-    /// Fork: how readily the energy gate treats sound as speech.
+    /// Fork: how readily the energy gate treats sound as speech, or `neural`
+    /// to detect speech with a neural voice detector instead.
     #[serde(default, skip_serializing_if = "SpeechSensitivity::is_standard")]
     pub speech_sensitivity: SpeechSensitivity,
 }
@@ -220,12 +221,18 @@ pub struct ControlSettings {
 /// a lower onset ratio, a floor that speech raises more slowly and 400 ms of
 /// audio kept from before the onset, so a soft "Claude" is not clipped.
 /// `standard` keeps the upstream tuning, which also copes with noisy mics.
+/// `neural` replaces the energy gate with a small neural voice detector for
+/// live, controlled capture: speech is told from noise whatever the input
+/// volume, 600 ms before the onset are kept, an utterance ends only
+/// after `min_silence_ms` without voice (twice that when the interim
+/// transcript ends mid-phrase), and recognizer phantoms are dropped.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SpeechSensitivity {
     #[default]
     Standard,
     High,
+    Neural,
 }
 
 impl SpeechSensitivity {
