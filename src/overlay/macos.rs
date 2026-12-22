@@ -58,9 +58,6 @@ pub fn run_with_appkit<T: Send + 'static>(
         while let Ok(task) = rx.try_recv() {
             task(&mut windows);
         }
-        if let Some(windows) = windows.as_mut() {
-            windows.after_tasks();
-        }
         if done.load(Ordering::Acquire) {
             break;
         }

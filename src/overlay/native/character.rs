@@ -5,6 +5,23 @@ use super::*;
 use crate::overlay::cards;
 use crate::overlay::jupie::{self, CharacterFrame, Content, View, capsule, geometry, page};
 
+impl NativeOverlay {
+    /// Change Jupie's inputs from the owner's side. The worker wakes only
+    /// while the face shows and `change` says something moved; a card told
+    /// while it does not show is not spoken later.
+    pub(super) fn character(&self, change: impl FnOnce(&mut jupie::Inputs) -> bool) {
+        let mut inputs = self.shared.character.lock().unwrap();
+        let moved = change(&mut inputs);
+        if !inputs.active {
+            (inputs.reply, inputs.reply_at) = (0, None);
+        } else if moved {
+            inputs.changed = true;
+            drop(inputs);
+            self.wake();
+        }
+    }
+}
+
 impl<S: Surfaces> Hud<S> {
     /// Whether the Jupie face shows: the style asks for it, the backend can
     /// host the page, and no other face is needed (typing a command, a
@@ -38,8 +55,12 @@ impl<S: Surfaces> Hud<S> {
             self.character.reduce_motion = self.windows.reduce_motion();
         }
         let (dock, s) = (layout.host, layout.scale);
-        let center =
-            geometry::center_for(self.options.position.as_ref(), dock, s, self.options.top_offset);
+        let center = geometry::center_for(
+            self.options.position.as_ref(),
+            dock,
+            s,
+            self.options.top_offset,
+        );
         if self.pointer.drag.is_none() {
             self.character.drag_offset.set(None);
         }
@@ -106,16 +127,6 @@ impl<S: Surfaces> Hud<S> {
         }
     }
 
-    /// A message card appeared: Jupie speaks it while it pops in.
-    pub(super) fn card_shown(&mut self, chars: usize) {
-        let mut inputs = self.shared.character.lock().unwrap();
-        if inputs.active && chars > 0 {
-            inputs.reply += chars;
-            inputs.reply_at = Some(Instant::now());
-            inputs.changed = true;
-        }
-    }
-
     /// Something for the Jupie face to show: owner input or a timed change.
     pub(super) fn jupie_due(&self, now: Instant) -> bool {
         self.layout.as_ref().is_some_and(|l| l.jupie.is_some())
@@ -164,15 +175,20 @@ impl<S: Surfaces> Hud<S> {
             .as_ref()
             .is_some_and(|f| !f.words.is_empty() || f.presence > 0.);
         let center = j.center_in(layout.bounds);
-        let menu = self.chrome.view.as_ref().filter(|_| self.chrome.open).map(|v| {
-            geometry::menu(
-                center,
-                j.side,
-                (v.pixels.width(), v.pixels.height()),
-                layout.host,
-                layout.scale,
-            )
-        });
+        let menu = self
+            .chrome
+            .view
+            .as_ref()
+            .filter(|_| self.chrome.open)
+            .map(|v| {
+                geometry::menu(
+                    center,
+                    j.side,
+                    (v.pixels.width(), v.pixels.height()),
+                    layout.host,
+                    layout.scale,
+                )
+            });
         let view = View {
             stopped: state == PillState::Terminated,
             paused: state == PillState::Paused,
@@ -196,7 +212,9 @@ impl<S: Surfaces> Hud<S> {
         // What the caption pill says, and how wide it grows.
         let error = self.failed && state == PillState::Paused;
         let label = state_label(&state, phase, error, muted);
-        let notice = shows_notice(&state).then(|| self.animation.notice()).flatten();
+        let notice = shows_notice(&state)
+            .then(|| self.animation.notice())
+            .flatten();
         let content = self.character.content(label, notice, words);
         let catalog = I18nCatalog::new(layout.locale);
         let target = match content {
@@ -221,7 +239,12 @@ impl<S: Surfaces> Hud<S> {
         let width = self.character.width.value(now).round() as u32;
         let opacity = self.character.opacity.value(now);
         let pill = j.capsule(width);
-        let key = (width, (opacity * 255.).round() as u8, content.clone(), layout.bounds);
+        let key = (
+            width,
+            (opacity * 255.).round() as u8,
+            content.clone(),
+            layout.bounds,
+        );
         let mut dirty = repaint
             || caption.is_some()
             || self.character.painted.as_ref() != Some(&key)
@@ -253,7 +276,12 @@ impl<S: Surfaces> Hud<S> {
             ..r
         };
         let target_pill = j.capsule(self.character.width.target().round() as u32).pill;
-        let panel = self.chrome.view.as_ref().filter(|_| self.chrome.open).map(|v| v.bounds);
+        let panel = self
+            .chrome
+            .view
+            .as_ref()
+            .filter(|_| self.chrome.open)
+            .map(|v| v.bounds);
         let indicator = cards::Indicator {
             body: j.visible_in(layout.bounds),
             occupied: (open > 0.)
@@ -351,7 +379,10 @@ mod tests {
             }])
         }
         fn draw_update(&mut self, u: DrawUpdate<'_>) -> ResultOf<()> {
-            assert_eq!((u.pill.width(), u.pill.height()), (u.pill_bounds.width, u.pill_bounds.height));
+            assert_eq!(
+                (u.pill.width(), u.pill.height()),
+                (u.pill_bounds.width, u.pill_bounds.height)
+            );
             self.input = u.pill_input;
             self.panel_input = u.panel_input;
             self.pill_bounds = Some(u.pill_bounds);
@@ -427,7 +458,10 @@ mod tests {
     fn jupie_replaces_the_pill_only_where_the_page_can_show() {
         let mut pill = hud(false, None);
         show(&mut pill, PillState::Ready);
-        assert!(pill.layout.as_ref().unwrap().jupie.is_none(), "no web view: the Pill");
+        assert!(
+            pill.layout.as_ref().unwrap().jupie.is_none(),
+            "no web view: the Pill"
+        );
         assert!(pill.windows.frames.is_empty());
 
         let mut h = hud(true, None);
@@ -466,7 +500,10 @@ mod tests {
         let (cx, cy) = orb(&h);
         // Inside the box but outside the circle: nothing.
         let j = h.layout.as_ref().unwrap().jupie.unwrap();
-        let corner = (cx - j.hit.width as i32 / 2 + 2, cy - j.hit.height as i32 / 2 + 2);
+        let corner = (
+            cx - j.hit.width as i32 / 2 + 2,
+            cy - j.hit.height as i32 / 2 + 2,
+        );
         tap(&mut h, corner);
         assert!(!h.chrome.open);
         tap(&mut h, (cx, cy));
@@ -482,7 +519,10 @@ mod tests {
         assert!(occupied.contains(&panel), "cards keep clear of the panel");
         tap(&mut h, (cx, cy));
         assert!(!h.chrome.open);
-        assert_eq!(h.windows.frames.last().unwrap().snapshot["lock"], Value::Null);
+        assert_eq!(
+            h.windows.frames.last().unwrap().snapshot["lock"],
+            Value::Null
+        );
     }
 
     #[test]
@@ -509,7 +549,10 @@ mod tests {
         let mut again = hud(true, Some(position));
         show(&mut again, PillState::Ready);
         let (x, y) = orb(&again);
-        assert!((x - cx - 600).abs() <= 1 && (y - cy - 900).abs() <= 1, "{x},{y}");
+        assert!(
+            (x - cx - 600).abs() <= 1 && (y - cy - 900).abs() <= 1,
+            "{x},{y}"
+        );
     }
 
     #[test]
@@ -553,43 +596,75 @@ mod tests {
         assert_eq!(seen, 1.);
         assert_eq!(opacity(&h), 0.);
         let took = Instant::now() - start;
-        assert!(took > Duration::from_secs(2) && took < Duration::from_secs(3), "{took:?}");
+        assert!(
+            took > Duration::from_secs(2) && took < Duration::from_secs(3),
+            "{took:?}"
+        );
         assert_eq!(h.jupie_next(Instant::now()), None, "at rest: no wakeups");
     }
 
-    #[test]
-    fn a_card_makes_jupie_speak_and_the_voice_level_moves_it() {
-        let mut h = hud(true, None);
-        show(&mut h, PillState::Ready);
-        h.windows.inputs = vec![UiInput::CardShown(80)];
-        h.poll().unwrap();
-        let frame = h.windows.frames.last().unwrap();
-        assert_eq!(frame.snapshot["mood"]["s"], "speaking");
-        assert!(frame.scripts.iter().any(|s| s.contains("\"reply\":12")));
-        // The microphone level reaches the page while speech is heard.
-        let mut h = hud(true, None);
-        let overlay = NativeOverlay {
+    /// The owner's handle on this worker, as the daemon holds it.
+    pub(super) fn overlay(h: &Hud<Fake>) -> NativeOverlay {
+        NativeOverlay {
             requests: None,
             shared: h.shared.clone(),
             events: h.events.clone(),
             waker: None,
             supports_confirmation: true,
             worker: None,
-        };
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cards_claude_shows_make_jupie_speak_then_wait_for_the_answer() {
+        let mut h = hud(true, None);
         show(&mut h, PillState::Ready);
-        overlay.set_voice_level(0.6);
+        let owner: Arc<dyn Overlay> = Arc::new(overlay(&h));
+        // The handle the owner shows replies and questions through.
+        let cards = jupie::told(Arc::new(cards::NoopCards::default()), owner.clone());
+        cards
+            .show(cards::CardSpec::message("x".repeat(80)))
+            .unwrap();
+        assert!(h.shared.character.lock().unwrap().changed);
+        h.poll().unwrap();
+        let frame = h.windows.frames.last().unwrap();
+        assert_eq!(frame.snapshot["mood"]["s"], "speaking");
+        assert!(frame.scripts.iter().any(|s| s.contains("\"reply\":12")));
+        // The card asks: once told, Jupie listens for the answer.
+        owner.card_waiting(true);
+        for _ in 0..300 {
+            tokio::time::advance(Duration::from_millis(16)).await;
+            h.poll().unwrap();
+        }
+        let frame = h.windows.frames.last().unwrap();
+        assert_eq!(frame.snapshot["mood"]["s"], "listening");
+        assert_eq!(frame.snapshot["mood"]["level"], "voice");
+        assert_eq!(h.character.situation(), jupie::mood::Situation::Asking);
+        owner.card_waiting(false);
+        h.poll().unwrap();
+        assert_eq!(
+            h.windows.frames.last().unwrap().snapshot["mood"]["s"],
+            "idle"
+        );
+        // Other faces ignore cards, and nothing is kept for later.
+        let mut pill = hud(false, None);
+        show(&mut pill, PillState::Ready);
+        overlay(&pill).card_told(80);
+        pill.poll().unwrap();
+        assert!(pill.windows.frames.is_empty());
+        assert_eq!(pill.shared.character.lock().unwrap().reply, 0);
+    }
+
+    #[test]
+    fn the_voice_level_moves_jupie_while_speech_is_heard() {
+        let mut h = hud(true, None);
+        show(&mut h, PillState::Ready);
+        overlay(&h).set_voice_level(0.6);
         assert!(h.shared.character.lock().unwrap().changed);
         h.poll().unwrap();
         let frame = h.windows.frames.last().unwrap();
         assert_eq!(frame.snapshot["mood"]["s"], "listening");
         assert_eq!(frame.snapshot["level"], 0.6);
         assert!(frame.scripts.iter().any(|s| s.contains("\"level\":0.6")));
-        // Other faces ignore both.
-        let mut pill = hud(false, None);
-        show(&mut pill, PillState::Ready);
-        pill.windows.inputs = vec![UiInput::CardShown(80)];
-        pill.poll().unwrap();
-        assert!(pill.windows.frames.is_empty());
-        assert_eq!(pill.shared.character.lock().unwrap().reply, 0);
     }
 }

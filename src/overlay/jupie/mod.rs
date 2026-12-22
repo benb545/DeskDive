@@ -14,6 +14,9 @@ pub mod geometry;
 pub mod mood;
 pub mod motion;
 pub mod page;
+pub mod told;
+
+pub use told::told;
 
 pub use geometry::{JupieLayout, Side};
 
@@ -32,6 +35,8 @@ pub struct Inputs {
     /// Characters of reply cards shown since the worker last looked.
     pub reply: usize,
     pub reply_at: Option<Instant>,
+    /// A card's question waits for the user's answer.
+    pub asking: bool,
     /// Something arrived that the worker has not seen.
     pub changed: bool,
     /// The Jupie face is showing: inputs are worth waking the worker for.
@@ -118,8 +123,21 @@ impl CharacterFrame {
 
     /// Same place and look on screen: only scripts differ.
     pub fn same_place(&self, other: &Self) -> bool {
-        (self.shown, self.orb, self.center, self.capsule, self.follow, self.panel_up)
-            == (other.shown, other.orb, other.center, other.capsule, other.follow, other.panel_up)
+        (
+            self.shown,
+            self.orb,
+            self.center,
+            self.capsule,
+            self.follow,
+            self.panel_up,
+        ) == (
+            other.shown,
+            other.orb,
+            other.center,
+            other.capsule,
+            other.follow,
+            other.panel_up,
+        )
     }
 
     /// Fold a later frame into this one, keeping every script in order.
@@ -247,7 +265,11 @@ impl Character {
             failing: self
                 .failed_at
                 .is_some_and(|at| now < at + secs(mood::FAILED_SECONDS)),
-            replying: before(self.telling.map(|(_, end)| end + secs(mood::REPLY_TAIL_SECONDS))),
+            replying: before(
+                self.telling
+                    .map(|(_, end)| end + secs(mood::REPLY_TAIL_SECONDS)),
+            ),
+            asking: inputs.asking,
             running: view.running,
             compacting: view.compacting,
             muted: view.muted,
@@ -307,8 +329,8 @@ impl Character {
             .unwrap_or_else(|| json!({}));
         let out = message.as_object_mut().unwrap();
         // The prototype blinks as its menu opens (`setMenu`).
-        let menu = snapshot.lock.is_some()
-            && self.sent.as_ref().is_some_and(|sent| sent.lock.is_none());
+        let menu =
+            snapshot.lock.is_some() && self.sent.as_ref().is_some_and(|sent| sent.lock.is_none());
         if let Some(cue) = cue.or(menu.then_some("menu")) {
             out.insert("cue".into(), json!(cue));
         }
@@ -346,12 +368,7 @@ impl Character {
     /// What the caption pill shows. `label` is the overlay's own label for
     /// the state; `notice` a notice the overlay shows; `words` whether the
     /// live caption has anything to draw.
-    pub fn content(
-        &self,
-        label: MsgKey,
-        notice: Option<&str>,
-        words: bool,
-    ) -> Content {
+    pub fn content(&self, label: MsgKey, notice: Option<&str>, words: bool) -> Content {
         let notice = notice.map(str::trim).filter(|n| !n.is_empty());
         let look = self.situation.look();
         match look.caption {
@@ -366,9 +383,9 @@ impl Character {
                 Content::Label(self.note.unwrap().0, notice.map(str::to_owned))
             }
             Caption::Words(key) => Content::Words(key),
-            Caption::Label { seconds: None, key, .. } => {
-                Content::Label(key.unwrap_or(label), notice.map(str::to_owned))
-            }
+            Caption::Label {
+                seconds: None, key, ..
+            } => Content::Label(key.unwrap_or(label), notice.map(str::to_owned)),
             _ => notice.map_or(Content::None, |n| Content::Notice(n.to_owned())),
         }
     }
@@ -379,7 +396,8 @@ impl Character {
             self.note.map(|(_, until, _)| until),
             self.failed_at.map(|at| at + secs(mood::FAILED_SECONDS)),
             self.telling.map(|(next, end)| next.min(end)),
-            self.telling.map(|(_, end)| end + secs(mood::REPLY_TAIL_SECONDS)),
+            self.telling
+                .map(|(_, end)| end + secs(mood::REPLY_TAIL_SECONDS)),
             self.heard_until,
         ];
         let mut next = ends.into_iter().flatten().filter(|&at| at > now).min();
@@ -419,7 +437,13 @@ mod tests {
         assert!(m.get("cue").is_none(), "no reaction to the first frame");
         assert_eq!(step(&mut c, t, visible()).message, None);
         c.resend();
-        assert!(step(&mut c, t, visible()).message.unwrap().get("mood").is_some());
+        assert!(
+            step(&mut c, t, visible())
+                .message
+                .unwrap()
+                .get("mood")
+                .is_some()
+        );
     }
 
     #[test]
@@ -427,17 +451,41 @@ mod tests {
         let mut c = Character::default();
         let t = Instant::now();
         step(&mut c, t, visible());
-        let hearing = View { words: true, ..visible() };
+        let hearing = View {
+            words: true,
+            ..visible()
+        };
         let s = step(&mut c, t, hearing);
         assert_eq!(s.situation, Situation::Hearing);
         assert_eq!(s.message.unwrap()["mood"]["s"], "listening");
-        let woken = View { tint: 0.3, ..hearing };
+        let woken = View {
+            tint: 0.3,
+            ..hearing
+        };
         let s = step(&mut c, t, woken);
         assert_eq!(s.situation, Situation::Woken);
         assert_eq!(s.message.unwrap()["cue"], "ack");
-        assert_eq!(step(&mut c, t, View { tint: 1., ..hearing }).message, None);
+        assert_eq!(
+            step(
+                &mut c,
+                t,
+                View {
+                    tint: 1.,
+                    ..hearing
+                }
+            )
+            .message,
+            None
+        );
         // The command runs and ends with its caption still up: no second ack.
-        step(&mut c, t, View { running: true, ..woken });
+        step(
+            &mut c,
+            t,
+            View {
+                running: true,
+                ..woken
+            },
+        );
         let s = step(&mut c, t, woken);
         assert_eq!(s.situation, Situation::Woken);
         assert!(s.message.unwrap().get("cue").is_none());
@@ -448,7 +496,10 @@ mod tests {
         let mut c = Character::default();
         let t = Instant::now();
         step(&mut c, t, visible());
-        let mut inputs = Inputs { level: 0.5, ..Inputs::default() };
+        let mut inputs = Inputs {
+            level: 0.5,
+            ..Inputs::default()
+        };
         let s = c.update(t, &visible(), &mut inputs);
         // A voice alone counts as speech being heard.
         assert_eq!(s.situation, Situation::Hearing);
@@ -465,7 +516,14 @@ mod tests {
         assert_eq!(s.situation, Situation::Waiting);
         // Muted: the level is ignored.
         inputs.level = 0.9;
-        let s = c.update(t + secs(2.), &View { muted: true, ..visible() }, &mut inputs);
+        let s = c.update(
+            t + secs(2.),
+            &View {
+                muted: true,
+                ..visible()
+            },
+            &mut inputs,
+        );
         assert_eq!(s.situation, Situation::Muted);
         assert!(s.message.is_none_or(|m| m.get("level").is_none()));
     }
@@ -475,28 +533,55 @@ mod tests {
         let mut c = Character::default();
         let t = Instant::now();
         step(&mut c, t, visible());
-        let mut inputs = Inputs { reply: 50, reply_at: Some(t), ..Inputs::default() };
+        let mut inputs = Inputs {
+            reply: 50,
+            reply_at: Some(t),
+            ..Inputs::default()
+        };
         let s = c.update(t, &visible(), &mut inputs);
         assert_eq!(s.situation, Situation::Replying);
         let m = s.message.unwrap();
-        assert_eq!((m["mood"]["s"].as_str(), m["reply"].as_u64()), (Some("speaking"), Some(12)));
+        assert_eq!(
+            (m["mood"]["s"].as_str(), m["reply"].as_u64()),
+            (Some("speaking"), Some(12))
+        );
         assert_eq!(m["mood"]["level"], "reply");
         assert_eq!(inputs.reply, 0);
         // 50 characters are told for 2 s, a beat every 0.24 s.
         let beat = secs(mood::REPLY_BEAT_SECONDS);
         assert_eq!(c.next_event(t), Some(t + beat));
         assert!(step(&mut c, t + beat / 2, visible()).message.is_none());
-        assert_eq!(step(&mut c, t + beat, visible()).message.unwrap()["reply"], 12);
+        assert_eq!(
+            step(&mut c, t + beat, visible()).message.unwrap()["reply"],
+            12
+        );
         let s = step(&mut c, t + secs(2.1), visible());
-        assert_eq!(s.situation, Situation::Replying, "the speaking pose settles");
+        assert_eq!(
+            s.situation,
+            Situation::Replying,
+            "the speaking pose settles"
+        );
         assert!(s.message.is_none_or(|m| m.get("reply").is_none()));
-        assert_eq!(step(&mut c, t + secs(2.9), visible()).situation, Situation::Waiting);
+        assert_eq!(
+            step(&mut c, t + secs(2.9), visible()).situation,
+            Situation::Waiting
+        );
         // A long card is told for at most 4 s.
         let t2 = t + secs(3.);
-        let mut inputs = Inputs { reply: 5000, reply_at: Some(t2), ..Inputs::default() };
+        let mut inputs = Inputs {
+            reply: 5000,
+            reply_at: Some(t2),
+            ..Inputs::default()
+        };
         c.update(t2, &visible(), &mut inputs);
-        assert_eq!(step(&mut c, t2 + secs(4.7), visible()).situation, Situation::Replying);
-        assert_eq!(step(&mut c, t2 + secs(4.9), visible()).situation, Situation::Waiting);
+        assert_eq!(
+            step(&mut c, t2 + secs(4.7), visible()).situation,
+            Situation::Replying
+        );
+        assert_eq!(
+            step(&mut c, t2 + secs(4.9), visible()).situation,
+            Situation::Waiting
+        );
     }
 
     #[test]
@@ -504,11 +589,17 @@ mod tests {
         let mut c = Character::default();
         let t = Instant::now();
         step(&mut c, t, visible());
-        let failed = View { failed: true, ..visible() };
+        let failed = View {
+            failed: true,
+            ..visible()
+        };
         let s = step(&mut c, t, failed);
         assert_eq!(s.situation, Situation::Failed);
         assert_eq!(s.message.unwrap()["cue"], "unhappy");
-        assert_eq!(c.content(MsgKey::StatusReady, None, false), Content::Label(MsgKey::CliLabelError, None));
+        assert_eq!(
+            c.content(MsgKey::StatusReady, None, false),
+            Content::Label(MsgKey::CliLabelError, None)
+        );
         // After the reaction: idle, the label stays until 3 s.
         let s = step(&mut c, t + secs(2.), failed);
         assert_eq!(s.situation, Situation::Waiting);
@@ -525,17 +616,48 @@ mod tests {
         let mut c = Character::default();
         let t = Instant::now();
         step(&mut c, t, visible());
-        let m = step(&mut c, t, View { paused: true, ..visible() }).message.unwrap();
+        let m = step(
+            &mut c,
+            t,
+            View {
+                paused: true,
+                ..visible()
+            },
+        )
+        .message
+        .unwrap();
         assert_eq!(m["mood"]["hold"], "sleepy");
         assert_eq!(m["mood"]["auto"], false);
         assert_eq!(m["mood"]["blinks"], true);
-        assert_eq!(c.content(MsgKey::StatusPausedShort, None, false), Content::Label(MsgKey::StatusPausedShort, None));
-        let m = step(&mut c, t, View { stopped: true, ..visible() }).message.unwrap();
+        assert_eq!(
+            c.content(MsgKey::StatusPausedShort, None, false),
+            Content::Label(MsgKey::StatusPausedShort, None)
+        );
+        let m = step(
+            &mut c,
+            t,
+            View {
+                stopped: true,
+                ..visible()
+            },
+        )
+        .message
+        .unwrap();
         assert_eq!(m["mood"]["hold"], "resting");
         assert_eq!(m["mood"]["dim"], 0.55);
         assert_eq!(m["mood"]["rest"], true);
-        assert_eq!(c.content(MsgKey::StatusStopped, None, false), Content::Label(MsgKey::StatusStopped, None));
-        step(&mut c, t + secs(2.5), View { stopped: true, ..visible() });
+        assert_eq!(
+            c.content(MsgKey::StatusStopped, None, false),
+            Content::Label(MsgKey::StatusStopped, None)
+        );
+        step(
+            &mut c,
+            t + secs(2.5),
+            View {
+                stopped: true,
+                ..visible()
+            },
+        );
         assert_eq!(c.content(MsgKey::StatusStopped, None, false), Content::None);
     }
 
@@ -544,21 +666,50 @@ mod tests {
         let mut c = Character::default();
         let t = Instant::now();
         step(&mut c, t, visible());
-        let s = step(&mut c, t, View { running: true, words: true, ..visible() });
+        let s = step(
+            &mut c,
+            t,
+            View {
+                running: true,
+                words: true,
+                ..visible()
+            },
+        );
         assert_eq!(s.situation, Situation::Running);
         assert_eq!(s.message.unwrap()["mood"]["s"], "thinking");
-        assert_eq!(c.content(MsgKey::PhaseClicking, None, true), Content::Words(MsgKey::PhaseClicking));
-        assert_eq!(c.content(MsgKey::PhaseClicking, None, false), Content::Label(MsgKey::PhaseClicking, None));
-        let s = step(&mut c, t, View { running: true, compacting: true, ..visible() });
+        assert_eq!(
+            c.content(MsgKey::PhaseClicking, None, true),
+            Content::Words(MsgKey::PhaseClicking)
+        );
+        assert_eq!(
+            c.content(MsgKey::PhaseClicking, None, false),
+            Content::Label(MsgKey::PhaseClicking, None)
+        );
+        let s = step(
+            &mut c,
+            t,
+            View {
+                running: true,
+                compacting: true,
+                ..visible()
+            },
+        );
         assert_eq!(s.situation, Situation::Compacting);
         assert_eq!(
-            c.content(MsgKey::PhaseCompacting, Some("  Compacted 12 turns "), false),
+            c.content(
+                MsgKey::PhaseCompacting,
+                Some("  Compacted 12 turns "),
+                false
+            ),
             Content::Label(MsgKey::PhaseCompacting, Some("Compacted 12 turns".into()))
         );
         // Waiting shows nothing, or a notice alone.
         step(&mut c, t, visible());
         assert_eq!(c.content(MsgKey::StatusReady, None, false), Content::None);
-        assert_eq!(c.content(MsgKey::StatusReady, Some("Done"), false), Content::Notice("Done".into()));
+        assert_eq!(
+            c.content(MsgKey::StatusReady, Some("Done"), false),
+            Content::Notice("Done".into())
+        );
     }
 
     #[test]
@@ -566,15 +717,59 @@ mod tests {
         let mut c = Character::default();
         let t = Instant::now();
         step(&mut c, t, visible());
-        step(&mut c, t, View { muted: true, ..visible() });
-        assert_eq!(c.content(MsgKey::StatusMicMuted, None, false), Content::Label(MsgKey::StatusMicMuted, None));
-        step(&mut c, t + secs(3.), View { muted: true, ..visible() });
-        assert_eq!(c.content(MsgKey::StatusMicMuted, None, false), Content::None);
+        step(
+            &mut c,
+            t,
+            View {
+                muted: true,
+                ..visible()
+            },
+        );
+        assert_eq!(
+            c.content(MsgKey::StatusMicMuted, None, false),
+            Content::Label(MsgKey::StatusMicMuted, None)
+        );
+        step(
+            &mut c,
+            t + secs(3.),
+            View {
+                muted: true,
+                ..visible()
+            },
+        );
+        assert_eq!(
+            c.content(MsgKey::StatusMicMuted, None, false),
+            Content::None
+        );
         // Unmuting clears a label still showing.
-        step(&mut c, t + secs(4.), View { muted: false, ..visible() });
-        step(&mut c, t + secs(5.), View { muted: true, ..visible() });
-        step(&mut c, t + secs(5.5), View { muted: false, ..visible() });
-        assert_eq!(c.content(MsgKey::StatusListening, None, false), Content::None);
+        step(
+            &mut c,
+            t + secs(4.),
+            View {
+                muted: false,
+                ..visible()
+            },
+        );
+        step(
+            &mut c,
+            t + secs(5.),
+            View {
+                muted: true,
+                ..visible()
+            },
+        );
+        step(
+            &mut c,
+            t + secs(5.5),
+            View {
+                muted: false,
+                ..visible()
+            },
+        );
+        assert_eq!(
+            c.content(MsgKey::StatusListening, None, false),
+            Content::None
+        );
     }
 
     #[test]
@@ -582,11 +777,39 @@ mod tests {
         let mut c = Character::default();
         let t = Instant::now();
         step(&mut c, t, visible());
-        let m = step(&mut c, t, View { lock: Some([0.4, 1.]), ..visible() }).message.unwrap();
+        let m = step(
+            &mut c,
+            t,
+            View {
+                lock: Some([0.4, 1.]),
+                ..visible()
+            },
+        )
+        .message
+        .unwrap();
         assert_eq!(m, json!({ "lock": [0.4, 1.0], "cue": "menu" }));
-        let m = step(&mut c, t, View { lock: Some([0.5, 1.]), ..visible() }).message.unwrap();
+        let m = step(
+            &mut c,
+            t,
+            View {
+                lock: Some([0.5, 1.]),
+                ..visible()
+            },
+        )
+        .message
+        .unwrap();
         assert_eq!(m, json!({ "lock": [0.5, 1.0] }), "blinks once as it opens");
-        let m = step(&mut c, t, View { lock: None, visible: false, ..View::default() }).message.unwrap();
+        let m = step(
+            &mut c,
+            t,
+            View {
+                lock: None,
+                visible: false,
+                ..View::default()
+            },
+        )
+        .message
+        .unwrap();
         assert_eq!(m, json!({ "lock": null, "run": false }));
     }
 

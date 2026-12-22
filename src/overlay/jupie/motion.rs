@@ -107,7 +107,12 @@ mod tests {
         assert!((ease.at(0.5) - 0.8024).abs() < 0.002, "{}", ease.at(0.5));
         // The width curve is a strong ease-out.
         let w = WIDTH.1;
-        assert!(w.at(0.25) > 0.6 && w.at(0.5) > 0.9, "{} {}", w.at(0.25), w.at(0.5));
+        assert!(
+            w.at(0.25) > 0.6 && w.at(0.5) > 0.9,
+            "{} {}",
+            w.at(0.25),
+            w.at(0.5)
+        );
         let mut last = 0.;
         for i in 0..=100 {
             let v = w.at(i as f32 / 100.);

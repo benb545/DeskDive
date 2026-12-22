@@ -299,7 +299,11 @@ async fn launch(
     };
     // Fork: Claude's replies and questions, next to the HUD.
     if !headless && app.control.reply_cards {
-        runtime.cards = Some(overlay::cards::platform_cards());
+        // Fork: Jupie speaks the cards and listens while one asks.
+        runtime.cards = Some(overlay::jupie::told(
+            overlay::cards::platform_cards(),
+            overlay.clone(),
+        ));
     }
     let (audio, recording) = if resident || matches!(command, Command::Run { .. }) {
         let audio_tap = audio::AudioTap::new();

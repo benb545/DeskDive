@@ -60,6 +60,8 @@ pub enum Situation {
     Failed,
     /// A text reply is being shown.
     Replying,
+    /// A card's question waits for the user's answer.
+    Asking,
     /// The conversation is being compacted.
     Compacting,
     /// Any action phase of a running command.
@@ -132,7 +134,7 @@ const IDLE: Look = Look {
 };
 
 /// One row per situation. Edit here.
-pub const TABLE: [(Situation, Look); 10] = [
+pub const TABLE: [(Situation, Look); 11] = [
     // Waiting for the wake word: the prototype's idle with its behaviours.
     (Situation::Waiting, IDLE),
     // Speech is heard: listening, the aura and mouth follow the voice.
@@ -189,6 +191,18 @@ pub const TABLE: [(Situation, Look); 10] = [
         Look {
             pose: Pose::Speaking,
             drive: Drive::Reply,
+            prototype: false,
+            ..IDLE
+        },
+    ),
+    // A card's question waits for the user: listening, since the answer
+    // is spoken or clicked. The prototype has no look for this.
+    (
+        Situation::Asking,
+        Look {
+            pose: Pose::Listening,
+            drive: Drive::Voice,
+            caption: Caption::Words(MsgKey::StatusListening),
             prototype: false,
             ..IDLE
         },
@@ -275,11 +289,12 @@ pub const HEARD_LEVEL: f32 = 0.08;
 pub const HEARD_TAIL_SECONDS: f32 = 0.8;
 
 impl Situation {
-    pub const ALL: [Situation; 10] = [
+    pub const ALL: [Situation; 11] = [
         Self::Stopped,
         Self::Paused,
         Self::Failed,
         Self::Replying,
+        Self::Asking,
         Self::Compacting,
         Self::Running,
         Self::Muted,
@@ -306,6 +321,8 @@ pub struct Facts {
     pub failing: bool,
     /// Within [`REPLY_TAIL_SECONDS`] of reply text being shown.
     pub replying: bool,
+    /// A card's question is open.
+    pub asking: bool,
     pub running: bool,
     pub compacting: bool,
     pub muted: bool,
@@ -324,6 +341,7 @@ pub fn classify(f: Facts) -> Situation {
             Situation::Paused => f.paused,
             Situation::Failed => f.failing,
             Situation::Replying => f.replying,
+            Situation::Asking => f.asking,
             Situation::Compacting => f.running && f.compacting,
             Situation::Running => f.running,
             Situation::Muted => f.muted,
@@ -341,7 +359,11 @@ mod tests {
     #[test]
     fn every_situation_has_exactly_one_row() {
         for s in Situation::ALL {
-            assert_eq!(TABLE.iter().filter(|(row, _)| *row == s).count(), 1, "{s:?}");
+            assert_eq!(
+                TABLE.iter().filter(|(row, _)| *row == s).count(),
+                1,
+                "{s:?}"
+            );
         }
         assert_eq!(TABLE.len(), Situation::ALL.len());
     }
@@ -360,6 +382,8 @@ mod tests {
         assert_eq!(pose(Situation::Compacting), Thinking);
         assert_eq!(pose(Situation::Replying), Speaking);
         assert_eq!(Situation::Replying.look().drive, Drive::Reply);
+        assert_eq!(pose(Situation::Asking), Listening);
+        assert_eq!(Situation::Asking.look().drive, Drive::Voice);
         assert_eq!(pose(Situation::Paused), Idle);
         assert_eq!(Situation::Paused.look().face, Some("sleepy"));
         assert!(!Situation::Paused.look().behaviours);
@@ -368,11 +392,25 @@ mod tests {
         assert!(stopped.dim < 1. && stopped.rest);
         let failed = Situation::Failed.look();
         assert_eq!((failed.pose, failed.cue), (Idle, Some("unhappy")));
-        assert!(matches!(failed.caption, Caption::Label { keep: true, seconds: Some(_), .. }));
+        assert!(matches!(
+            failed.caption,
+            Caption::Label {
+                keep: true,
+                seconds: Some(_),
+                ..
+            }
+        ));
         assert_eq!(pose(Situation::Muted), Idle);
         // Only the poses and behaviours the prototype shows are marked as its own.
-        let own: Vec<_> = TABLE.iter().filter(|(_, l)| l.prototype).map(|(s, _)| *s).collect();
-        assert_eq!(own, [Situation::Waiting, Situation::Hearing, Situation::Running]);
+        let own: Vec<_> = TABLE
+            .iter()
+            .filter(|(_, l)| l.prototype)
+            .map(|(s, _)| *s)
+            .collect();
+        assert_eq!(
+            own,
+            [Situation::Waiting, Situation::Hearing, Situation::Running]
+        );
     }
 
     #[test]
@@ -382,6 +420,7 @@ mod tests {
             paused: true,
             failing: true,
             replying: true,
+            asking: true,
             running: true,
             compacting: true,
             muted: true,
@@ -397,6 +436,8 @@ mod tests {
         f.failing = false;
         assert_eq!(classify(f), Situation::Replying);
         f.replying = false;
+        assert_eq!(classify(f), Situation::Asking);
+        f.asking = false;
         assert_eq!(classify(f), Situation::Compacting);
         f.compacting = false;
         assert_eq!(classify(f), Situation::Running);
@@ -409,6 +450,12 @@ mod tests {
         f.hearing = false;
         assert_eq!(classify(f), Situation::Waiting);
         // Compacting is a running phase only.
-        assert_eq!(classify(Facts { compacting: true, ..Facts::default() }), Situation::Waiting);
+        assert_eq!(
+            classify(Facts {
+                compacting: true,
+                ..Facts::default()
+            }),
+            Situation::Waiting
+        );
     }
 }

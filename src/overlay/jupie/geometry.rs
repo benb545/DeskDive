@@ -87,7 +87,11 @@ fn bottom(r: Rect) -> i32 {
 
 /// Clamp `v` into `[lo, hi]`, or the middle when the range is empty.
 fn clamp_or_middle(v: i32, lo: i32, hi: i32) -> i32 {
-    if hi < lo { (lo + hi) / 2 } else { v.clamp(lo, hi) }
+    if hi < lo {
+        (lo + hi) / 2
+    } else {
+        v.clamp(lo, hi)
+    }
 }
 
 /// The orb centre for a stored position: fractions of the room the centre
@@ -109,14 +113,13 @@ pub fn center_for(
         }
     };
     match position {
-        Some(p) => (along(p.x, dock.x, dock.width), along(p.y, dock.y, dock.height)),
+        Some(p) => (
+            along(p.x, dock.x, dock.width),
+            along(p.y, dock.y, dock.height),
+        ),
         None => (
             along(0.5, dock.x, dock.width),
-            clamp_or_middle(
-                dock.y + k + top_offset as i32,
-                dock.y + k,
-                bottom(dock) - k,
-            ),
+            clamp_or_middle(dock.y + k + top_offset as i32, dock.y + k, bottom(dock) - k),
         ),
     }
 }
@@ -178,8 +181,14 @@ pub fn layout(center: (i32, i32), side: Side, dock: Rect, scale: f32) -> (Rect, 
         + text as i32
         - tuck;
     let (left, right) = match side {
-        Side::Right => (center.0 - half_box, (center.0 + reach_out).max(center.0 + half_box)),
-        Side::Left => ((center.0 - reach_out).min(center.0 - half_box), center.0 + half_box),
+        Side::Right => (
+            center.0 - half_box,
+            (center.0 + reach_out).max(center.0 + half_box),
+        ),
+        Side::Left => (
+            (center.0 - reach_out).min(center.0 - half_box),
+            center.0 + half_box,
+        ),
     };
     let bounds = Rect {
         x: left,
@@ -333,7 +342,11 @@ pub fn menu(
     let below = center.1 + gap + h <= bottom(dock) - margin;
     let above = center.1 - gap - h >= dock.y + margin;
     let up = !below && above;
-    let y = if up { center.1 - gap - h } else { center.1 + gap };
+    let y = if up {
+        center.1 - gap - h
+    } else {
+        center.1 + gap
+    };
     // Neither fits: stay on screen, even over the orb.
     let y = clamp_or_middle(y, dock.y + margin, bottom(dock) - h - margin);
     let gaze_x = ((x + w / 2 - center.0) as f32 / px(scale, GAZE_SPAN)).clamp(-1., 1.);
@@ -385,7 +398,11 @@ mod tests {
         assert_eq!(side_for((1513, 600), DOCK), Side::Left);
         assert_eq!(side_for((2900, 600), DOCK), Side::Left);
         // A dock that starts left of the origin.
-        let left = Rect { x: -1920, width: 1920, ..DOCK };
+        let left = Rect {
+            x: -1920,
+            width: 1920,
+            ..DOCK
+        };
         assert_eq!(side_for((-100, 600), left), Side::Left);
         assert_eq!(side_for((-1800, 600), left), Side::Right);
     }
@@ -393,7 +410,12 @@ mod tests {
     #[test]
     fn caption_text_area_is_the_room_less_the_orb_within_70_and_400() {
         let s = 1.;
-        let dock = Rect { x: 0, y: 0, width: 1512, height: 982 };
+        let dock = Rect {
+            x: 0,
+            y: 0,
+            width: 1512,
+            height: 982,
+        };
         // Plenty of room: 400.
         assert_eq!(text_max((756, 400), Side::Right, dock, s), 400);
         // 200 LU of room: 200 - 57.6 - 34.
@@ -418,7 +440,10 @@ mod tests {
                     && r.x + r.width as i32 <= bounds.width as i32
                     && r.y + r.height as i32 <= bounds.height as i32
             };
-            assert!(inside(j.orb) && inside(j.hit) && inside(widest.pill), "{side:?}");
+            assert!(
+                inside(j.orb) && inside(j.hit) && inside(widest.pill),
+                "{side:?}"
+            );
             // The pill's inner end hides under the orb, its outer end is away from it.
             match side {
                 Side::Right => {
@@ -427,7 +452,9 @@ mod tests {
                 }
                 Side::Left => {
                     let end = widest.pill.x + widest.pill.width as i32;
-                    assert!(end > j.center.0 && widest.text.x + (widest.text.width as i32) < j.center.0);
+                    assert!(
+                        end > j.center.0 && widest.text.x + (widest.text.width as i32) < j.center.0
+                    );
                     assert!(end < j.orb.x + j.orb.width as i32);
                 }
             }
@@ -474,7 +501,10 @@ mod tests {
                 let p = HudPosition::new("2", fx, fy);
                 let c = center_for(Some(&p), DOCK, scale, 18);
                 let back = position_for("2", c, DOCK, scale);
-                assert!((back.x - fx).abs() < 0.002 && (back.y - fy).abs() < 0.002, "{back:?}");
+                assert!(
+                    (back.x - fx).abs() < 0.002 && (back.y - fy).abs() < 0.002,
+                    "{back:?}"
+                );
                 let k = reach(size_px(scale));
                 assert!(c.0 - k >= DOCK.x && c.0 + k <= right(DOCK));
                 assert!(c.1 - k >= DOCK.y && c.1 + k <= bottom(DOCK));
@@ -491,10 +521,18 @@ mod tests {
 
     #[test]
     fn position_on_a_display_too_small_for_the_orb_centres_it() {
-        let tiny = Rect { x: 10, y: 10, width: 100, height: 80 };
+        let tiny = Rect {
+            x: 10,
+            y: 10,
+            width: 100,
+            height: 80,
+        };
         let c = center_for(Some(&HudPosition::new("x", 1., 1.)), tiny, 1., 0);
         assert_eq!(c, (60, 50));
-        assert_eq!(position_for("x", c, tiny, 1.), HudPosition::new("x", 0.5, 0.5));
+        assert_eq!(
+            position_for("x", c, tiny, 1.),
+            HudPosition::new("x", 0.5, 0.5)
+        );
     }
 
     fn menu_at(center: (i32, i32), side: Side) -> MenuPlacement {
@@ -543,8 +581,14 @@ mod tests {
                 for side in [Side::Left, Side::Right] {
                     let m = menu((cx, cy), side, size, DOCK, 2.);
                     let r = m.rect;
-                    assert!(r.x >= DOCK.x + 16 && right(r) <= right(DOCK) - 16, "{cx},{cy}");
-                    assert!(r.y >= DOCK.y + 16 && bottom(r) <= bottom(DOCK) - 16, "{cx},{cy}");
+                    assert!(
+                        r.x >= DOCK.x + 16 && right(r) <= right(DOCK) - 16,
+                        "{cx},{cy}"
+                    );
+                    assert!(
+                        r.y >= DOCK.y + 16 && bottom(r) <= bottom(DOCK) - 16,
+                        "{cx},{cy}"
+                    );
                     assert!((-1. ..=1.).contains(&m.gaze[0]));
                 }
             }

@@ -5,8 +5,8 @@
 //! rendering. Its text is anchored at the end of the text area like the
 //! prototype's `justify-content: flex-end` and clipped where the area ends.
 
-use super::geometry::Capsule;
 use super::Content;
+use super::geometry::Capsule;
 use crate::desktop::Rect;
 use crate::i18n::I18nCatalog;
 use crate::overlay::caption::CaptionFrame;
@@ -35,13 +35,23 @@ pub struct Painter {
 }
 
 fn with_alpha(c: Color, a: f32) -> Color {
-    Color::rgba(c.r(), c.g(), c.b(), (c.a() as f32 * a.clamp(0., 1.)).round() as u8)
+    Color::rgba(
+        c.r(),
+        c.g(),
+        c.b(),
+        (c.a() as f32 * a.clamp(0., 1.)).round() as u8,
+    )
 }
 
 fn mix(a: Color, b: Color, t: f32) -> Color {
     let t = t.clamp(0., 1.);
     let c = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
-    Color::rgba(c(a.r(), b.r()), c(a.g(), b.g()), c(a.b(), b.b()), c(a.a(), b.a()))
+    Color::rgba(
+        c(a.r(), b.r()),
+        c(a.g(), b.g()),
+        c(a.b(), b.b()),
+        c(a.a(), b.a()),
+    )
 }
 
 /// The text widths of a content, in pixels: what the text area grows to.
@@ -53,7 +63,8 @@ pub(in crate::overlay) fn width(
     scale: f32,
 ) -> u32 {
     let fonts = &mut renderer.fonts;
-    let label = |fonts: &mut _, key| render::label_width(fonts, catalog.text(key), scale, Weight::SEMIBOLD);
+    let label =
+        |fonts: &mut _, key| render::label_width(fonts, catalog.text(key), scale, Weight::SEMIBOLD);
     let gap = (NOTICE_GAP * scale).round() as u32;
     match content {
         Content::None => 0,
@@ -77,11 +88,14 @@ pub(in crate::overlay) fn width(
 
 /// How far the caption's words reach from the row's start.
 fn words_extent(frame: &CaptionFrame) -> f32 {
-    let (lo, hi) = frame
-        .words
-        .iter()
-        .fold((f32::MAX, 0f32), |(lo, hi), w| (lo.min(w.x), hi.max(w.x + w.width)));
-    if lo == f32::MAX { 0. } else { (hi - lo.min(0.)).min(frame.area) }
+    let (lo, hi) = frame.words.iter().fold((f32::MAX, 0f32), |(lo, hi), w| {
+        (lo.min(w.x), hi.max(w.x + w.width))
+    });
+    if lo == f32::MAX {
+        0.
+    } else {
+        (hi - lo.min(0.)).min(frame.area)
+    }
 }
 
 /// A mask over the text area, the prototype's `.cap-clip`: a hard edge at
@@ -152,11 +166,17 @@ impl Painter {
         for i in 1..=steps {
             let t = i as f32 / steps as f32;
             let spread = SHADOW_BLUR * s * t / 2.;
-            if let Some(path) = squircle(grow(pill, spread, SHADOW_OFFSET * s * 0.85), radius + spread) {
+            if let Some(path) = squircle(
+                grow(pill, spread, SHADOW_OFFSET * s * 0.85),
+                radius + spread,
+            ) {
                 fill(
                     &mut layer,
                     &path,
-                    with_alpha(Color::rgba(0, 0, 0, 255), SHADOW_ALPHA / steps as f32 * 1.6 * (1. - t * 0.6)),
+                    with_alpha(
+                        Color::rgba(0, 0, 0, 255),
+                        SHADOW_ALPHA / steps as f32 * 1.6 * (1. - t * 0.6),
+                    ),
                 );
             }
         }
@@ -165,7 +185,13 @@ impl Painter {
                 blend_mode: BlendMode::Clear,
                 ..Default::default()
             };
-            layer.fill_path(&path, &clear, FillRule::Winding, Transform::identity(), None);
+            layer.fill_path(
+                &path,
+                &clear,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
             fill(&mut layer, &path, material_tint(f.material));
         }
         let tint = f.caption.map_or(0., |c| c.tint);
@@ -198,21 +224,32 @@ impl Painter {
         let mut ink = Pixmap::new(layer.width(), layer.height()).unwrap();
         let cache = self.cache.get_or_insert_with(SwashCache::new);
         let mut over = false;
-        let mut label = |renderer: &mut Renderer, ink: &mut Pixmap, key: &str, notice: Option<&str>, a: f32| {
-            let need = label(renderer, cache, ink, (text, f.text_max), s, key, notice, a);
-            over = need.min(f.text_max) > text.width + 1;
-        };
+        let mut label =
+            |renderer: &mut Renderer, ink: &mut Pixmap, key: &str, notice: Option<&str>, a: f32| {
+                let need = label(renderer, cache, ink, (text, f.text_max), s, key, notice, a);
+                over = need.min(f.text_max) > text.width + 1;
+            };
         match f.content {
             Content::None => {}
-            Content::Label(key, notice) => {
-                label(renderer, &mut ink, f.catalog.text(*key), notice.as_deref(), 1.)
-            }
+            Content::Label(key, notice) => label(
+                renderer,
+                &mut ink,
+                f.catalog.text(*key),
+                notice.as_deref(),
+                1.,
+            ),
             // A notice alone reads as primary text.
             Content::Notice(n) => label(renderer, &mut ink, "", Some(n), 1.),
             Content::Words(key) => {
                 let presence = f.caption.map_or(0., |c| c.presence);
                 if presence < 1. {
-                    label(renderer, &mut ink, f.catalog.text(*key), None, 1. - presence);
+                    label(
+                        renderer,
+                        &mut ink,
+                        f.catalog.text(*key),
+                        None,
+                        1. - presence,
+                    );
                 }
                 if let Some(frame) = f.caption {
                     let extent = words_extent(frame);
@@ -220,9 +257,17 @@ impl Painter {
                     let end = text.x + text.width as i32;
                     let mut row = f.layout.clone();
                     row.status = if frame.rtl {
-                        Rect { x: text.x, width: used.max(1), ..text }
+                        Rect {
+                            x: text.x,
+                            width: used.max(1),
+                            ..text
+                        }
                     } else {
-                        Rect { x: end - used as i32, width: used.max(1), ..text }
+                        Rect {
+                            x: end - used as i32,
+                            width: used.max(1),
+                            ..text
+                        }
                     };
                     renderer.caption(&mut ink, &row, frame);
                     over |= used > text.width + 1 || extent >= frame.area;
@@ -230,7 +275,14 @@ impl Painter {
             }
         }
         let mask = clip((layer.width(), layer.height()), text, s, over);
-        layer.draw_pixmap(0, 0, ink.as_ref(), &PixmapPaint::default(), Transform::identity(), mask.as_ref());
+        layer.draw_pixmap(
+            0,
+            0,
+            ink.as_ref(),
+            &PixmapPaint::default(),
+            Transform::identity(),
+            mask.as_ref(),
+        );
     }
 }
 
@@ -251,9 +303,19 @@ fn label(
 ) -> u32 {
     let fonts = &mut renderer.fonts;
     let size = LABEL_PT * s;
-    let lw = if key_text.is_empty() { 0 } else { render::label_width(fonts, key_text, s, Weight::SEMIBOLD) as i32 };
-    let gap = if lw > 0 && notice.is_some() { (NOTICE_GAP * s).round() as i32 } else { 0 };
-    let nw = notice.map_or(0, |n| render::label_width(fonts, n, s, Weight::NORMAL) as i32);
+    let lw = if key_text.is_empty() {
+        0
+    } else {
+        render::label_width(fonts, key_text, s, Weight::SEMIBOLD) as i32
+    };
+    let gap = if lw > 0 && notice.is_some() {
+        (NOTICE_GAP * s).round() as i32
+    } else {
+        0
+    };
+    let nw = notice.map_or(0, |n| {
+        render::label_width(fonts, n, s, Weight::NORMAL) as i32
+    });
     let need = lw + gap + nw;
     let room = need.min(max as i32);
     let x = text.x + text.width as i32 - room;
@@ -262,14 +324,38 @@ fn label(
     // Room for glyphs that overhang their advance.
     let slack = (3. * s).ceil() as i32;
     if a > 0.004 && lw > 0 {
-        let r = Rect { x, width: (lw + if nw > 0 { slack } else { 0 }) as u32, ..text };
-        draw_text((fonts, cache), ink, r, key_text, with_alpha(TEXT, a), (size, Weight::SEMIBOLD, Align::Left), false);
+        let r = Rect {
+            x,
+            width: (lw + if nw > 0 { slack } else { 0 }) as u32,
+            ..text
+        };
+        draw_text(
+            (fonts, cache),
+            ink,
+            r,
+            key_text,
+            with_alpha(TEXT, a),
+            (size, Weight::SEMIBOLD, Align::Left),
+            false,
+        );
     }
     if let Some(n) = notice.filter(|_| a > 0.004 && nw > 0) {
         let color = if lw > 0 { TEXT_2 } else { TEXT };
         let truncated = lw + gap + nw < need;
-        let r = Rect { x: x + lw + gap, width: (nw + if truncated { 0 } else { slack }) as u32, ..text };
-        draw_text((fonts, cache), ink, r, n, with_alpha(color, a), (size, Weight::NORMAL, Align::Left), false);
+        let r = Rect {
+            x: x + lw + gap,
+            width: (nw + if truncated { 0 } else { slack }) as u32,
+            ..text
+        };
+        draw_text(
+            (fonts, cache),
+            ink,
+            r,
+            n,
+            with_alpha(color, a),
+            (size, Weight::NORMAL, Align::Left),
+            false,
+        );
     }
     need as u32
 }
@@ -310,14 +396,25 @@ mod tests {
     #[test]
     fn caption_width_is_what_the_words_reach() {
         assert_eq!(words_extent(&frame(&[], 400., 1.)), 0.);
-        assert_eq!(words_extent(&frame(&[(0., 40.), (46., 60.)], 400., 1.)), 106.);
+        assert_eq!(
+            words_extent(&frame(&[(0., 40.), (46., 60.)], 400., 1.)),
+            106.
+        );
         // Overflowing words are right-aligned past the start: the whole area.
-        assert_eq!(words_extent(&frame(&[(-80., 200.), (126., 274.)], 400., 1.)), 400.);
+        assert_eq!(
+            words_extent(&frame(&[(-80., 200.), (126., 274.)], 400., 1.)),
+            400.
+        );
     }
 
     #[test]
     fn clip_cuts_at_the_start_fades_overflow_and_stops_after_the_end() {
-        let text = Rect { x: 100, y: 0, width: 200, height: 10 };
+        let text = Rect {
+            x: 100,
+            y: 0,
+            width: 200,
+            height: 10,
+        };
         let m = clip((400, 10), text, 1., false).unwrap();
         let row = &m.data()[..400];
         assert_eq!((row[98], row[99], row[100]), (0, 255, 255));

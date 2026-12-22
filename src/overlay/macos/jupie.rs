@@ -18,7 +18,7 @@
 use super::*;
 use crate::overlay::jupie::{CharacterFrame, page};
 use serde_json::{Value, json};
-use std::{collections::HashSet, sync::OnceLock, sync::atomic::AtomicU8, time::Duration};
+use std::{sync::OnceLock, sync::atomic::AtomicU8, time::Duration};
 
 unsafe extern "C" {
     fn dlopen(path: *const c_char, mode: i32) -> *mut c_void;
@@ -36,10 +36,6 @@ const FOLLOW_REACH: f64 = 160.;
 /// The prototype's menu motion: `opacity .18s, transform .18s`, 6 px.
 const MENU_SECONDS: f64 = 0.18;
 const MENU_TRAVEL: f64 = 6.;
-/// A card's text area per character, in square points, for how long Jupie
-/// speaks it: 13 pt text on 18 pt lines, about 7 pt a character.
-const CARD_CHAR_AREA: f64 = 126.;
-const CARD_PADDING: f64 = 14.;
 
 #[cfg(target_arch = "aarch64")]
 const BOOL_GETTER: &CStr = c"B@:";
@@ -67,7 +63,12 @@ fn subclass(parent: &CStr, name: &CStr, methods: Methods<'_>) -> Option<Id> {
             return None;
         }
         for &(selector, imp, types) in methods {
-            if class_addMethod(cls, sel_registerName(selector.as_ptr()), imp, types.as_ptr()) == NO
+            if class_addMethod(
+                cls,
+                sel_registerName(selector.as_ptr()),
+                imp,
+                types.as_ptr(),
+            ) == NO
             {
                 objc_disposeClassPair(cls);
                 return None;
@@ -99,9 +100,21 @@ fn view_class() -> Option<Id> {
         c"DeskDiveCharacterView",
         &[
             (c"hitTest:", no_hit as *const c_void, c"@@:{CGPoint=dd}"),
-            (c"acceptsFirstResponder", refuse as *const c_void, BOOL_GETTER),
-            (c"becomeFirstResponder", refuse as *const c_void, BOOL_GETTER),
-            (c"acceptsFirstMouse:", refuse_event as *const c_void, BOOL_OF_EVENT),
+            (
+                c"acceptsFirstResponder",
+                refuse as *const c_void,
+                BOOL_GETTER,
+            ),
+            (
+                c"becomeFirstResponder",
+                refuse as *const c_void,
+                BOOL_GETTER,
+            ),
+            (
+                c"acceptsFirstMouse:",
+                refuse_event as *const c_void,
+                BOOL_OF_EVENT,
+            ),
             (c"menuForEvent:", no_menu as *const c_void, c"@@:@"),
             (c"cursorUpdate:", ignore as *const c_void, c"v@:@"),
             (c"mouseMoved:", ignore as *const c_void, c"v@:@"),
@@ -126,8 +139,16 @@ fn delegate_class() -> Option<Id> {
         c"NSObject",
         c"DeskDiveCharacterDelegate",
         &[
-            (c"webView:didFinishNavigation:", finished as *const c_void, c"v@:@@"),
-            (c"webViewWebContentProcessDidTerminate:", terminated as *const c_void, c"v@:@"),
+            (
+                c"webView:didFinishNavigation:",
+                finished as *const c_void,
+                c"v@:@@",
+            ),
+            (
+                c"webViewWebContentProcessDidTerminate:",
+                terminated as *const c_void,
+                c"v@:@",
+            ),
             (c"deskdiveTick:", tick as *const c_void, c"v@:@"),
         ],
     )
@@ -139,7 +160,12 @@ pub(super) fn available() -> bool {
     *AVAILABLE.get_or_init(|| {
         if class(c"WKWebView").is_null() {
             // RTLD_LAZY: only when Jupie shows, so other styles never load WebKit.
-            unsafe { dlopen(c"/System/Library/Frameworks/WebKit.framework/WebKit".as_ptr(), 1) };
+            unsafe {
+                dlopen(
+                    c"/System/Library/Frameworks/WebKit.framework/WebKit".as_ptr(),
+                    1,
+                )
+            };
         }
         !class(c"WKWebView").is_null() && view_class().is_some() && delegate_class().is_some()
     })
@@ -180,24 +206,11 @@ fn mask_image(mask: &Pixmap, scale: f64) -> Result<Id, OverlayError> {
         }
         std::ptr::copy_nonoverlapping(mask.data().as_ptr(), dst, mask.data().len());
         msg!(rep, c"setSize:", (), CGSize => size);
-        let image = msg!(msg!(class(c"NSImage"), c"alloc", Id), c"initWithSize:", Id, CGSize => size);
+        let image =
+            msg!(msg!(class(c"NSImage"), c"alloc", Id), c"initWithSize:", Id, CGSize => size);
         let image = require(msg!(image, c"autorelease", Id), "NSImage")?;
         msg!(image, c"addRepresentation:", (), Id => rep);
         Ok(image)
-    }
-}
-
-/// About how many characters a card window shows, from its size.
-fn card_chars(window_number: u32) -> usize {
-    unsafe {
-        let window = msg!(NSApp, c"windowWithWindowNumber:", Id, isize => window_number as isize);
-        if window.is_null() {
-            return 0;
-        }
-        let frame: CGRect = screen_property(window, sel_registerName(c"frame".as_ptr()));
-        let w = (frame.size.width - 2. * CARD_PADDING).max(0.);
-        let h = (frame.size.height - 2. * CARD_PADDING).max(0.);
-        ((w * h / CARD_CHAR_AREA) as usize).clamp(20, 600)
     }
 }
 
@@ -225,7 +238,6 @@ pub(super) struct Host {
     look: Option<(f64, f64)>,
     look_at: Option<Instant>,
     /// Card windows on screen at the last look; None until Jupie shows.
-    cards: Option<HashSet<u32>>,
     panel: PanelMotion,
 }
 
@@ -243,7 +255,6 @@ impl Host {
             follow_timer: null_mut(),
             look: None,
             look_at: None,
-            cards: None,
             panel: PanelMotion {
                 up: false,
                 closing: None,
@@ -299,7 +310,6 @@ impl Host {
             }
         }
         self.timer(false);
-        self.cards = None;
     }
 
     /// Jupie left: give the Pill panel its own content view back.
@@ -347,11 +357,8 @@ impl Host {
                 Some((r, opacity)) => {
                     let key = (r.width, r.height, p.scale.to_bits());
                     if self.glass_key != Some(key)
-                        && let Some(mask) = crate::overlay::render::surface_mask(
-                            r.width,
-                            r.height,
-                            r.height / 2,
-                        )
+                        && let Some(mask) =
+                            crate::overlay::render::surface_mask(r.width, r.height, r.height / 2)
                     {
                         msg!(self.glass, c"setMaskImage:", (), Id => mask_image(&mask, p.scale)?);
                         self.glass_key = Some(key);
@@ -362,10 +369,6 @@ impl Host {
                 }
                 None => msg!(self.glass, c"setHidden:", (), ObjcBool => YES),
             }
-        }
-        if self.cards.is_none() {
-            // Cards already on screen when Jupie appears are not news.
-            self.cards = Some(super::super::cards::window_ids().into_iter().collect());
         }
         Ok(())
     }
@@ -400,7 +403,11 @@ impl Host {
             return Err(OverlayError::Unavailable("WKWebView".into()));
         };
         unsafe {
-            let config = msg!(msg!(class(c"WKWebViewConfiguration"), c"alloc", Id), c"init", Id);
+            let config = msg!(
+                msg!(class(c"WKWebViewConfiguration"), c"alloc", Id),
+                c"init",
+                Id
+            );
             let config = require(config, "WKWebViewConfiguration")?;
             // Nothing is kept: no cookies, storage or cache on disk.
             let store = msg!(class(c"WKWebsiteDataStore"), c"nonPersistentDataStore", Id);
@@ -415,7 +422,8 @@ impl Host {
             let web = require(web, "WKWebView")?;
             let responds = |selector: &CStr| {
                 msg!(web, c"respondsToSelector:", ObjcBool,
-                    Id => sel_registerName(selector.as_ptr())) != NO
+                    Id => sel_registerName(selector.as_ptr()))
+                    != NO
             };
             // Transparent: the page draws the character on nothing.
             if responds(c"_setDrawsBackground:") || responds(c"setDrawsBackground:") {
@@ -519,7 +527,10 @@ impl Host {
             }
         }
         self.follow(pill, visible);
-        self.panel.closing.is_some_and(|until| Instant::now() >= until) && self.end_close(panel)
+        self.panel
+            .closing
+            .is_some_and(|until| Instant::now() >= until)
+            && self.end_close(panel)
     }
 
     /// The eyes follow the pointer while idle, as the prototype's stage does.
@@ -583,21 +594,6 @@ impl Host {
         }
     }
 
-    /// Message cards that appeared since the last look: Jupie tells them.
-    pub(super) fn watch_cards(&mut self, events: &mut Vec<UiInput>) {
-        let Some(seen) = self.cards.as_mut() else {
-            return;
-        };
-        let now: HashSet<u32> = super::super::cards::window_ids().into_iter().collect();
-        for &id in now.difference(seen) {
-            let chars = card_chars(id);
-            if chars > 0 {
-                events.push(UiInput::CardShown(chars));
-            }
-        }
-        *seen = now;
-    }
-
     /// After the panel surface drew. `was_open` says whether it was placed
     /// before. True while a closing panel must stay ordered.
     pub(super) fn panel_moved(&mut self, panel: &mut Surface, was_open: bool) -> bool {
@@ -635,11 +631,16 @@ impl Host {
             unsafe {
                 let mut end = appkit_frame(window);
                 if !calm {
-                    end.origin.y += if self.panel.up { -MENU_TRAVEL } else { MENU_TRAVEL };
+                    end.origin.y += if self.panel.up {
+                        -MENU_TRAVEL
+                    } else {
+                        MENU_TRAVEL
+                    };
                 }
                 animate(window, 0., end);
             }
-            self.panel.closing = Some(Instant::now() + Duration::from_secs_f64(MENU_SECONDS + 0.02));
+            self.panel.closing =
+                Some(Instant::now() + Duration::from_secs_f64(MENU_SECONDS + 0.02));
             self.wake_after(MENU_SECONDS + 0.03);
             return true;
         }
@@ -677,7 +678,11 @@ impl Host {
             let timer = msg!(class(c"NSTimer"), c"scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:", Id,
                 f64 => seconds, Id => self.delegate,
                 Id => sel_registerName(c"deskdiveTick:".as_ptr()), Id => null_mut(), ObjcBool => NO);
-            self.panel.timer = if timer.is_null() { null_mut() } else { msg!(timer, c"retain", Id) };
+            self.panel.timer = if timer.is_null() {
+                null_mut()
+            } else {
+                msg!(timer, c"retain", Id)
+            };
         }
     }
 }

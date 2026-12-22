@@ -896,19 +896,6 @@ impl Windows {
     pub(super) fn character_scripts(&mut self, frame: crate::overlay::jupie::CharacterFrame) {
         self.character.receive(Some(frame));
     }
-
-    /// After the run loop ran the queued tasks: cards that appeared make
-    /// Jupie speak.
-    pub(super) fn after_tasks(&mut self) {
-        let before = self.events.len();
-        self.character.watch_cards(&mut self.events);
-        if self.events.len() != before {
-            if let Some(wake) = &self.wake {
-                wake();
-            }
-            self.signal.notify();
-        }
-    }
     fn publish(&self) {
         let ids = [
             self.canvas.id(),

@@ -100,8 +100,6 @@ pub(super) enum UiInput {
     Escape,
     FocusLost,
     Redraw,
-    /// A message card appeared, with about this many characters (Jupie).
-    CardShown(usize),
 }
 
 #[derive(Clone)]
@@ -497,16 +495,22 @@ impl Overlay for NativeOverlay {
     }
     fn set_voice_level(&self, level: f32) {
         let level = if level.is_finite() { level.clamp(0., 1.) } else { 0. };
-        let mut inputs = self.shared.character.lock().unwrap();
-        let quiet = level == 0. && inputs.level != 0.;
-        if !inputs.active || (!quiet && (inputs.level - level).abs() < 0.01) {
-            inputs.level = level;
-            return;
-        }
-        inputs.level = level;
-        inputs.changed = true;
-        drop(inputs);
-        self.wake();
+        let quiet = |i: &super::jupie::Inputs| level == 0. && i.level != 0.;
+        self.character(|i| {
+            let moved = quiet(i) || (i.level - level).abs() >= 0.01;
+            i.level = level;
+            moved
+        });
+    }
+    fn card_told(&self, chars: usize) {
+        self.character(|i| {
+            i.reply += chars;
+            i.reply_at = Some(Instant::now());
+            chars > 0
+        });
+    }
+    fn card_waiting(&self, waiting: bool) {
+        self.character(|i| std::mem::replace(&mut i.asking, waiting) != waiting);
     }
     fn start_visual_replay(&self, steps: HistorySteps) -> BoxFuture<'_, ResultOf<()>> {
         self.request(Command::Replay(steps))
@@ -1992,7 +1996,6 @@ impl<S: Surfaces> Hud<S> {
         for input in inputs {
             match input {
                 UiInput::Redraw => redraw = true,
-                UiInput::CardShown(chars) => self.card_shown(chars),
                 UiInput::Click(x, y, source, captured_at) => {
                     self.click(
                         &state,

@@ -14,7 +14,7 @@
 //! The first run writes each case's page and `orbs.json`; `orbs.mjs` renders
 //! their characters; the second run composites them. Without them a plain
 //! disc stands in for the character.
-use super::tests::{DOCK, Fake, WORK, hud, orb, show, tap};
+use super::tests::{DOCK, Fake, WORK, hud, orb, overlay, show, tap};
 use super::*;
 use crate::config::HudPosition;
 use crate::overlay::caption::{CaptionAddress, CaptionUpdate};
@@ -78,7 +78,12 @@ fn cases() -> Vec<Case> {
     vec![
         case("idle", PillState::Listening, nothing),
         case("hearing", PillState::Listening, |h| {
-            say(h, 1, "what is the weather like", CaptionAddress::Unaddressed)
+            say(
+                h,
+                1,
+                "what is the weather like",
+                CaptionAddress::Unaddressed,
+            )
         }),
         Case {
             after: vec![json!({ "cue": "ack" })],
@@ -94,9 +99,12 @@ fn cases() -> Vec<Case> {
             after: vec![json!({ "reply": 12 })],
             hold: 0.12,
             ..case("speaking", PillState::Listening, |h| {
-                h.windows.inputs.push(UiInput::CardShown(120));
+                overlay(h).card_told(120);
             })
         },
+        case("asking", PillState::Listening, |h| {
+            overlay(h).card_waiting(true);
+        }),
         case("paused-moved", PillState::Paused, |h| {
             cue(
                 h,
@@ -150,7 +158,12 @@ fn cases() -> Vec<Case> {
         Case {
             position: at(0.86, 0.6),
             ..case("caption-left", PillState::Listening, |h| {
-                say(h, 1, "Claude find the invoice from March", CaptionAddress::Addressed)
+                say(
+                    h,
+                    1,
+                    "Claude find the invoice from March",
+                    CaptionAddress::Addressed,
+                )
             })
         },
         Case {
@@ -294,7 +307,14 @@ fn glass(bg: &mut Pixmap, region: Rect, shape: Rect, radius: u32, opacity: f32) 
                 (a as f32 * opacity).round() as u8;
         }
     }
-    bg.draw_pixmap(0, 0, tinted.as_ref(), &PixmapPaint::default(), Transform::identity(), Some(&full));
+    bg.draw_pixmap(
+        0,
+        0,
+        tinted.as_ref(),
+        &PixmapPaint::default(),
+        Transform::identity(),
+        Some(&full),
+    );
 }
 
 fn load(path: &Path) -> Option<Pixmap> {
@@ -309,11 +329,18 @@ fn load(path: &Path) -> Option<Pixmap> {
 
 fn stand_in(size: u32) -> Pixmap {
     let mut p = Pixmap::new(size, size).unwrap();
-    let path = tiny_skia::PathBuilder::from_circle(size as f32 / 2., size as f32 / 2., size as f32 / 5.2)
-        .unwrap();
+    let path =
+        tiny_skia::PathBuilder::from_circle(size as f32 / 2., size as f32 / 2., size as f32 / 5.2)
+            .unwrap();
     let mut paint = tiny_skia::Paint::default();
     paint.set_color_rgba8(255, 214, 160, 255);
-    p.fill_path(&path, &paint, tiny_skia::FillRule::Winding, Transform::identity(), None);
+    p.fill_path(
+        &path,
+        &paint,
+        tiny_skia::FillRule::Winding,
+        Transform::identity(),
+        None,
+    );
     p
 }
 
@@ -369,13 +396,34 @@ fn compose_in(shot: &Shot, orb: &Pixmap, area: Rect) -> Pixmap {
         glass(&mut bg, region, r, r.height / 2, opacity);
     }
     let (px, py) = place(shot.bounds);
-    bg.draw_pixmap(px, py, shot.pill.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+    bg.draw_pixmap(
+        px,
+        py,
+        shot.pill.as_ref(),
+        &PixmapPaint::default(),
+        Transform::identity(),
+        None,
+    );
     let (ox, oy) = place(local(shot.frame.orb));
-    bg.draw_pixmap(ox, oy, orb.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+    bg.draw_pixmap(
+        ox,
+        oy,
+        orb.as_ref(),
+        &PixmapPaint::default(),
+        Transform::identity(),
+        None,
+    );
     if let Some((pixels, b, radius)) = &shot.panel {
         glass(&mut bg, region, *b, *radius, 1.);
         let (x, y) = place(*b);
-        bg.draw_pixmap(x, y, pixels.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        bg.draw_pixmap(
+            x,
+            y,
+            pixels.as_ref(),
+            &PixmapPaint::default(),
+            Transform::identity(),
+            None,
+        );
     }
     bg
 }
@@ -415,7 +463,14 @@ fn sheet(tiles: &[Pixmap]) -> Pixmap {
     for row in rows {
         for (i, t) in row.iter().enumerate() {
             let x = (gap + i as u32 * (cell_w + gap)) as i32;
-            out.draw_pixmap(x, y, t.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+            out.draw_pixmap(
+                x,
+                y,
+                t.as_ref(),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                None,
+            );
         }
         y += (row.iter().map(Pixmap::height).max().unwrap_or(0) + gap) as i32;
     }
@@ -425,7 +480,9 @@ fn sheet(tiles: &[Pixmap]) -> Pixmap {
 #[tokio::test(start_paused = true)]
 #[ignore = "writes PNG files for visual review"]
 async fn render_jupie_gallery() {
-    let dir = PathBuf::from(std::env::var("DESKDIVE_JUPIE_GALLERY").expect("DESKDIVE_JUPIE_GALLERY=<dir>"));
+    let dir = PathBuf::from(
+        std::env::var("DESKDIVE_JUPIE_GALLERY").expect("DESKDIVE_JUPIE_GALLERY=<dir>"),
+    );
     std::fs::create_dir_all(dir.join("orbs")).unwrap();
     let mut manifest = vec![];
     let mut tiles = vec![];
@@ -433,7 +490,11 @@ async fn render_jupie_gallery() {
         let shot = run(&c).await;
         let size = shot.frame.orb.width;
         let html = format!("orbs/{}.html", c.name);
-        std::fs::write(dir.join(&html), page::html(&page::nonce(), &shot.frame.snapshot)).unwrap();
+        std::fs::write(
+            dir.join(&html),
+            page::html(&page::nonce(), &shot.frame.snapshot),
+        )
+        .unwrap();
         manifest.push(json!({
             "name": c.name, "html": html, "box": size / 2, "dpr": 2,
             "settle": 1.5, "after": c.after, "hold": c.hold,
@@ -445,7 +506,11 @@ async fn render_jupie_gallery() {
         save(&tile, &dir.join(format!("native-{}.png", c.name)));
         tiles.push(tile);
     }
-    std::fs::write(dir.join("orbs.json"), serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
+    std::fs::write(
+        dir.join("orbs.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
     save(&sheet(&tiles), &dir.join("sheet-native.png"));
 }
 
@@ -485,7 +550,7 @@ async fn command_clip() -> Vec<ClipFrame> {
         }
         if i == 210 {
             show(&mut h, PillState::Listening);
-            h.windows.inputs.push(UiInput::CardShown(90));
+            overlay(&h).card_told(90);
         }
         // The worker runs at its own pace in between.
         for _ in 0..2 {
@@ -523,12 +588,17 @@ async fn command_clip() -> Vec<ClipFrame> {
 #[tokio::test(start_paused = true)]
 #[ignore = "writes PNG frames for a clip"]
 async fn record_jupie_clip() {
-    let dir = PathBuf::from(std::env::var("DESKDIVE_JUPIE_CLIP").expect("DESKDIVE_JUPIE_CLIP=<dir>"));
+    let dir =
+        PathBuf::from(std::env::var("DESKDIVE_JUPIE_CLIP").expect("DESKDIVE_JUPIE_CLIP=<dir>"));
     std::fs::create_dir_all(dir.join("frames")).unwrap();
     std::fs::create_dir_all(dir.join("orbs")).unwrap();
     let frames = command_clip().await;
     let first = &frames[0].shot.frame;
-    std::fs::write(dir.join("page.html"), page::html(&page::nonce(), &first.snapshot)).unwrap();
+    std::fs::write(
+        dir.join("page.html"),
+        page::html(&page::nonce(), &first.snapshot),
+    )
+    .unwrap();
     let timeline: Vec<Value> = frames.iter().map(|f| json!(f.scripts)).collect();
     std::fs::write(
         dir.join("timeline.json"),

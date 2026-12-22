@@ -122,11 +122,7 @@ mod tests {
             visible: true,
             ..Default::default()
         };
-        let step = character.update(
-            tokio::time::Instant::now(),
-            &view,
-            &mut Default::default(),
-        );
+        let step = character.update(tokio::time::Instant::now(), &view, &mut Default::default());
         std::fs::write(&path, html(&nonce(), &step.snapshot)).unwrap();
     }
 
@@ -137,11 +133,16 @@ mod tests {
         assert_ne!(n, nonce());
         let page = html(&n, &json!({ "mood": mood() }));
         assert!(page.starts_with("<!DOCTYPE html>"));
-        assert!(page.contains(CHARACTER), "character.js must be inlined byte for byte");
+        assert!(
+            page.contains(CHARACTER),
+            "character.js must be inlined byte for byte"
+        );
         assert!(page.contains(BRIDGE));
         assert!(!page.contains("{{"));
         // Character before bridge: the bridge drives the class.
-        assert!(page.find("class Jupie").unwrap() < page.find("jupieBridge = Object.freeze").unwrap());
+        assert!(
+            page.find("class Jupie").unwrap() < page.find("jupieBridge = Object.freeze").unwrap()
+        );
         let csp = page
             .lines()
             .find(|l| l.contains("Content-Security-Policy"))
@@ -180,7 +181,10 @@ mod tests {
         };
         assert_eq!(b.changes(Some(&a)).unwrap(), json!({ "lock": [0.5, 1.0] }));
         let c = Snapshot {
-            mood: Mood { s: "thinking", ..mood() },
+            mood: Mood {
+                s: "thinking",
+                ..mood()
+            },
             ..a.clone()
         };
         assert_eq!(c.changes(Some(&a)).unwrap()["mood"]["s"], "thinking");

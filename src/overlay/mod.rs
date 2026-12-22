@@ -668,6 +668,11 @@ pub trait Overlay: Send + Sync {
     /// The microphone level, 0 to 1, about 15 times a second while the
     /// microphone is open. Moves Jupie's aura and mouth; other faces ignore it.
     fn set_voice_level(&self, _level: f32) {}
+    /// Claude showed a card with this much text (see [`jupie::told`]).
+    /// Jupie speaks for as long as it takes to read; other faces ignore it.
+    fn card_told(&self, _chars: usize) {}
+    /// A card's question waits for the user's answer, or no longer does.
+    fn card_waiting(&self, _waiting: bool) {}
     fn start_visual_replay(
         &self,
         _steps: crate::telemetry::history::HistorySteps,
