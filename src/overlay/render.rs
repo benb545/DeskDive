@@ -1037,6 +1037,7 @@ impl Renderer {
                         Some(HudPhase::Scrolling) => PhaseScrolling,
                         Some(HudPhase::Typing) => PhaseTyping,
                         Some(HudPhase::Checking) => PhaseChecking,
+                        Some(HudPhase::Compacting) => PhaseCompacting,
                         None => StatusRunning,
                     }
                 }
@@ -1052,7 +1053,8 @@ impl Renderer {
                 }
                 PillState::Editing | PillState::Reviewing(_) => StatusEditing,
             };
-            if *state == PillState::Listening && !layout.muted && !command.is_empty() {
+            // Speech while listening, or a notice in any other state.
+            if *state != PillState::Editing && !command.is_empty() {
                 self.text(
                     &mut p,
                     layout.status,

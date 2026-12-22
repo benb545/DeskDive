@@ -1042,7 +1042,7 @@ impl<S: Surfaces> Hud<S> {
                     }
                     true
                 }
-                HudCueKind::Phase(_) | HudCueKind::ActionFinished => true,
+                HudCueKind::Phase(_) | HudCueKind::ActionFinished | HudCueKind::Notice(_) => true,
                 _ => false,
             };
             self.animation.accept(
@@ -1224,8 +1224,18 @@ impl<S: Surfaces> Hud<S> {
         }
         if repaint && !compact {
             layout.muted = self.chrome.model.settings.muted;
-            if *state == PillState::Listening && layout.card.is_none() {
-                let fraction = if self.animation.partial.is_empty() {
+            // A notice widens the pill like speech does. Without one the width
+            // stays the state's own.
+            let wide = matches!(
+                state,
+                PillState::Ready | PillState::Listening | PillState::Running | PillState::Paused
+            );
+            let notice = wide.then(|| self.animation.notice()).flatten();
+            let speech = *state == PillState::Listening
+                && !layout.muted
+                && !self.animation.partial.is_empty();
+            if wide && layout.card.is_none() {
+                let fraction = if !speech && notice.is_none() {
                     0.
                 } else if let Some(start) = self.expanding_since {
                     let t = now.saturating_duration_since(start).as_secs_f32()
@@ -1246,8 +1256,8 @@ impl<S: Surfaces> Hud<S> {
             )?;
             let text = match state {
                 PillState::Editing => self.command.as_str(),
-                PillState::Listening => &self.animation.partial,
-                _ => "",
+                _ if speech => &self.animation.partial,
+                _ => notice.unwrap_or_default(),
             };
             self.pill = Some(
                 self.renderer

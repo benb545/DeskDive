@@ -350,6 +350,15 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Verificando",
             "Проверяю",
         ],
+        PhaseCompacting => [
+            "Compacting",
+            "压缩对话中",
+            "会話を圧縮中",
+            "대화 압축 중",
+            "Compactando",
+            "Compactando",
+            "Сжимаю диалог",
+        ],
         TuiMemoryAdd => [
             "Add memory",
             "新增记忆",
@@ -3718,6 +3727,15 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Verificando",
             "Verificando",
             "Proveryayu",
+        ],
+        PhaseCompacting => [
+            "Compacting",
+            "Yasuo duihua zhong",
+            "Kaiwa asshuku-chuu",
+            "Daehwa apchuk jung",
+            "Compactando",
+            "Compactando",
+            "Szhimayu dialog",
         ],
         TuiMemoryAdd => [
             "Add memory",

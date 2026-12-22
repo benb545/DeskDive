@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 pub(super) const FRAME: Duration = Duration::from_millis(40);
 type Point = (i32, i32);
 const ACTION_TTL: Duration = Duration::from_secs(2);
+const NOTICE_TTL: Duration = Duration::from_secs(6);
 const TRAIL_LIFE: Duration = Duration::from_millis(700);
 const TRAIL_CAPACITY: usize = 64;
 
@@ -206,6 +207,7 @@ pub(in crate::overlay) struct Cues {
 #[derive(Default)]
 pub(in crate::overlay) struct Animation {
     pub partial: String,
+    notice: Option<(String, Instant)>,
     phase: Option<(HudPhase, Instant)>,
     target: Option<(HudTarget, Instant)>,
     finished: Option<Instant>,
@@ -216,6 +218,12 @@ pub(in crate::overlay) struct Animation {
 
 impl Animation {
     pub(super) fn accept(&mut self, state: &PillState, cue: HudCue, partial_canvas: bool) {
+        if let HudCueKind::Notice(text) = cue.kind {
+            // Shown in any state. It also reports the end of compacting.
+            self.notice = Some((text, cue.at));
+            self.phase.take_if(|(p, _)| *p == HudPhase::Compacting);
+            return;
+        }
         if *state == PillState::Listening {
             if let HudCueKind::Partial(text) = cue.kind {
                 self.partial = text;
@@ -226,7 +234,7 @@ impl Animation {
             return;
         }
         match cue.kind {
-            HudCueKind::Partial(_) | HudCueKind::Pointer { .. } => {}
+            HudCueKind::Partial(_) | HudCueKind::Pointer { .. } | HudCueKind::Notice(_) => {}
             HudCueKind::Phase(p) => {
                 self.phase = Some((p, cue.at));
                 if p != HudPhase::Dragging {
@@ -263,6 +271,7 @@ impl Animation {
         *self = Self {
             click: self.click,
             shortcut: self.shortcut.take(),
+            notice: self.notice.take(),
             ..Self::default()
         };
     }
@@ -271,10 +280,22 @@ impl Animation {
         self.phase.map(|(phase, _)| phase)
     }
 
+    pub(super) fn notice(&self) -> Option<&str> {
+        self.notice.as_ref().map(|(text, _)| text.as_str())
+    }
+
     pub(super) fn expire_phase(&mut self, now: Instant) -> bool {
+        let notice = self
+            .notice
+            .take_if(|(_, at)| now.saturating_duration_since(*at) >= NOTICE_TTL)
+            .is_some();
+        // Compacting lasts until the owner reports its end with a notice.
         self.phase
-            .take_if(|(_, at)| now.saturating_duration_since(*at) >= ACTION_TTL)
+            .take_if(|(p, at)| {
+                *p != HudPhase::Compacting && now.saturating_duration_since(*at) >= ACTION_TTL
+            })
             .is_some()
+            || notice
     }
 
     pub(super) fn active(&self) -> bool {
@@ -282,7 +303,7 @@ impl Animation {
             || self.click.is_some()
             || self.shortcut.is_some()
             || self.drag.is_some()
-            || self.phase.is_some()
+            || self.phase.is_some_and(|(p, _)| p != HudPhase::Compacting)
     }
 
     pub(super) fn cues(&mut self, now: Instant, animate: bool) -> Cues {
@@ -542,7 +563,10 @@ impl Animation {
             }
         };
         [
-            self.phase.map(|(_, at)| at + ACTION_TTL),
+            self.phase
+                .filter(|(p, _)| *p != HudPhase::Compacting)
+                .map(|(_, at)| at + ACTION_TTL),
+            self.notice.as_ref().map(|(_, at)| *at + NOTICE_TTL),
             self.drag.map(|(_, _, at)| at + ACTION_TTL),
             self.click.map(|_| frame),
             self.shortcut

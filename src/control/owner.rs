@@ -17,6 +17,7 @@ use SessionState::*;
 
 pub(super) mod admission;
 pub(super) mod authority;
+mod compaction;
 mod dialogue;
 use dialogue::{Destination, Dialogue, Microphone, ToolCall, TurnWork, next_work};
 mod feedback;
@@ -149,6 +150,7 @@ pub(super) struct Owner {
     dry_run_steps: Vec<Step>,
     last_usage: crate::models::brain::Usage,
     active_step: Option<Step>,
+    compaction: Option<compaction::Compacting>,
 }
 
 impl Owner {
@@ -259,6 +261,7 @@ impl Owner {
             dry_run_steps: Vec::new(),
             last_usage: crate::models::brain::Usage::default(),
             active_step: None,
+            compaction: None,
         }
     }
 
@@ -482,6 +485,11 @@ impl Owner {
                     }
                     None => break,
                 },
+                compacted = async { self.compaction.as_mut().unwrap().task.as_mut().unwrap().await },
+                    if self.compaction.as_ref().is_some_and(|c| c.task.is_some()) =>
+                {
+                    self.compaction_done(compacted).await;
+                }
                 reloaded = async { (&mut self.memory_reload_task.as_mut().unwrap().1).await }, if self.memory_reload_task.is_some() => {
                     let (reply, _) = self.memory_reload_task.take().unwrap();
                     let result = if self.status.state == Reviewing {
@@ -568,6 +576,9 @@ impl Owner {
             Control::Command(origin, text, reply) => self.command(origin, text, Some(reply)).await,
             Control::ResetSession(reason, reply) => {
                 let _ = reply.send(self.reset_session(reason).await);
+            }
+            Control::CompactConversation(reply) => {
+                let _ = reply.send(self.compact_conversation().await);
             }
             Control::Pause(reply) => {
                 let result = if self.status.state == Terminated {
@@ -839,6 +850,11 @@ impl Owner {
             ResetSession => {
                 let _ = self.reset_session(SessionResetReason::UserRequested).await;
             }
+            CompactConversation => {
+                if let Err(error) = self.compact_conversation().await {
+                    self.report_error(error);
+                }
+            }
             ShowAgentPermission | ReplayHistory { .. } | OpenConsole => return,
         }
         self.refresh_local_panel();
@@ -858,6 +874,8 @@ impl Owner {
 
     fn scene(&self) -> Scene {
         let pill = match self.status.state {
+            // A requested compaction runs between commands and shows as work.
+            Ready | Listening | Paused if self.compacting() => PillState::Running,
             Ready => PillState::Ready,
             Listening => PillState::Listening,
             Running => PillState::Running,

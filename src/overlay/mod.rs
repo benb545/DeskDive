@@ -235,6 +235,7 @@ pub enum HudPhase {
     Scrolling,
     Typing,
     Checking,
+    Compacting,
 }
 
 #[derive(Clone, Debug)]
@@ -255,6 +256,8 @@ pub enum HudCueKind {
     Click { at: (i32, i32) },
     Shortcut(String),
     ActionFinished,
+    /// A line of text the pill shows for a few seconds.
+    Notice(String),
 }
 
 // The renderer owns trust and labels. OS surfaces only receive committed pixels.

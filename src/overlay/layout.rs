@@ -376,6 +376,7 @@ impl PillLayout {
                 PhaseScrolling,
                 PhaseTyping,
                 PhaseChecking,
+                PhaseCompacting,
             ];
             if stopped {
                 labels.fill(StatusStopped);

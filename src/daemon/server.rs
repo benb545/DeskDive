@@ -731,6 +731,12 @@ impl DaemonServer {
             Resume => return self.request(IpcRequest::Resume).await,
             Stop => return self.request(IpcRequest::Stop).await,
             ResetSession => return self.request(IpcRequest::ResetSession).await,
+            CompactConversation => {
+                return match self.control().compact_conversation().await {
+                    Ok(()) => IpcResponse::Accepted,
+                    Err(error) => Failure::from(error).into(),
+                };
+            }
             ReplayHistory {
                 session_id,
                 timestamp_ms,
