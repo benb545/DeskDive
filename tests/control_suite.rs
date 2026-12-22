@@ -511,6 +511,32 @@ async fn double_escape_ignores_synthetic_keys_and_escapes_outside_the_window() {
 }
 
 #[tokio::test]
+async fn stopped_pill_start_control_brings_the_session_back() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    io.hud.push(OverlayEvent::StopClicked);
+    until_state(&control, SessionState::Terminated).await;
+    assert_eq!(
+        io.scenes.lock().unwrap().last().unwrap().pill,
+        PillState::Terminated
+    );
+    // The stopped Pill's Start and the panel's Start share ResumeClicked.
+    io.hud.push(OverlayEvent::ResumeClicked);
+    until_state(&control, SessionState::Ready).await;
+    assert_ne!(
+        io.scenes.lock().unwrap().last().unwrap().pill,
+        PillState::Terminated
+    );
+    submit(&control, Update::Ready(Action::Text("after start".into())))
+        .await
+        .unwrap();
+    assert_eq!(io.applied.lock().unwrap().len(), 1);
+    // Stop still works after a restart.
+    io.hud.push(OverlayEvent::StopClicked);
+    until_state(&control, SessionState::Terminated).await;
+}
+
+#[tokio::test]
 async fn cancelling_pill_edit_pauses_and_discards_late_submission() {
     let io = Arc::new(Harness::default());
     let control = io.start().await;

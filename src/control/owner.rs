@@ -645,7 +645,8 @@ impl Owner {
                     self.monitor = MonitorState::AwaitingPhysicalInput;
                     return;
                 }
-                if matches!(self.status.state, Paused | Editing) {
+                // The stopped Pill's Start control shares this event.
+                if matches!(self.status.state, Paused | Editing | Terminated) {
                     let _ = self.resume().await;
                 }
             }
