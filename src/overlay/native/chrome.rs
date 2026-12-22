@@ -1,5 +1,4 @@
 use super::*;
-use crate::i18n::MsgKey;
 use companion::{CompanionSurface, Helmet, Motion, SkinCatalog, SkinLoadOutcome, SkinWorker};
 
 #[derive(Default)]
@@ -51,7 +50,6 @@ impl Chrome {
             self.loader = SkinWorker::new(path).ok();
         }
         self.skin = None;
-        self.panel.skin_notice = self.loader.is_none().then_some(MsgKey::SkinDiscoveryFailed);
         if let Some(worker) = &mut self.loader {
             worker.request(id);
         }
@@ -62,13 +60,12 @@ impl Chrome {
         let Some(update) = self.loader.as_mut().and_then(SkinWorker::try_recv) else {
             return false;
         };
-        self.panel.skin_notice = if update.discovery_failed {
-            Some(MsgKey::SkinDiscoveryFailed)
-        } else if update.outcome == SkinLoadOutcome::Fallback {
-            Some(MsgKey::SkinUnavailable)
-        } else {
-            None
-        };
+        if update.discovery_failed || update.outcome == SkinLoadOutcome::Fallback {
+            tracing::debug!(
+                discovery_failed = update.discovery_failed,
+                "companion skin fell back to the built-in helmet"
+            );
+        }
         self.skin = Some(update.catalog);
         self.available = update.available;
         self.invalidate();
@@ -106,15 +103,8 @@ impl Chrome {
 
     pub fn panel_click(&mut self, x: i32, y: i32) -> Option<PanelAction> {
         let (changed, action) = self.panel.click(self.view.as_ref()?, x, y);
-        if matches!(
-            action,
-            Some(
-                PanelAction::SetMode(_)
-                    | PanelAction::SetPacing(_)
-                    | PanelAction::SetLocale(_)
-                    | PanelAction::SelectSkin(_)
-            ) | None
-        ) {
+        // Tiles toggle session state in place; rows act and dismiss.
+        if action.as_ref().is_none_or(panel::keeps_open) {
             if changed {
                 self.invalidate();
             }
@@ -168,10 +158,15 @@ impl Chrome {
     }
 
     pub fn allows_panel(state: &PillState, presentation: &HudPresentation) -> bool {
-        !matches!(
-            state,
-            PillState::Reviewing(_) | PillState::Editing | PillState::Terminated
-        ) && !matches!(presentation, HudPresentation::Trusted(_))
+        !matches!(state, PillState::Reviewing(_) | PillState::Editing)
+            && !matches!(presentation, HudPresentation::Trusted(_))
+    }
+
+    pub fn set_material(&mut self, material: bool) {
+        if self.panel.material != material {
+            self.panel.material = material;
+            self.invalidate();
+        }
     }
 
     pub fn resolved_style(&self, style: HudStyle) -> HudStyle {
@@ -190,7 +185,9 @@ impl Chrome {
         live: bool,
         options: &HudOptions,
     ) -> bool {
+        // A stopped session shows the standalone Pill and its Start control.
         live && self.resolved_style(options.style) != HudStyle::Pill
+            && *state != PillState::Terminated
             && Self::allows_panel(state, presentation)
     }
 

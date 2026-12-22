@@ -1,26 +1,19 @@
-//! Shape at device scale, lay out the rows, then crop pixels and hits to one viewport.
-use cosmic_text::{
-    Attrs, Buffer, Color, Ellipsize, EllipsizeHeightLimit, FontSystem, Metrics, Shaping,
-    SwashCache, Weight, Wrap,
-};
-use tiny_skia::{PathBuilder, Pixmap, PixmapPaint, Transform};
+//! The Quick Panel: status and model route, three session tiles, then rows.
+use cosmic_text::{Align, Color, FontSystem, SwashCache, Weight};
+use tiny_skia::{PathBuilder, Pixmap};
 
 use super::*;
 use crate::{
     daemon::{WatchState, WatchStatus},
-    i18n::measure::measure_width,
     overlay::{
         OverlayError,
-        render::{draw_buffer, face, fill, rounded, stroke},
+        render::{
+            ButtonState, SYSTEM_GRAY, SYSTEM_GREEN, SYSTEM_ORANGE, SYSTEM_YELLOW, TEXT, TEXT_2,
+            Tone, button_shape, draw_text, fill, glyph, squircle, stroke, surface, text_width,
+        },
     },
     recording::{RecordingErrorCode, RecordingState, RecordingStatus},
 };
-
-const INK: Color = Color::rgb(244, 241, 234);
-const SECONDARY: Color = Color::rgb(194, 191, 184);
-const VERMILION: Color = Color::rgb(217, 78, 40);
-const ACTION_INK: Color = Color::rgb(255, 182, 156);
-const PAUSE: Color = Color::rgb(255, 211, 148);
 
 impl WatchStatus {
     pub(crate) fn ui_state(&self) -> Option<MsgKey> {
@@ -35,7 +28,7 @@ impl WatchStatus {
     }
 }
 
-// The popover and console share status semantics, including the ASCII catalog.
+// The console shares status semantics, including the ASCII catalog.
 impl RecordingStatus {
     pub(crate) fn ui_status(&self, text: impl Fn(MsgKey) -> &'static str) -> String {
         if self.is_active() {
@@ -95,488 +88,114 @@ pub fn render(
     )
 }
 
-#[derive(Clone, Copy)]
-enum Type {
-    Body,
-    Value,
-    Hint,
-    Route,
-}
-
-struct Label {
-    buffer: Buffer,
-    width: f32,
-    height: f32,
-}
-
-impl Label {
-    fn shape(fonts: &mut FontSystem, text: &str, kind: Type, max: f32, s: f32) -> Self {
-        let (size, line, weight) = match kind {
-            Type::Body => (14., 20., Weight::NORMAL),
-            Type::Value => (14., 20., Weight::SEMIBOLD),
-            Type::Hint | Type::Route => (13., 18., Weight::MEDIUM),
-        };
-        let mut buffer = Buffer::new_empty(Metrics::new(size * s, line * s));
-        buffer.set_size(Some((max * s).floor().max(1.)), None);
-        buffer.set_wrap(Wrap::WordOrGlyph);
-        if matches!(kind, Type::Route) {
-            buffer.set_ellipsize(Ellipsize::Middle(EllipsizeHeightLimit::Lines(1)));
-        }
-        buffer.set_text(text, &Attrs::new().weight(weight), Shaping::Advanced, None);
-        buffer.shape_until_scroll(fonts, false);
-        let (width, height) = buffer.layout_runs().fold((0_f32, 0_f32), |(w, _), r| {
-            (w.max(r.line_w), r.line_top + r.line_height)
-        });
-        Self {
-            buffer,
-            width: width.ceil() / s,
-            height: height.ceil() / s,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Symbol {
-    Status(SessionState),
-    Pending,
     Pause,
     Resume,
     Mic(bool),
     Stop,
-    Check,
-    Forward,
-    Back,
+    Start,
+    NewConversation,
+    #[allow(dead_code)] // Reserved for the Compact conversation row.
+    Compact,
+    Quit,
 }
 
-enum Content {
-    Target(PanelTarget, bool),
-    Text(Box<Buffer>, Color),
-    Icon(Symbol),
-    Divider,
+/// A tile toggles session state and leaves the panel open.
+struct Tile {
+    label: MsgKey,
+    symbol: Symbol,
+    action: Option<PanelAction>,
+    tone: TileTone,
 }
 
-struct Item {
-    // Logical edges are rounded once, using the same transform for paint and input.
-    rect: [f32; 4],
-    content: Content,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TileTone {
+    Plain,
+    Warning,
+    Destructive,
+    Primary,
 }
 
-struct Sheet<'a> {
-    fonts: &'a mut FontSystem,
-    locale: I18nCatalog,
-    s: f32,
-    width: f32,
-    right: f32,
-    y: f32,
-    items: Vec<Item>,
-}
-
-fn mode_label(mode: ExecutionMode) -> MsgKey {
-    match mode {
-        ExecutionMode::Guide => MsgKey::ModeGuide,
-        ExecutionMode::DryRun => MsgKey::ModeDryRun,
-        ExecutionMode::StepConfirm => MsgKey::ModeStepConfirm,
-        ExecutionMode::Standard => MsgKey::ModeStandard,
-        ExecutionMode::Yolo => MsgKey::ModeYolo,
-    }
-}
-
-fn pacing_label(pacing: ActionPacing) -> MsgKey {
-    match pacing {
-        ActionPacing::Calm => MsgKey::PacingCalm,
-        ActionPacing::Standard => MsgKey::PacingStandard,
-        ActionPacing::Fast => MsgKey::PacingFast,
-    }
-}
-
-fn strip(panel: &QuickPanel) -> [(MsgKey, Symbol, PanelAction); 3] {
+fn tiles(panel: &QuickPanel) -> [Tile; 3] {
+    let stopped = panel.state() == SessionState::Terminated;
+    let paused = panel.state() == SessionState::Paused;
     [
-        if panel.state() == SessionState::Paused {
-            (MsgKey::BtnResume, Symbol::Resume, PanelAction::Resume)
+        if paused {
+            Tile {
+                label: MsgKey::BtnResume,
+                symbol: Symbol::Resume,
+                action: Some(PanelAction::Resume),
+                tone: TileTone::Plain,
+            }
         } else {
-            (MsgKey::BtnPause, Symbol::Pause, PanelAction::Pause)
+            Tile {
+                label: MsgKey::BtnPause,
+                symbol: Symbol::Pause,
+                action: (!stopped).then_some(PanelAction::Pause),
+                tone: TileTone::Plain,
+            }
         },
-        (
-            if panel.settings.muted {
+        Tile {
+            label: if panel.settings.muted {
                 MsgKey::PanelMicOff
             } else {
                 MsgKey::PanelMicOn
             },
-            Symbol::Mic(panel.settings.muted),
-            PanelAction::ToggleMute,
-        ),
-        (MsgKey::BtnStop, Symbol::Stop, PanelAction::Stop),
+            symbol: Symbol::Mic(panel.settings.muted),
+            action: Some(PanelAction::ToggleMute),
+            tone: if panel.settings.muted {
+                TileTone::Warning
+            } else {
+                TileTone::Plain
+            },
+        },
+        if stopped {
+            Tile {
+                label: MsgKey::BtnStart,
+                symbol: Symbol::Start,
+                action: Some(PanelAction::Resume),
+                tone: TileTone::Primary,
+            }
+        } else {
+            Tile {
+                label: MsgKey::BtnStop,
+                symbol: Symbol::Stop,
+                action: Some(PanelAction::Stop),
+                tone: TileTone::Destructive,
+            }
+        },
     ]
 }
 
-impl Sheet<'_> {
-    fn label(&mut self, value: &str, kind: Type, width: f32) -> Label {
-        Label::shape(self.fonts, value, kind, width, self.s)
-    }
-
-    fn add(&mut self, rect: [f32; 4], content: Content) {
-        self.items.push(Item { rect, content });
-    }
-
-    fn text(&mut self, label: Label, left: f32, top: f32, ink: Color) {
-        self.add(
-            [left, top, label.width + 2., label.height],
-            Content::Text(Box::new(label.buffer), ink),
-        );
-    }
-
-    fn icon(&mut self, icon: Symbol, left: f32, center: f32) {
-        self.add([left, center - 8., 16., 16.], Content::Icon(icon));
-    }
-
-    fn header(&mut self, panel: &QuickPanel) {
-        let right = self.width - 16.;
-        let jobs = self.label(&panel.jobs(), Type::Hint, (right - 48.) * 0.5);
-        let x = right - jobs.width;
-        let gap = if panel.permission_pending { 24. } else { 12. };
-        let status = self.label(panel.status_label(), Type::Value, x - 38. - gap);
-        let height = status.height.max(jobs.height);
-        let center = 14. + height / 2.;
-        self.icon(Symbol::Status(panel.state()), 16., center);
-        self.text(status, 38., 14., INK);
-        if panel.permission_pending {
-            self.icon(Symbol::Pending, x - 18., center);
-        }
-        let top = center - jobs.height / 2.;
-        self.text(jobs, x, top, SECONDARY);
-        self.y = 18. + height;
-        let mut room = right - 38.;
-        if let Some(key) = panel.watch.ui_state() {
-            // Share the existing route baseline, keeping both runs single-line.
-            let state = self.locale.text(key);
-            let full = format!("{} · {state}", self.locale.text(MsgKey::WatchRow));
-            let max = room * 0.7;
-            let mut watch = self.label(&full, Type::Hint, room);
-            if watch.width > max || watch.height > 20. {
-                watch = self.label(state, Type::Route, max);
-            }
-            room -= watch.width + 12.;
-            self.text(watch, 38. + room + 12., self.y, SECONDARY);
-        }
-        let route = self.label(panel.route(), Type::Route, room);
-        let bottom = self.y + route.height;
-        self.text(route, 38., self.y, SECONDARY);
-        self.y = bottom + 8.;
-    }
-
-    fn immediate(&mut self, panel: &QuickPanel, labels: [Label; 3]) {
-        let room = self.width - 48.;
-        let required = labels.each_ref().map(|l| l.width + 32.);
-        let spare = room - required.iter().sum::<f32>();
-        let even = required.iter().all(|w| *w <= room / 3.);
-        let mut height = 40_f32;
-        let mut left = 16.;
-        for (mut label, (key, icon, action)) in labels.into_iter().zip(strip(panel)) {
-            let stop = action == PanelAction::Stop;
-            let width = if even {
-                room / 3.
-            } else if spare >= 0. {
-                label.width + 32. + spare / 3.
-            } else if stop {
-                left = 16.;
-                self.y += height + 4.;
-                height = 40.;
-                self.width - 32.
-            } else {
-                (self.width - 40.) / 2.
-            };
-            if label.width + 24. > width {
-                label = self.label(self.locale.text(key), Type::Value, width - 24.);
-            }
-            height = height.max(label.height + 12.);
-            self.add(
-                [left, self.y, width, height],
-                Content::Target(PanelTarget::Action(action), false),
-            );
-            let x = left + (width - label.width - 20.) / 2.;
-            self.icon(icon, x, self.y + height / 2.);
-            let top = self.y + (height - label.height) / 2.;
-            self.text(label, x + 20., top, if stop { ACTION_INK } else { INK });
-            left += width + 8.;
-        }
-        self.y += height;
-    }
-
-    fn divider(&mut self) {
-        // Reuse 12 LU of padding per group for the 36 LU recording row.
-        // Keep every hit at full height and the nominal sheet at 336 × 424.
-        self.add([24., self.y + 2., self.right - 32., 1.], Content::Divider);
-        self.y += 4.;
-    }
-
-    fn row(
-        &mut self,
-        title: &str,
-        value: Option<&str>,
-        target: Option<PanelTarget>,
-        selected: bool,
-        detail: Option<&str>,
-    ) {
-        let back = target == Some(PanelTarget::Back);
-        let disclosure = matches!(
-            target,
-            Some(
-                PanelTarget::Mode | PanelTarget::Pacing | PanelTarget::Language | PanelTarget::Skin
-            )
-        );
-        let x = if back { 44. } else { 24. };
-        let right = self.right - if selected || disclosure { 24. } else { 8. };
-        let room = right - x;
-        let title_label = self.label(title, Type::Body, room);
-        let value = value.map(|s| self.label(s, Type::Value, room));
-        let stack = value.as_ref().is_some_and(|v| {
-            title_label.height > 21.
-                || v.height > 21.
-                || measure_width(self.fonts, title, 14. * self.s).ceil() / self.s + 12. + v.width
-                    > room
-        });
-        let mut height = title_label.height;
-        if let Some(v) = &value {
-            height = if stack {
-                height + v.height
-            } else {
-                height.max(v.height)
-            };
-        }
-        let detail = detail.map(|s| self.label(s, Type::Hint, room));
-        let h = (height + detail.as_ref().map_or(0., |d| d.height + 2.) + 12.).max(36.);
-        let center = self.y + h / 2.;
-        let top = if detail.is_none() {
-            center - height / 2.
-        } else {
-            self.y + 6.
-        };
-        let ink = if target.is_some() { INK } else { SECONDARY };
-        if let Some(target) = target {
-            self.add(
-                [16., self.y, self.right - 16., h],
-                Content::Target(target, selected),
-            );
-        }
-        if selected || disclosure {
-            self.icon(
-                if selected {
-                    Symbol::Check
-                } else {
-                    Symbol::Forward
-                },
-                self.right - 20.,
-                center,
-            );
-        }
-        if back {
-            self.icon(Symbol::Back, 22., center);
-        }
-        if let Some(value) = value {
-            let left = right - value.width;
-            let y = if stack { top + title_label.height } else { top };
-            self.text(value, left, y, ink);
-        }
-        self.text(title_label, x, top, ink);
-        if let Some(detail) = detail {
-            self.text(detail, x, top + height + 2., SECONDARY);
-        }
-        self.y += h;
-    }
-
-    fn footer(&mut self) {
-        let quit = self.label(
-            self.locale.text(MsgKey::PanelQuit),
-            Type::Value,
-            self.right * 0.4,
-        );
-        let quit_left = self.right - quit.width - 16.;
-        let console = self.label(
-            self.locale.text(MsgKey::PanelOpenConsole),
-            Type::Value,
-            quit_left - 44.,
-        );
-        let h = (console.height.max(quit.height) + 12.).max(40.);
-        for (label, x, action) in [
-            (console, 16., PanelAction::OpenConsole),
-            (quit, quit_left, PanelAction::Quit),
-        ] {
-            self.add(
-                [x, self.y, label.width + 16., h],
-                Content::Target(PanelTarget::Action(action), false),
-            );
-            let top = self.y + (h - label.height) / 2.;
-            self.text(label, x + 8., top, INK);
-        }
-        self.y += h;
-    }
-
-    fn main(&mut self, model: &QuickPanel, style: HudStyle, last_visible: HudStyle) {
-        use PanelTarget::*;
-        let l = self.locale;
-        let settings = &model.settings;
-        if model.permission_pending {
-            self.row(
-                l.text(MsgKey::PanelOpenPerm),
-                None,
-                Some(Action(PanelAction::ShowAgentPermission)),
-                false,
-                None,
-            );
-        }
-        self.divider();
-        self.row(
-            l.text(MsgKey::PanelMode),
-            Some(l.text(mode_label(settings.mode))),
-            Some(Mode),
-            false,
-            None,
-        );
-        self.row(
-            l.text(MsgKey::PanelPacing),
-            Some(l.text(pacing_label(settings.pacing))),
-            Some(Pacing),
-            false,
-            None,
-        );
-        let replay = model.replay_action().map(Action);
-        let reason = if model.replay_busy() {
-            MsgKey::PanelReplayBusy
-        } else {
-            MsgKey::PanelNoTrace
-        };
-        let reason = replay.is_none().then(|| l.text(reason));
-        self.row(l.text(MsgKey::BtnReplay), reason, replay, false, None);
-        self.row(
-            l.text(MsgKey::RecRow),
-            Some(&model.recording.ui_status(|key| l.text(key))),
-            model.recording_action().map(|(_, action)| Action(action)),
-            false,
-            model.recording.ui_notice().map(|key| l.text(key)),
-        );
-        self.divider();
-        self.row(
-            l.text(MsgKey::PanelLanguage),
-            Some(l.locale.native_name()),
-            Some(Language),
-            false,
-            None,
-        );
-        let builtin = SkinId::default();
-        if style == HudStyle::Companion
-            && (settings.skin != builtin || model.available_skins.iter().any(|id| id != &builtin))
-        {
-            let name = if settings.skin == builtin {
-                l.text(MsgKey::PanelSkinDefault)
-            } else {
-                settings.skin.as_str()
-            };
-            self.row(
-                l.text(MsgKey::PanelSkin),
-                Some(name),
-                Some(Skin),
-                false,
-                None,
-            );
-        }
-        let (key, style) = if settings.hud_style == HudStyle::TrayOnly {
-            (MsgKey::PanelShowHud, last_visible)
-        } else {
-            (MsgKey::PanelTrayOnly, HudStyle::TrayOnly)
-        };
-        self.row(
-            l.text(key),
-            (style == HudStyle::TrayOnly).then(|| l.text(MsgKey::TuiOff)),
-            Some(Action(PanelAction::SetHudStyle(style))),
-            false,
-            None,
-        );
-        self.row(
-            l.text(MsgKey::PanelResetSession),
-            None,
-            Some(Action(PanelAction::ResetSession)),
-            false,
-            None,
-        );
-        self.divider();
-        self.footer();
-    }
-
-    fn choices(&mut self, model: &QuickPanel, picker: &PanelTarget, notice: Option<MsgKey>) {
-        use PanelAction::*;
-        use PanelTarget::*;
-        let l = self.locale;
-        let settings = &model.settings;
-        match picker {
-            Mode => {
-                for (mode, desc) in [
-                    (ExecutionMode::Guide, MsgKey::ModeGuideDesc),
-                    (ExecutionMode::DryRun, MsgKey::ModeDryRunDesc),
-                    (ExecutionMode::StepConfirm, MsgKey::ModeStepDesc),
-                    (ExecutionMode::Standard, MsgKey::ModeStdDesc),
-                    (ExecutionMode::Yolo, MsgKey::ModeYoloDesc),
-                ] {
-                    self.row(
-                        l.text(mode_label(mode)),
-                        None,
-                        Some(Action(SetMode(mode))),
-                        mode == settings.mode,
-                        Some(l.text(desc)),
-                    );
-                }
-            }
-            Pacing => {
-                for pacing in [
-                    ActionPacing::Calm,
-                    ActionPacing::Standard,
-                    ActionPacing::Fast,
-                ] {
-                    self.row(
-                        l.text(pacing_label(pacing)),
-                        None,
-                        Some(Action(SetPacing(pacing))),
-                        pacing == settings.pacing,
-                        None,
-                    );
-                }
-            }
-            Language => {
-                for locale in Locale::ALL {
-                    self.row(
-                        locale.native_name(),
-                        None,
-                        Some(Action(SetLocale(locale))),
-                        l.locale == locale,
-                        None,
-                    );
-                }
-            }
-            Skin => {
-                let builtin = SkinId::default();
-                if let Some(key) = notice {
-                    self.row(l.text(key), None, None, false, None);
-                }
-                self.row(
-                    l.text(MsgKey::PanelSkinDefault),
-                    None,
-                    Some(Action(SelectSkin(builtin.clone()))),
-                    settings.skin == builtin,
-                    None,
-                );
-                for skin in model.available_skins.iter().filter(|s| **s != builtin) {
-                    self.row(
-                        skin.as_str(),
-                        None,
-                        Some(Action(SelectSkin(skin.clone()))),
-                        skin == &settings.skin,
-                        None,
-                    );
-                }
-            }
-            _ => unreachable!(),
-        }
-    }
+/// Session rows under the tiles. Each row runs one action and closes the
+/// panel. Add a row here, such as Compact conversation; the sheet grows.
+fn rows(_panel: &QuickPanel) -> Vec<(MsgKey, Symbol, PanelAction)> {
+    vec![(
+        MsgKey::PanelNewConversation,
+        Symbol::NewConversation,
+        PanelAction::ResetSession,
+    )]
 }
+
+/// Actions that keep the panel open, so the tile shows its new state.
+pub(in crate::overlay) fn keeps_open(action: &PanelAction) -> bool {
+    matches!(
+        action,
+        PanelAction::Pause | PanelAction::Resume | PanelAction::Stop | PanelAction::ToggleMute
+    )
+}
+
+// Layout units.
+const PAD: f32 = 14.;
+const HEADER: f32 = 32.;
+const TILE_H: f32 = 64.;
+const TILE_GAP: f32 = 8.;
+const ROW_H: f32 = 34.;
+const ROW_INSET: f32 = 6.;
+const GROUP_GAP: f32 = 10.;
+const MIN_WIDTH: f32 = 272.;
+const MAX_WIDTH: f32 = 340.;
 
 fn position(style: HudStyle, anchor: Rect, host: Rect, width: u32, height: u32, s: f32) -> Rect {
     let gap = (8. * s).round() as i32;
@@ -585,7 +204,7 @@ fn position(style: HudStyle, anchor: Rect, host: Rect, width: u32, height: u32, 
     let center = anchor.x + (anchor.width / 2) as i32;
     let mut x = center - (width / 2) as i32;
     let mut y;
-    let mut height = height.min(host.height);
+    let height = height.min(host.height);
     let left_side = anchor.x - gap - width as i32;
     let right_side = anchor.x + anchor.width as i32 + gap;
     if style == HudStyle::TrayOnly {
@@ -605,12 +224,7 @@ fn position(style: HudStyle, anchor: Rect, host: Rect, width: u32, height: u32, 
         let under = anchor.y + anchor.height as i32 + gap;
         let above = anchor.y - gap - host.y;
         let below = bottom - under;
-        let up = below < height as i32 && above > below;
-        let space = above.max(below);
-        if space as f32 >= 160. * s {
-            height = height.min(space as u32);
-        }
-        y = if up {
+        y = if below < height as i32 && above > below {
             anchor.y - gap - height as i32
         } else {
             under
@@ -622,6 +236,137 @@ fn position(style: HudStyle, anchor: Rect, host: Rect, width: u32, height: u32, 
         y,
         width,
         height,
+    }
+}
+
+struct Painter<'a> {
+    fonts: &'a mut FontSystem,
+    cache: &'a mut SwashCache,
+    pixels: Pixmap,
+    s: f32,
+    hits: Vec<(Rect, PanelTarget)>,
+    hovered: Option<&'a PanelTarget>,
+    pressed: Option<&'a PanelTarget>,
+}
+
+impl Painter<'_> {
+    fn px(&self, v: f32) -> i32 {
+        (v * self.s).round() as i32
+    }
+
+    /// Logical rectangle to device pixels, rounding each edge once.
+    fn rect(&self, x: f32, y: f32, w: f32, h: f32) -> Rect {
+        let (left, top) = (self.px(x), self.px(y));
+        Rect {
+            x: left,
+            y: top,
+            width: (self.px(x + w) - left).max(0) as u32,
+            height: (self.px(y + h) - top).max(0) as u32,
+        }
+    }
+
+    fn text(&mut self, b: Rect, text: &str, color: Color, size: f32, weight: Weight, align: Align) {
+        self.text_ex(b, text, color, (size, weight, align), false);
+    }
+
+    fn text_ex(
+        &mut self,
+        b: Rect,
+        text: &str,
+        color: Color,
+        (size, weight, align): (f32, Weight, Align),
+        keep_end: bool,
+    ) {
+        draw_text(
+            (self.fonts, self.cache),
+            &mut self.pixels,
+            b,
+            text,
+            color,
+            (size * self.s, weight, align),
+            keep_end,
+        );
+    }
+
+    fn interaction(&self, target: &PanelTarget) -> ButtonState {
+        ButtonState {
+            hover: self.hovered == Some(target),
+            pressed: self.pressed == Some(target),
+        }
+    }
+
+    fn tile(&mut self, locale: I18nCatalog, b: Rect, tile: &Tile) {
+        let s = self.s;
+        let enabled = tile.action.is_some();
+        let state = tile
+            .action
+            .clone()
+            .map(PanelTarget::Action)
+            .map_or_else(ButtonState::default, |t| self.interaction(&t));
+        let dim = if enabled { 1. } else { 0.35 };
+        let (tone, glyph_color) = match tile.tone {
+            TileTone::Plain => (Tone::Neutral, TEXT),
+            TileTone::Warning => (Tone::Neutral, SYSTEM_ORANGE),
+            TileTone::Destructive => (Tone::Destructive, Color::rgb(255, 105, 97)),
+            TileTone::Primary => (Tone::Primary, TEXT),
+        };
+        button_shape(&mut self.pixels, b, tone, state, dim, 14. * s);
+        let cx = b.x as f32 + b.width as f32 / 2.;
+        let cy = b.y as f32 + 24. * s;
+        let color = fade(glyph_color, dim);
+        tile.symbol.draw(&mut self.pixels, (cx, cy), s, color);
+        let label = Rect {
+            x: b.x + self.px(4.),
+            y: b.y + self.px(40.),
+            width: b.width.saturating_sub(self.px(8.) as u32),
+            height: self.px(18.) as u32,
+        };
+        self.text(
+            label,
+            locale.text(tile.label),
+            fade(TEXT, dim),
+            12.,
+            Weight::MEDIUM,
+            Align::Center,
+        );
+        if let Some(action) = &tile.action {
+            self.hits.push((b, PanelTarget::Action(action.clone())));
+        }
+    }
+
+    fn row(&mut self, b: Rect, label: &str, symbol: Symbol, action: PanelAction) {
+        let s = self.s;
+        let target = PanelTarget::Action(action);
+        let state = self.interaction(&target);
+        if state.hover || state.pressed {
+            if let Some(path) = squircle(b, 8. * s) {
+                let a = if state.pressed { 46 } else { 28 };
+                fill(&mut self.pixels, &path, Color::rgba(255, 255, 255, a));
+            }
+        }
+        let cy = b.y as f32 + b.height as f32 / 2.;
+        symbol.draw(&mut self.pixels, (b.x as f32 + 18. * s, cy), s, TEXT_2);
+        let text = Rect {
+            x: b.x + self.px(38.),
+            width: b.width.saturating_sub(self.px(46.) as u32),
+            ..b
+        };
+        self.text(text, label, TEXT, 13., Weight::NORMAL, Align::Left);
+        self.hits.push((b, target));
+    }
+}
+
+fn fade(c: Color, opacity: f32) -> Color {
+    Color::rgba(c.r(), c.g(), c.b(), (c.a() as f32 * opacity) as u8)
+}
+
+fn status_tint(state: SessionState) -> Color {
+    match state {
+        SessionState::Listening => SYSTEM_GREEN,
+        SessionState::Running | SessionState::Reviewing => SYSTEM_ORANGE,
+        SessionState::Paused => SYSTEM_YELLOW,
+        SessionState::Terminated => SYSTEM_GRAY,
+        SessionState::Ready | SessionState::Editing => TEXT,
     }
 }
 
@@ -642,252 +387,191 @@ impl Popover {
         };
         let px = |v: f32| (v * s).round() as u32;
         let locale = I18nCatalog::new(model.settings.locale);
-        let labels = strip(model)
-            .map(|(key, _, _)| Label::shape(fonts, locale.text(key), Type::Value, 384., s));
-        let natural = 48. + labels.iter().map(|label| label.width + 32.).sum::<f32>();
-        let width = px(natural.clamp(336., 384.)).min(host.width);
-        let mut sheet = Sheet {
-            fonts,
-            locale,
-            s,
-            width: width as f32 / s,
-            right: width as f32 / s - 16.,
-            y: 0.,
-            items: Vec::new(),
-        };
-        if self.picker.is_some() {
-            sheet.y = 12.;
-            sheet.row(
-                locale.text(MsgKey::TuiBack),
-                None,
-                Some(PanelTarget::Back),
-                false,
-                None,
-            );
-        } else {
-            sheet.header(model);
-            sheet.immediate(model, labels);
-        }
-        let split = sheet.items.len();
-        let top = sheet.y;
-        let mut bounds;
-        loop {
-            if let Some((picker, _, _)) = &self.picker {
-                sheet.choices(model, picker, self.skin_notice);
-            } else {
-                sheet.main(model, style, self.last_visible);
-            }
-            let height = px(sheet.y + 16.);
-            bounds = position(style, anchor, host, width, height, s);
-            if let Some((_, old_y, _)) = self.picker {
-                let bottom = host.y + host.height as i32;
-                let min_height = px(128.).min(bounds.height);
-                bounds.y = old_y.clamp(host.y, bottom - min_height as i32);
-                bounds.height = bounds.height.min((bottom - bounds.y) as u32);
-            }
-            if bounds.height >= height || sheet.right < sheet.width - 16. {
-                break;
-            }
-            // Make room for the thumb's 24 LU hit track only on overflow.
-            sheet.right = sheet.width - 24.;
-            sheet.items.truncate(split);
-            sheet.y = top;
-        }
-        let pixels = Pixmap::new(width, bounds.height)
+        let tiles = tiles(model);
+        let rows = rows(model);
+        // Size each tile for its label and keep all three equal.
+        let widest = tiles
+            .iter()
+            .map(|t| text_width(fonts, locale.text(t.label), 12. * s, Weight::MEDIUM) as f32 / s)
+            .fold(0_f32, f32::max);
+        let natural = 2. * PAD + 3. * (widest + 20.) + 2. * TILE_GAP;
+        let width = px(natural.clamp(MIN_WIDTH, MAX_WIDTH)).min(host.width);
+        let w = width as f32 / s;
+        let rows_top = PAD + HEADER + PAD + TILE_H + GROUP_GAP;
+        let quit_top = rows_top + rows.len() as f32 * ROW_H + GROUP_GAP;
+        let height = px(quit_top + ROW_H + ROW_INSET);
+        let bounds = position(style, anchor, host, width, height, s);
+        let mut pixels = Pixmap::new(width, bounds.height)
             .ok_or_else(|| OverlayError::Backend(format!("panel pixmap {bounds:?}")))?;
         let radius_px = px(18.).min(width.min(bounds.height) / 2);
-        let mut view = PanelView {
-            pixels,
-            bounds,
-            radius_px,
-            hits: Vec::new(),
-            scroll: None,
-        };
-        face(&mut view.pixels, radius_px, s, 245);
-        let first = px(top).min(bounds.height);
-        let last = bounds.height.saturating_sub(px(16.)).max(first);
-        let visible = last - first;
-        let content = px(sheet.y).saturating_sub(first);
-        let max = content.saturating_sub(visible);
-        self.offset = self.offset.min(max);
+        surface(&mut pixels, radius_px, self.material);
         let cache = self.cache.get_or_insert_with(SwashCache::new);
         let mut painter = Painter {
-            fonts: sheet.fonts,
+            fonts,
             cache,
+            pixels,
             s,
-            hits: &mut view.hits,
+            hits: Vec::new(),
             hovered: self.hovered.as_ref(),
+            pressed: self.pressed.as_ref(),
         };
-        let (header, body) = sheet.items.split_at_mut(split);
-        painter.paint(&mut view.pixels, header, 0, 0);
-        if let Some(mut viewport) = Pixmap::new(width, visible) {
-            painter.paint(&mut viewport, body, first, self.offset);
-            view.pixels.draw_pixmap(
-                0,
-                first as i32,
-                viewport.as_ref(),
-                &PixmapPaint::default(),
-                Transform::identity(),
-                None,
+
+        // Header: state glyph in a tinted circle, status, then the model route.
+        let state = model.state();
+        let tint = status_tint(state);
+        let (gx, gy) = ((PAD + HEADER / 2.) * s, (PAD + HEADER / 2.) * s);
+        if let Some(circle) = PathBuilder::from_circle(gx, gy, HEADER / 2. * s) {
+            fill(&mut painter.pixels, &circle, fade(tint, 0.2));
+        }
+        let pixmap = &mut painter.pixels;
+        match state {
+            SessionState::Listening if model.settings.muted => {
+                glyph::mic_off(pixmap, (gx, gy), s, TEXT)
+            }
+            SessionState::Listening => glyph::wave(pixmap, (gx, gy), s, tint),
+            SessionState::Running | SessionState::Reviewing => {
+                glyph::activity(pixmap, (gx, gy), s, tint)
+            }
+            SessionState::Paused => glyph::pause(pixmap, (gx, gy), s, tint),
+            SessionState::Terminated => glyph::stop(pixmap, (gx, gy), s, tint),
+            SessionState::Editing => glyph::pencil(pixmap, (gx, gy), s, tint),
+            SessionState::Ready => glyph::ring(pixmap, (gx, gy), s, tint),
+        }
+        let text_x = PAD + HEADER + 10.;
+        let text_w = w - text_x - PAD;
+        // The screen watcher is part of the status: a quiet trailing label.
+        let mut title_w = text_w;
+        if let Some(key) = model.watch.ui_state() {
+            let label = locale.text(key);
+            let lw = (text_width(painter.fonts, label, 12. * s, Weight::NORMAL) as f32 / s + 1.)
+                .min(text_w * 0.45);
+            let b = painter.rect(text_x + text_w - lw, PAD + 1., lw, 16.);
+            painter.text_ex(b, label, TEXT_2, (12., Weight::NORMAL, Align::Right), false);
+            title_w -= lw + 8.;
+        }
+        let title = painter.rect(text_x, PAD - 1., title_w, 19.);
+        painter.text(
+            title,
+            model.status_label(),
+            TEXT,
+            15.,
+            Weight::SEMIBOLD,
+            Align::Left,
+        );
+        let route = painter.rect(text_x, PAD + 17., text_w, 16.);
+        painter.text_ex(
+            route,
+            model.route(),
+            TEXT_2,
+            (12., Weight::NORMAL, Align::Left),
+            true,
+        );
+
+        // Tiles.
+        let tile_w = (w - 2. * PAD - 2. * TILE_GAP) / 3.;
+        let top = PAD + HEADER + PAD;
+        for (i, tile) in tiles.iter().enumerate() {
+            let x = PAD + i as f32 * (tile_w + TILE_GAP);
+            let b = painter.rect(x, top, tile_w, TILE_H);
+            painter.tile(locale, b, tile);
+        }
+
+        // Rows, then Quit on its own.
+        for (i, (label, symbol, action)) in rows.into_iter().enumerate() {
+            let b = painter.rect(
+                ROW_INSET,
+                rows_top + i as f32 * ROW_H,
+                w - 2. * ROW_INSET,
+                ROW_H,
             );
+            painter.row(b, locale.text(label), symbol, action);
         }
-        if max > 0 && visible > 0 {
-            let h = ((visible as f32 * visible as f32 / content as f32).round() as u32)
-                .max(px(24.))
-                .min(visible.saturating_sub(1));
-            let dy = ((visible - h) as f32 * self.offset as f32 / max as f32).round() as i32;
-            let track = Rect {
-                x: width as i32 - px(24.) as i32,
-                y: first as i32,
-                width: px(24.),
-                height: visible,
-            };
-            let thumb = Rect {
-                y: track.y + dy,
-                height: h,
-                ..track
-            };
-            let visual = Rect {
-                x: width as i32 - px(14.) as i32,
-                width: px(5.),
-                ..thumb
-            };
-            if let Some(path) = rounded(visual, 3. * s) {
-                fill(&mut view.pixels, &path, SECONDARY);
-            }
-            view.scroll = Some(Scrollbar {
-                track,
-                thumb,
-                max,
-                step: px(36.),
-            });
-        }
-        Ok(view)
-    }
-}
-
-struct Painter<'a> {
-    fonts: &'a mut FontSystem,
-    cache: &'a mut SwashCache,
-    s: f32,
-    hits: &'a mut Vec<(Rect, PanelTarget)>,
-    hovered: Option<&'a PanelTarget>,
-}
-
-impl Painter<'_> {
-    fn paint(&mut self, pixels: &mut Pixmap, items: &mut [Item], top: u32, offset: u32) {
-        let s = self.s;
-        let px = |v: f32| (v * s).round() as i32;
-        for Item {
-            rect: [x, y, w, h],
-            content,
-        } in items
-        {
-            let b = Rect {
-                x: px(*x),
-                y: px(*y) - (top + offset) as i32,
-                width: (px(*x + *w) - px(*x)).max(0) as u32,
-                height: (px(*y + *h) - px(*y)).max(0) as u32,
-            };
-            let bottom = (b.y + b.height as i32).min(pixels.height() as i32);
-            if bottom <= b.y.max(0) {
-                continue;
-            }
-            match content {
-                Content::Target(target, selected) => {
-                    let hit = Rect {
-                        y: b.y.max(0) + top as i32,
-                        height: (bottom - b.y.max(0)) as u32,
-                        ..b
-                    };
-                    self.hits.push((hit, target.clone()));
-                    if let Some(path) = rounded(b, 9. * s) {
-                        if *selected {
-                            fill(pixels, &path, Color::rgb(53, 53, 57));
-                        }
-                        if self.hovered == Some(target) {
-                            fill(pixels, &path, Color::rgba(244, 241, 234, 16));
-                        }
-                    }
-                }
-                Content::Text(buffer, ink) => {
-                    draw_buffer((self.fonts, self.cache), pixels, b, *ink, buffer)
-                }
-                Content::Icon(icon) => icon.draw(pixels, b, s),
-                Content::Divider => {
-                    if let Some(path) = rounded(Rect { height: 1, ..b }, 0.) {
-                        fill(pixels, &path, Color::rgba(244, 241, 234, 36));
-                    }
-                }
-            }
-        }
+        let quit = painter.rect(ROW_INSET, quit_top, w - 2. * ROW_INSET, ROW_H);
+        painter.row(
+            quit,
+            locale.text(MsgKey::PanelQuit),
+            Symbol::Quit,
+            PanelAction::Quit,
+        );
+        let visible = Rect {
+            x: 0,
+            y: 0,
+            width,
+            height: bounds.height,
+        };
+        let hits = painter
+            .hits
+            .into_iter()
+            .filter_map(|(r, t)| super::super::layout::intersection(r, visible).map(|r| (r, t)))
+            .collect();
+        Ok(PanelView {
+            pixels: painter.pixels,
+            bounds,
+            radius_px,
+            hits,
+        })
     }
 }
 
 impl Symbol {
-    fn draw(self, dst: &mut Pixmap, b: Rect, s: f32) {
-        let x = b.x as f32;
-        let y = b.y as f32;
-        let line = |dst: &mut Pixmap, points: &[(f32, f32)], color, width| {
+    fn draw(self, p: &mut Pixmap, (x, y): (f32, f32), s: f32, color: Color) {
+        let line = |p: &mut Pixmap, points: &[(f32, f32)], width: f32| {
             let mut path = PathBuilder::new();
             path.move_to(x + points[0].0 * s, y + points[0].1 * s);
             for &(u, v) in &points[1..] {
                 path.line_to(x + u * s, y + v * s);
             }
             if let Some(path) = path.finish() {
-                stroke(dst, &path, color, width * s);
+                stroke(p, &path, color, width * s);
             }
         };
-        let circle = |r| PathBuilder::from_circle(x + 8. * s, y + 8. * s, r * s).unwrap();
         match self {
-            Self::Status(SessionState::Paused) | Self::Pause => {
-                for x in [5., 11.] {
-                    line(dst, &[(x, 3.), (x, 13.)], PAUSE, 2.8);
-                }
-            }
-            Self::Status(SessionState::Listening) => {
-                for (x, h) in [(3., 2.), (8., 5.), (13., 2.)] {
-                    line(dst, &[(x, 8. - h), (x, 8. + h)], INK, 2.);
-                }
-            }
-            Self::Status(SessionState::Running) => {
-                fill(dst, &circle(6.), VERMILION);
-                line(dst, &[(8., 6.), (8., 10.)], INK, 2.);
-            }
-            Self::Status(_) => stroke(dst, &circle(5.), INK, 1.6 * s),
-            Self::Pending => fill(dst, &circle(3.), VERMILION),
-            Self::Stop => {
-                let inset = (3. * s).round() as i32;
-                let side = (10. * s).round() as u32;
-                if let Some(path) = rounded(
-                    Rect {
-                        x: b.x + inset,
-                        y: b.y + inset,
-                        width: side,
-                        height: side,
-                    },
-                    2. * s,
-                ) {
-                    fill(dst, &path, VERMILION);
-                }
-            }
-            Self::Resume => line(dst, &[(4., 2.), (13., 8.), (4., 14.), (4., 2.)], INK, 1.8),
-            Self::Forward => line(dst, &[(6., 4.), (10., 8.), (6., 12.)], SECONDARY, 1.6),
-            Self::Back => line(dst, &[(10., 4.), (6., 8.), (10., 12.)], SECONDARY, 1.6),
-            Self::Check => line(dst, &[(2., 8.), (6., 12.), (14., 4.)], INK, 2.),
-            Self::Mic(muted) => {
-                line(dst, &[(8., 3.), (8., 7.)], INK, 4.);
+            Self::Pause => glyph::pause(p, (x, y), s, color),
+            Self::Resume | Self::Start => glyph::play(p, (x, y), s, color),
+            Self::Stop => glyph::stop(p, (x, y), s, color),
+            Self::Mic(true) => glyph::mic_off(p, (x, y), s, color),
+            Self::Mic(false) => {
+                line(p, &[(0., -5.), (0., -1.)], 4.4);
                 line(
-                    dst,
-                    &[(3., 7.), (4., 10.), (8., 12.), (12., 10.), (13., 7.)],
-                    INK,
+                    p,
+                    &[(-5., -1.5), (-4., 2.), (0., 4.), (4., 2.), (5., -1.5)],
                     1.6,
                 );
-                line(dst, &[(8., 12.), (8., 15.)], INK, 1.6);
-                if muted {
-                    line(dst, &[(2., 2.), (14., 14.)], Color::rgb(20, 21, 24), 4.);
-                    line(dst, &[(2., 2.), (14., 14.)], INK, 1.6);
+                line(p, &[(0., 4.), (0., 7.)], 1.6);
+            }
+            Self::NewConversation => {
+                // A square and pencil, as in Compose.
+                line(
+                    p,
+                    &[(1., -6.), (-5., -6.), (-6., -5.), (-6., 5.), (-5., 6.), (5., 6.), (6., 5.), (6., -1.)],
+                    1.5,
+                );
+                line(p, &[(-1.5, 1.5), (5.5, -5.5)], 2.2);
+            }
+            Self::Compact => {
+                line(p, &[(-6., -6.), (-2., -2.)], 1.6);
+                line(p, &[(-5., -2.), (-2., -2.), (-2., -5.)], 1.6);
+                line(p, &[(6., 6.), (2., 2.)], 1.6);
+                line(p, &[(5., 2.), (2., 2.), (2., 5.)], 1.6);
+            }
+            Self::Quit => {
+                // A power symbol: an open ring with a stem.
+                let mut arc = PathBuilder::new();
+                let r = 5.5 * s;
+                let steps = 24;
+                for i in 0..=steps {
+                    let t = (40. + i as f32 * (280. / steps as f32)).to_radians();
+                    let (px, py) = (x + r * t.sin(), y - r * t.cos());
+                    if i == 0 {
+                        arc.move_to(px, py);
+                    } else {
+                        arc.line_to(px, py);
+                    }
                 }
+                if let Some(path) = arc.finish() {
+                    stroke(p, &path, color, 1.6 * s);
+                }
+                line(p, &[(0., -7.), (0., -1.5)], 1.6);
             }
         }
     }

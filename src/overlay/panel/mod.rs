@@ -1,6 +1,6 @@
 //! The local panel and tray may reveal a pending card, never authorize it.
 use crate::{
-    config::{HudAnchor, HudStyle, SkinId},
+    config::{HudAnchor, HudPosition, HudStyle, SkinId},
     control::{ActionPacing, ExecutionMode, SessionState},
     daemon::RuntimeSettings,
     desktop::Rect,
@@ -8,6 +8,7 @@ use crate::{
 };
 
 mod render;
+pub(super) use render::keeps_open;
 pub use render::render;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,6 +25,8 @@ pub enum PanelAction {
     SetLocale(Locale),
     SetHudStyle(HudStyle),
     SetHudAnchor(HudAnchor),
+    /// The user dropped the dragged Pill here. The HUD has already moved.
+    SetHudPosition(HudPosition),
     SetMode(ExecutionMode),
     SetPacing(ActionPacing),
     StartRecording,
@@ -119,14 +122,9 @@ impl QuickPanel {
     }
 }
 
-/// Navigation stays with the surface. Only Action crosses the command boundary.
+/// Only Action crosses the command boundary.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PanelTarget {
-    Mode,
-    Pacing,
-    Language,
-    Skin,
-    Back,
     Action(PanelAction),
 }
 
@@ -136,7 +134,6 @@ pub struct PanelView {
     pub bounds: Rect,
     pub radius_px: u32,
     hits: Vec<(Rect, PanelTarget)>,
-    scroll: Option<Scrollbar>,
 }
 
 impl PanelView {
@@ -154,112 +151,56 @@ impl PanelView {
     pub fn hit_test(&self, x: i32, y: i32) -> Option<PanelAction> {
         match self.target_at(x, y)? {
             PanelTarget::Action(action) => Some(action.clone()),
-            _ => None,
         }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Scrollbar {
-    track: Rect,
-    thumb: Rect,
-    max: u32,
-    step: u32,
-}
-
-impl Scrollbar {
-    fn offset(self, top: i32) -> u32 {
-        let range = (self.track.height - self.thumb.height).max(1);
-        let dy = top.saturating_sub(self.track.y).clamp(0, range as i32);
-        (dy as f32 / range as f32 * self.max as f32).round() as u32
     }
 }
 
 #[derive(Default)]
 pub(super) struct Popover {
-    // In a picker, retain the main sheet's top edge and scroll position.
-    picker: Option<(PanelTarget, i32, u32)>,
-    offset: u32,
     hovered: Option<PanelTarget>,
-    dragging: Option<(Scrollbar, i32)>,
-    pub skin_notice: Option<MsgKey>,
+    pressed: Option<PanelTarget>,
     pub last_visible: HudStyle,
+    /// A native material blurs the desktop behind the panel.
+    pub material: bool,
     cache: Option<cosmic_text::SwashCache>,
 }
 
 impl Popover {
     pub fn reset(&mut self) {
-        self.picker = None;
-        self.offset = 0;
         self.hovered = None;
-        self.dragging = None;
+        self.pressed = None;
     }
 
-    /// Return whether the view changed and, on commit, the single host command.
+    /// Return whether the view changed and the single host command.
     pub fn click(&mut self, view: &PanelView, x: i32, y: i32) -> (bool, Option<PanelAction>) {
-        if let Some(bar) = view.scroll.filter(|b| b.track.contains(x, y)) {
-            let grab = if bar.thumb.contains(x, y) {
-                y - bar.thumb.y
-            } else {
-                bar.thumb.height as i32 / 2
-            };
-            self.dragging = Some((bar, grab));
-            return (self.drag(y, false), None);
-        }
         let Some(target) = view.target_at(x, y) else {
             return (false, None);
         };
-        self.hovered = None;
-        self.dragging = None;
-        if let Some((_, _, offset)) = self.picker.take() {
-            self.offset = offset;
-        } else if !matches!(target, PanelTarget::Action(_)) {
-            self.picker = Some((target.clone(), view.bounds.y, self.offset));
-            self.offset = 0;
-        }
-        let command = match target {
-            PanelTarget::Action(command) => Some(command.clone()),
-            _ => None,
-        };
-        (true, command)
+        self.pressed = Some(target.clone());
+        let PanelTarget::Action(command) = target;
+        (true, Some(command.clone()))
     }
 
     pub fn hover(&mut self, view: &PanelView, point: Option<(i32, i32)>) -> bool {
         let next = point.and_then(|(x, y)| view.target_at(x, y)).cloned();
-        if self.hovered == next || self.dragging.is_some() {
+        if self.hovered == next {
             return false;
+        }
+        if next.is_none() {
+            self.pressed = None;
         }
         self.hovered = next;
         true
     }
 
-    pub fn scroll(&mut self, view: &PanelView, rows: i32) -> bool {
-        let Some(bar) = view.scroll else {
-            return false;
-        };
-        let next = self
-            .offset
-            .saturating_add_signed(rows.saturating_mul(bar.step as i32));
-        self.set_offset(next.min(bar.max))
+    /// The panel never scrolls: every row fits.
+    pub fn scroll(&mut self, _view: &PanelView, _rows: i32) -> bool {
+        false
     }
 
-    pub fn drag(&mut self, y: i32, end: bool) -> bool {
-        let Some((bar, grab)) = self.dragging else {
-            return false;
-        };
-        if end {
-            self.dragging = None;
-        }
-        self.set_offset(bar.offset(y.saturating_sub(grab)))
-    }
-
-    fn set_offset(&mut self, offset: u32) -> bool {
-        if self.offset == offset {
-            return false;
-        }
-        self.offset = offset;
-        self.hovered = None;
-        true
+    /// The pointer moved with the button down, or released it.
+    pub fn drag(&mut self, _y: i32, end: bool) -> bool {
+        end && self.pressed.take().is_some()
     }
 }
 
@@ -302,188 +243,101 @@ mod tests {
         action
     }
 
+    fn actions(view: &PanelView) -> Vec<PanelAction> {
+        view.targets()
+            .map(|(_, Action(action))| action.clone())
+            .collect()
+    }
+
     #[test]
-    fn session_and_tray_share_the_busy_gate_and_exact_trace() {
-        let session_id = uuid::Uuid::from_u128(39);
+    fn panel_keeps_status_route_session_controls_and_quit_only() {
         let mut model = QuickPanel {
-            active_route: Some("local / voice".into()),
+            active_route: Some("claude/claude-sonnet-5-5".into()),
             active_jobs: 2,
-            last_trace: Some((session_id, 77)),
+            permission_pending: true,
+            last_trace: Some((uuid::Uuid::from_u128(39), 77)),
             ..Default::default()
-        };
-        let replay = ReplayHistory {
-            session_id,
-            timestamp_ms: 77,
         };
         let mut fonts = font_system();
         for locale in Locale::ALL {
             model.settings.locale = locale;
-            model.settings.muted = true;
             model.session_state = Some(SessionState::Listening);
             let view = render(&model, locale, PILL, SCREEN, 1., &mut fonts).unwrap();
-            assert_eq!(model.replay_action(), Some(replay.clone()));
             assert_eq!(
-                activate(&mut Popover::default(), &view, Action(replay.clone())),
-                Some(replay.clone())
+                actions(&view),
+                [Pause, ToggleMute, Stop, ResetSession, Quit],
+                "{locale:?}"
             );
-            let catalog = I18nCatalog::new(locale);
-            let tooltip = model.tray_tooltip();
-            for part in [
-                catalog.text(MsgKey::StatusListening),
-                catalog.text(MsgKey::StatusMicMuted),
-                "local / voice",
-                &model.jobs(),
-            ] {
-                assert!(tooltip.contains(part));
+            for cmd in [Pause, ToggleMute, Stop, ResetSession, Quit] {
+                assert_eq!(
+                    activate(&mut Popover::default(), &view, Action(cmd.clone())),
+                    Some(cmd)
+                );
             }
         }
+        // The tray keeps its own replay and tooltip.
+        assert!(model.tray_tooltip().contains("claude/claude-sonnet-5-5"));
+    }
 
-        model.session_state = Some(SessionState::Running);
-        assert!(model.replay_action().is_none());
+    #[test]
+    fn paused_offers_resume_and_stopped_offers_start_without_pause() {
+        let mut fonts = font_system();
+        let mut model = QuickPanel::default();
         model.session_state = Some(SessionState::Paused);
-        model.permission_pending = true;
-        let view = render(&model, Locale::En, PILL, SCREEN, 1., &mut fonts).unwrap();
-        assert!(model.replay_action().is_none());
-        assert!(view.targets().all(|(_, t)| t != &Action(replay.clone())));
-        for cmd in [
-            Resume,
-            ToggleMute,
-            Stop,
-            ShowAgentPermission,
-            ResetSession,
-            OpenConsole,
-            Quit,
-        ] {
-            assert_eq!(
-                activate(&mut Popover::default(), &view, Action(cmd.clone())),
-                Some(cmd)
-            );
-        }
-        assert!(view.hit_test(view.bounds.width as i32 - 42, 24).is_none());
-    }
-
-    #[test]
-    fn picking_is_local_until_one_exact_choice_and_does_not_assume_an_ack() {
-        let mut fonts = font_system();
-        let mut panel = Popover::default();
-        let mut model = QuickPanel::default();
-        model.settings.hud_style = HudStyle::Companion;
-        let skin: SkinId = "reef".parse().unwrap();
-        model.available_skins = vec![SkinId::default(), skin.clone()];
-        let anchor = Rect {
-            x: -76,
-            y: 60,
-            width: 56,
-            height: 56,
-        };
-        let mut draw = |popup: &mut Popover, model: &QuickPanel| {
-            popup
-                .render(model, HudStyle::Companion, anchor, SCREEN, 1., &mut fonts)
-                .unwrap()
-        };
-        for (picker, commands) in [
-            (
-                Mode,
-                vec![
-                    SetMode(ExecutionMode::Guide),
-                    SetMode(ExecutionMode::DryRun),
-                    SetMode(ExecutionMode::StepConfirm),
-                    SetMode(ExecutionMode::Standard),
-                    SetMode(ExecutionMode::Yolo),
-                ],
-            ),
-            (
-                Pacing,
-                vec![
-                    SetPacing(ActionPacing::Calm),
-                    SetPacing(ActionPacing::Standard),
-                    SetPacing(ActionPacing::Fast),
-                ],
-            ),
-            (Language, Locale::ALL.into_iter().map(SetLocale).collect()),
-            (Skin, vec![SelectSkin(SkinId::default()), SelectSkin(skin)]),
-        ] {
-            let main = draw(&mut panel, &model);
-            assert!(main.bounds.x + main.bounds.width as i32 <= anchor.x - 8);
-            assert!(activate(&mut panel, &main, picker).is_none());
-            let choices = draw(&mut panel, &model);
-            assert_eq!(choices.bounds.y, main.bounds.y);
-            let shown: Vec<_> = choices
-                .targets()
-                .filter_map(|(_, t)| match t {
-                    Action(cmd) => Some(cmd.clone()),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(shown, commands);
-            model.settings.locale = if model.settings.locale == Locale::En {
-                Locale::ZhCn
-            } else {
-                Locale::En
-            };
-            let translated = draw(&mut panel, &model);
-            assert_ne!(choices.pixels.data(), translated.pixels.data());
-            let cmd = commands.last().unwrap().clone();
-            assert_eq!(
-                activate(&mut panel, &translated, Action(cmd.clone())),
-                Some(cmd)
-            );
-            let returned = draw(&mut panel, &model);
-            assert!(returned.targets().any(|(_, t)| t == &Mode));
-            assert_eq!(model.settings.skin, SkinId::default());
-        }
-    }
-
-    #[test]
-    fn clipped_picker_scrolls_by_wheel_and_thumb_and_back_restores_the_main_offset() {
-        let mut fonts = font_system();
-        let mut panel = Popover::default();
-        let mut model = QuickPanel::default();
-        model.settings.hud_style = HudStyle::Companion;
-        model.available_skins = (0..64)
-            .map(|n| format!("pack{n:02}").parse().unwrap())
-            .collect();
-        let last = Action(SelectSkin(model.available_skins.last().unwrap().clone()));
-        let host = Rect {
-            width: 280,
-            height: 360,
-            ..SCREEN
-        };
-        let anchor = Rect {
-            x: host.x + 20,
-            y: host.y + 20,
-            width: 56,
-            height: 56,
-        };
-        let mut draw = |panel: &mut Popover| {
-            panel
-                .render(&model, HudStyle::Companion, anchor, host, 1., &mut fonts)
-                .unwrap()
-        };
-        let first = draw(&mut panel);
-        let pause = target(&first, Action(Pause));
-        assert!(panel.scroll(&first, 3));
-        let scrolled = draw(&mut panel);
-        assert_eq!(pause, target(&scrolled, Action(Pause)));
-        let old = panel.offset;
-        assert!(activate(&mut panel, &scrolled, Skin).is_none());
-        let choices = draw(&mut panel);
-        assert!(choices.targets().all(|(_, t)| *t != last));
-        let bar = choices.scroll.unwrap();
-        let grab = bar.thumb.y + 6;
-        assert_eq!(panel.click(&choices, bar.thumb.x + 2, grab).1, None);
-        assert!(panel.drag(bar.track.y + bar.track.height as i32, true));
-        let end = draw(&mut panel);
-        let end_bar = end.scroll.unwrap();
+        let paused = render(&model, Locale::En, PILL, SCREEN, 1., &mut fonts).unwrap();
+        assert_eq!(actions(&paused), [Resume, ToggleMute, Stop, ResetSession, Quit]);
+        model.session_state = Some(SessionState::Terminated);
+        let stopped = render(&model, Locale::En, PILL, SCREEN, 1., &mut fonts).unwrap();
+        // Start reuses Resume; the disabled Pause tile has no target.
+        assert_eq!(actions(&stopped), [ToggleMute, Resume, ResetSession, Quit]);
+        let pause_tile = target(&paused, Action(Resume));
         assert_eq!(
-            end_bar.thumb.y + end_bar.thumb.height as i32,
-            end_bar.track.y + end_bar.track.height as i32
+            stopped.hit_test(pause_tile.x + 4, pause_tile.y + 4),
+            None
         );
-        let hit = target(&end, last);
-        assert!(hit.y + hit.height as i32 <= end_bar.track.y + end_bar.track.height as i32);
-        assert!(activate(&mut panel, &end, Back).is_none());
-        assert_eq!(panel.offset, old);
-        assert_eq!(draw(&mut panel).pixels.data(), scrolled.pixels.data());
+        let start = target(&stopped, Action(Resume));
+        assert!(start.x > pause_tile.x + pause_tile.width as i32);
+    }
+
+    #[test]
+    fn tiles_keep_the_panel_open_and_rows_close_it() {
+        for action in [Pause, Resume, Stop, ToggleMute] {
+            assert!(keeps_open(&action));
+        }
+        for action in [ResetSession, Quit, OpenConsole, ShowAgentPermission] {
+            assert!(!keeps_open(&action));
+        }
+    }
+
+    #[test]
+    fn hover_and_press_tint_only_their_target() {
+        let mut fonts = font_system();
+        let model = QuickPanel::default();
+        let mut panel = Popover::default();
+        let plain = panel
+            .render(&model, HudStyle::Pill, PILL, SCREEN, 1., &mut fonts)
+            .unwrap();
+        let row = target(&plain, Action(ResetSession));
+        assert!(panel.hover(&plain, Some((row.x + 4, row.y + 4))));
+        assert!(!panel.hover(&plain, Some((row.x + 6, row.y + 6))));
+        let hovered = panel
+            .render(&model, HudStyle::Pill, PILL, SCREEN, 1., &mut fonts)
+            .unwrap();
+        let tint = |v: &PanelView| v.pixels.pixel(row.x as u32 + 4, row.y as u32 + 4).unwrap();
+        assert!(tint(&hovered).red() > tint(&plain).red());
+        let (changed, action) = panel.click(&hovered, row.x + 4, row.y + 4);
+        assert!(changed && action == Some(ResetSession));
+        let pressed = panel
+            .render(&model, HudStyle::Pill, PILL, SCREEN, 1., &mut fonts)
+            .unwrap();
+        assert!(tint(&pressed).red() > tint(&hovered).red());
+        assert!(panel.drag(0, true));
+        assert!(!panel.drag(0, true));
+        assert!(panel.hover(&pressed, None));
+        let reset = panel
+            .render(&model, HudStyle::Pill, PILL, SCREEN, 1., &mut fonts)
+            .unwrap();
+        assert!(reset.pixels.data() == plain.pixels.data());
     }
 
     #[test]
@@ -503,26 +357,17 @@ mod tests {
                     b.y,
                     PILL.y + PILL.height as i32 + (8. * scale).round() as i32
                 );
+                // Continuous corners leave the corner pixel clear; the
+                // middle of the top edge is the material.
                 assert_eq!(view.pixels.pixel(0, 0).unwrap().alpha(), 0);
-                assert_eq!(view.pixels.pixel(b.width / 2, 0).unwrap().alpha(), 255);
-                assert_eq!(
-                    view.pixels
-                        .pixel(b.width / 2, (5. * scale) as u32)
-                        .unwrap()
-                        .alpha(),
-                    245
-                );
-                assert!(
-                    view.targets()
-                        .all(|(_, t)| !matches!(t, Skin | Action(ReplayHistory { .. })))
-                );
+                assert_eq!(view.pixels.pixel(b.width / 2, 2).unwrap().alpha(), 242);
                 let pause = target(&view, Action(Pause));
                 assert!(view.hit_test(pause.x - 1, pause.y).is_none());
                 assert_eq!(view.hit_test(pause.x, pause.y), Some(Pause));
                 assert_eq!(view.hit_test(pause.x + pause.width as i32, pause.y), None);
                 if locale == Locale::En && scale == 1. {
-                    assert_eq!(b.width, 336);
-                    assert!(b.height >= 424);
+                    assert!((272..=340).contains(&b.width));
+                    assert!(b.height < 300);
                 }
             }
         }
