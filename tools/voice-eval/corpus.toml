@@ -1,0 +1,248 @@
+# Test commands for tools/voice-eval. Each part is synthesized with macOS
+# `say -v <voice> -o <file>` (never played aloud) and the parts are joined.
+# `pause = true` inserts a mid-sentence pause of 0.4-1.2 s after that part,
+# `pause_ms` a fixed one. `reference` is what should reach Claude after the
+# wake word; `terms` are names that must survive recognition.
+
+wake_words = ["claude", "hey claude", "cloud", "hey cloud", "claud", "קלוד", "היי קלוד"]
+
+# Spellings that mean the same thing when scoring names and word error.
+[aliases]
+chrome = ["כרום", "קרום", "חרום"]
+gmail = ["ג'ימייל", "גימייל", "ג׳ימייל", "ג'ימיל", "g-mail"]
+slack = ["סלאק", "סלק"]
+github = ["גיטהאב", "גיטהב", "גיט-האב", "git-hub"]
+google = ["גוגל"]
+kela = ["קלה", "ke-la", "קלע"]
+"kela.com" = ["ke-la.com", "קלה.com", "קלה.קום", "kela dot com", "ke-la dot com"]
+terminal = ["טרמינל"]
+"pull request" = ["פול ריקווסט", "pull-request", "פול-ריקווסט"]
+refresh = ["רפרש", "ריפרש"]
+"visual studio code" = ["vs code", "vscode", "ויז'ואל סטודיו קוד"]
+
+[[command]]
+id = "he-chrome"
+lang = "he"
+reference = "תפתח את כרום"
+terms = ["chrome"]
+parts = [
+  { voice = "Carmit", say = "קלוד,", pause = true },
+  { voice = "Carmit", say = "תפתח את כרום" },
+]
+
+[[command]]
+id = "he-close"
+lang = "he"
+reference = "תסגור את החלון הזה"
+parts = [{ voice = "Carmit", say = "קלוד, תסגור את החלון הזה" }]
+
+[[command]]
+id = "he-mail"
+lang = "he"
+reference = "תכתוב מייל חדש לדני ותגיד לו שאני מאחר בעשר דקות"
+parts = [
+  { voice = "Carmit", say = "קלוד, תכתוב מייל חדש לדני", pause = true },
+  { voice = "Carmit", say = "ותגיד לו שאני מאחר בעשר דקות" },
+]
+
+[[command]]
+id = "he-scroll"
+lang = "he"
+reference = "תגלול למטה בבקשה"
+parts = [{ voice = "Carmit", say = "היי קלוד, תגלול למטה בבקשה" }]
+
+[[command]]
+id = "he-search"
+lang = "he"
+reference = "תחפש בגוגל מזג אוויר בתל אביב"
+terms = ["google"]
+parts = [
+  { voice = "Carmit", say = "קלוד, תחפש בגוגל", pause = true },
+  { voice = "Carmit", say = "מזג אוויר בתל אביב" },
+]
+
+[[command]]
+id = "he-file"
+lang = "he"
+reference = "תפתח את הקובץ האחרון בתיקיית ההורדות"
+parts = [
+  { voice = "Carmit", say = "קלוד, תפתח את הקובץ האחרון", pause = true },
+  { voice = "Carmit", say = "בתיקיית ההורדות" },
+]
+
+[[command]]
+id = "en-tab"
+lang = "en"
+reference = "open a new tab"
+parts = [{ voice = "Samantha", say = "Claude, open a new tab" }]
+
+[[command]]
+id = "en-scroll"
+lang = "en"
+reference = "scroll down a bit"
+parts = [
+  { voice = "Daniel", say = "Hey Claude,", pause = true },
+  { voice = "Daniel", say = "scroll down a bit" },
+]
+
+[[command]]
+id = "en-reply"
+lang = "en"
+reference = "reply to the last email from Sarah and tell her thanks"
+parts = [
+  { voice = "Reed (English (US))", say = "Claude, reply to the last email from Sarah", pause = true },
+  { voice = "Reed (English (US))", say = "and tell her thanks" },
+]
+
+[[command]]
+id = "en-shot"
+lang = "en"
+reference = "take a screenshot of this window"
+parts = [{ voice = "Eddy (English (US))", say = "Claude, take a screenshot of this window" }]
+
+[[command]]
+id = "en-flights"
+lang = "en"
+reference = "search google for flights to berlin next week"
+terms = ["google"]
+parts = [
+  { voice = "Shelley (English (US))", say = "Claude, search Google for flights to Berlin", pause = true },
+  { voice = "Shelley (English (US))", say = "next week" },
+]
+
+[[command]]
+id = "mx-kela"
+lang = "mx"
+reference = "תפתח את Chrome ותיכנס ל ke-la.com"
+terms = ["chrome", "kela.com"]
+parts = [
+  { voice = "Carmit", say = "קלוד, תפתח את" },
+  { voice = "Daniel", say = "Chrome", pause = true },
+  { voice = "Carmit", say = "ותיכנס ל" },
+  { voice = "Daniel", say = "Kela dot com" },
+]
+
+[[command]]
+id = "mx-slack"
+lang = "mx"
+reference = "תשלח הודעה ב Slack לערוץ של הצוות"
+terms = ["slack"]
+parts = [
+  { voice = "Carmit", say = "קלוד, תשלח הודעה ב" },
+  { voice = "Samantha", say = "Slack", pause = true },
+  { voice = "Carmit", say = "לערוץ של הצוות" },
+]
+
+[[command]]
+id = "mx-gmail"
+lang = "mx"
+reference = "תפתח את Gmail ותמצא את המייל האחרון מ KELA"
+terms = ["gmail", "kela"]
+parts = [
+  { voice = "Carmit", say = "קלוד, תפתח את" },
+  { voice = "Reed (English (US))", say = "Gmail", pause = true },
+  { voice = "Carmit", say = "ותמצא את המייל האחרון מ" },
+  { voice = "Reed (English (US))", say = "Kela" },
+]
+
+[[command]]
+id = "mx-github"
+lang = "mx"
+reference = "תיכנס ל GitHub ותפתח את ה pull request האחרון"
+terms = ["github", "pull request"]
+parts = [
+  { voice = "Carmit", say = "קלוד, תיכנס ל" },
+  { voice = "Daniel", say = "GitHub", pause = true },
+  { voice = "Carmit", say = "ותפתח את ה" },
+  { voice = "Daniel", say = "pull request" },
+  { voice = "Carmit", say = "האחרון" },
+]
+
+[[command]]
+id = "mx-terminal"
+lang = "mx"
+reference = "תפתח את הטרמינל"
+terms = ["terminal"]
+parts = [
+  { voice = "Daniel", say = "Claude,", pause = true },
+  { voice = "Carmit", say = "תפתח את הטרמינל" },
+]
+
+[[command]]
+id = "mx-refresh"
+lang = "mx"
+reference = "תעשה refresh לדף"
+terms = ["refresh"]
+parts = [
+  { voice = "Carmit", say = "קלוד, תעשה" },
+  { voice = "Samantha", say = "refresh" },
+  { voice = "Carmit", say = "לדף" },
+]
+
+[[command]]
+id = "mx-vscode"
+lang = "mx"
+reference = "תפתח את Visual Studio Code ותריץ את הטסטים"
+terms = ["visual studio code"]
+parts = [
+  { voice = "Carmit", say = "קלוד, תפתח את" },
+  { voice = "Eddy (English (US))", say = "Visual Studio Code", pause = true },
+  { voice = "Carmit", say = "ותריץ את הטסטים" },
+]
+
+# Carmit reads the English words herself, closer to an Israeli accent.
+[[command]]
+id = "ac-chrome"
+lang = "mx"
+reference = "תפתח את Chrome ותיכנס לאתר של KELA"
+terms = ["chrome", "kela"]
+parts = [
+  { voice = "Carmit", say = "קלוד, תפתח את Chrome", pause = true },
+  { voice = "Carmit", say = "ותיכנס לאתר של KELA" },
+]
+
+[[command]]
+id = "ac-slack"
+lang = "mx"
+reference = "תשלח ב Slack הודעה לנועה"
+terms = ["slack"]
+parts = [{ voice = "Carmit", say = "קלוד, תשלח ב Slack הודעה לנועה" }]
+
+# The wake word alone, then the command after a long pause.
+[[command]]
+id = "wk-alone"
+lang = "en"
+reference = "open the downloads folder"
+parts = [
+  { voice = "Daniel", say = "Claude.", pause_ms = 2200 },
+  { voice = "Daniel", say = "open the downloads folder" },
+]
+
+# Speech that must not be taken as a command.
+[[command]]
+id = "na-lunch"
+lang = "he"
+wake = false
+reference = "אני חושב שנאכל בחוץ היום"
+parts = [{ voice = "Carmit", say = "אני חושב שנאכל בחוץ היום" }]
+
+[[command]]
+id = "na-bill"
+lang = "en"
+wake = false
+reference = "i think the cloud bill went up again"
+parts = [{ voice = "Samantha", say = "I think the cloud bill went up again" }]
+
+[[command]]
+id = "na-lod"
+lang = "he"
+wake = false
+reference = "לוד זאת עיר במרכז הארץ"
+parts = [{ voice = "Carmit", say = "לוד זאת עיר במרכז הארץ" }]
+
+[[command]]
+id = "na-cloudy"
+lang = "en"
+wake = false
+reference = "cloudy weather again today"
+parts = [{ voice = "Daniel", say = "Cloudy weather again today" }]
