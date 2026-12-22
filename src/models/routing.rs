@@ -350,6 +350,17 @@ impl Brain for RoutedBrain {
         self.client.retire_session(session_id)
     }
 
+    fn end_conversation<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, ()> {
+        self.client.end_conversation(session_id)
+    }
+
+    fn compact<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<crate::models::Compaction, ModelError>> {
+        self.client.compact(session_id)
+    }
+
     fn usage(&self) -> brain::Usage {
         self.client.usage()
     }

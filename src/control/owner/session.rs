@@ -277,6 +277,13 @@ impl Owner {
         };
         self.overlay.invalidate_feedback(self.status.generation_id);
         self.retire_generation();
+        if state == Terminated {
+            // Stopping ends the conversation. A pause keeps it for the next command.
+            self.models
+                .brain
+                .end_conversation(&self.status.session_id)
+                .await;
+        }
         if let Some(mut microphone) = microphone {
             microphone.forget_turn();
             self.speech = Some(microphone);

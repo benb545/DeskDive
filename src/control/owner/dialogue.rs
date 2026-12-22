@@ -327,6 +327,7 @@ impl Dialogue {
                     BrainEvent::BarrierReady(_)
                     | BrainEvent::EpochStarted { .. }
                     | BrainEvent::FrameDelivery { .. }
+                    | BrainEvent::Compaction(_)
                     | BrainEvent::Update {
                         update: Update::Ready(Action::Stop),
                         ..
@@ -341,7 +342,9 @@ impl Dialogue {
                 }
             }
             match &event {
-                BrainEvent::Interrupted
+                // Neither ends nor advances a turn, and nothing waits behind it.
+                BrainEvent::Compaction(_)
+                | BrainEvent::Interrupted
                 | BrainEvent::EpochStarted { .. }
                 | BrainEvent::BarrierReady(_)
                 | BrainEvent::FrameDelivery { .. }
@@ -368,6 +371,7 @@ impl Dialogue {
                         | BrainEvent::EpochStarted { .. }
                         | BrainEvent::BarrierReady(_)
                         | BrainEvent::FrameDelivery { .. }
+                        | BrainEvent::Compaction(_)
                         | BrainEvent::Interrupted
                         | BrainEvent::ToolWithdrawn { .. } => false,
                     };
@@ -1190,6 +1194,7 @@ impl Owner {
             return;
         }
         match event {
+            BrainEvent::Compaction(_) => {}
             BrainEvent::FrameDelivery { epoch, delivery } => {
                 let brain = self.dialogue.as_mut().unwrap();
                 if brain.epoch == Some(epoch) {

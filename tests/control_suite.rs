@@ -7096,3 +7096,14 @@ async fn slow_capture_and_card_presentation_leave_the_full_physical_review_windo
     assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
     assert!(io.applied.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn stopping_ends_the_brains_conversation_and_pausing_keeps_it() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let session = control.status().await.unwrap().session_id;
+    control.pause().await.unwrap();
+    assert!(io.ended.lock().unwrap().is_empty());
+    control.stop().await.unwrap();
+    assert_eq!(*io.ended.lock().unwrap(), [session]);
+}

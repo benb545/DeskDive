@@ -4,11 +4,18 @@
 //! admission gate as every other brain, and is answered with the result and a
 //! fresh screenshot. The sidecar uses whatever credentials Claude Code resolves
 //! on this machine: `ANTHROPIC_API_KEY` when set, otherwise the local login.
+//!
+//! One sidecar is one conversation. It belongs to the DeskDive session, not to
+//! a command: it outlives each opened stream, so a pause, an interrupted command
+//! or the end of a turn keep what Claude has seen and done. A new conversation
+//! starts when the user stops or resets the session, the tool set changes, the
+//! sidecar fails, or no command came for [`CONVERSATION_IDLE_LIMIT`].
 use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
+    time::Duration,
 };
 
 use futures::{FutureExt, StreamExt};
@@ -17,6 +24,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, Command},
     sync::{Mutex, mpsc},
+    time::Instant,
 };
 
 use super::{
@@ -29,7 +37,10 @@ use super::{
 use crate::{
     control::ExecutionMode,
     desktop::Observation,
-    models::{Brain, BrainEvent, BrainInput, Ctx, Input, ModelError, Output, ProfileConfig},
+    models::{
+        Brain, BrainEvent, BrainInput, CompactTrigger, Compaction, CompactionEvent, Ctx, Input,
+        ModelError, Output, ProfileConfig,
+    },
 };
 
 pub(crate) const DEFAULT_MODEL: &str = "claude-haiku-5-5";
@@ -39,6 +50,12 @@ const DEFAULT_VISION_EDGE: u32 = 1568;
 const SEMANTIC_INTENTS: [&str; 4] = ["launch_app", "focus_window", "open_url", "clipboard_paste"];
 const DEFAULT_EFFORT: &str = "low";
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+/// A conversation that heard no command for this long starts over with the
+/// next one. `DESKDIVE_CLAUDE_IDLE_MINUTES` overrides it; 0 never expires.
+pub(crate) const CONVERSATION_IDLE_LIMIT: Duration = Duration::from_secs(10 * 60);
+/// The version of the sidecar protocol in `sidecar/claude/agent.mjs`.
+const SIDECAR_PROTOCOL: u64 = 2;
+const OUTDATED_SIDECAR: &str = "The Claude agent sidecar is out of date. Run scripts/install-claude-agent.sh again.";
 
 const SYSTEM: &str = "\
 You are DeskDive, a voice-driven assistant that operates the user's computer \
@@ -231,6 +248,39 @@ fn sidecar_script() -> Option<PathBuf> {
     installed.is_file().then_some(installed)
 }
 
+/// Optional standing instructions from the user, next to the config file. Read
+/// once per conversation. `DESKDIVE_CLAUDE_INSTRUCTIONS` names another file.
+fn instructions_file() -> Option<PathBuf> {
+    std::env::var_os("DESKDIVE_CLAUDE_INSTRUCTIONS")
+        .map(PathBuf::from)
+        .or_else(|| crate::config::default_config_dir().map(|dir| dir.join("instructions.md")))
+}
+
+/// A missing or empty file adds nothing. Anything else is the user's own text.
+fn read_instructions(path: Option<&Path>) -> Option<String> {
+    let path = path?;
+    match std::fs::read_to_string(path) {
+        Ok(text) if !text.trim().is_empty() => Some(text.trim().to_owned()),
+        Ok(_) => None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "Cannot read the Claude instructions");
+            None
+        }
+    }
+}
+
+fn idle_limit() -> Option<Duration> {
+    match std::env::var("DESKDIVE_CLAUDE_IDLE_MINUTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+    {
+        Some(minutes) if minutes <= 0. || !minutes.is_finite() => None,
+        Some(minutes) => Some(Duration::from_secs_f64(minutes * 60.)),
+        None => Some(CONVERSATION_IDLE_LIMIT),
+    }
+}
+
 struct Settings {
     model: String,
     effort: String,
@@ -240,6 +290,11 @@ struct Settings {
     launch: Launch,
     voice: Option<Voice>,
     usage: UsageMeter,
+    /// None keeps a conversation until the session stops.
+    idle_limit: Option<Duration>,
+    instructions: Option<PathBuf>,
+    /// Tokens at which the SDK compacts on its own, when not its default.
+    compact_window: Option<u64>,
 }
 
 struct Sidecar {
@@ -260,6 +315,8 @@ impl Sidecar {
     }
 }
 
+/// One DeskDive session's conversation with Claude. It outlives the streams
+/// the owner opens on it; each stream holds the lock while it runs.
 #[derive(Default)]
 struct Session {
     epoch: HttpEpoch,
@@ -271,12 +328,39 @@ struct Session {
     outstanding: VecDeque<String>,
     /// A turn is running in the sidecar.
     busy: bool,
-    /// The next turn_end belongs to an interrupted turn and must not finish this one.
-    interrupted: bool,
+    /// Interrupts sent and not yet answered. Until the last answer every line
+    /// belongs to a stopped turn.
+    interrupts: u32,
     user: Option<String>,
     answer: String,
     /// The latest assistant message, the one spoken when the turn ends.
     last: String,
+    /// When the conversation last heard a command or finished one.
+    active_at: Option<Instant>,
+}
+
+impl Session {
+    fn quiet(&self) -> bool {
+        !self.busy && self.outstanding.is_empty() && self.interrupts == 0
+    }
+
+    fn expired(&self, limit: Option<Duration>) -> bool {
+        self.sidecar.is_some()
+            && self.quiet()
+            && limit.zip(self.active_at).is_some_and(|(limit, at)| at.elapsed() >= limit)
+    }
+
+    /// The next message starts a new conversation. Dropping the sidecar kills it.
+    fn end_conversation(&mut self) {
+        self.sidecar = None;
+        self.busy = false;
+        self.outstanding.clear();
+        self.interrupts = 0;
+        self.user = None;
+        self.answer.clear();
+        self.last.clear();
+        self.active_at = None;
+    }
 }
 
 #[derive(Clone)]
@@ -289,9 +373,86 @@ fn invalid() -> ModelError {
     ModelError::Protocol("Invalid Claude agent message".into())
 }
 
+/// The first line of a conversation. It comes once per sidecar, so a second
+/// "Claude agent ready" in the log means Claude started afresh.
+fn ready(session: &mut Session, line: &Value) -> Result<(), ModelError> {
+    if line["protocol"].as_u64() != Some(SIDECAR_PROTOCOL) {
+        session.end_conversation();
+        return Err(ModelError::Unavailable(OUTDATED_SIDECAR.into()));
+    }
+    tracing::info!(
+        model = line["model"].as_str().unwrap_or_default(),
+        conversation = line["session"].as_str().unwrap_or_default(),
+        "Claude agent ready"
+    );
+    Ok(())
+}
+
+fn compact_trigger(line: &Value) -> CompactTrigger {
+    if line["trigger"] == "auto" {
+        CompactTrigger::Auto
+    } else {
+        CompactTrigger::Manual
+    }
+}
+
+fn compaction(line: &Value) -> Result<Compaction, String> {
+    if line["ok"] != true {
+        return Err(line["error"]
+            .as_str()
+            .filter(|e| !e.trim().is_empty())
+            .unwrap_or("The conversation was not compacted")
+            .to_owned());
+    }
+    Ok(Compaction {
+        trigger: compact_trigger(line),
+        summary: line["summary"].as_str().unwrap_or_default().trim().to_owned(),
+        pre_tokens: line["pre_tokens"].as_u64(),
+        post_tokens: line["post_tokens"].as_u64(),
+    })
+}
+
+fn log_compaction(result: &Result<Compaction, String>) {
+    match result {
+        Ok(c) => tracing::info!(
+            trigger = ?c.trigger,
+            pre_tokens = c.pre_tokens.unwrap_or_default(),
+            post_tokens = c.post_tokens.unwrap_or_default(),
+            summary = %c.summary,
+            "Claude compacted the conversation"
+        ),
+        Err(error) => tracing::warn!(%error, "Claude could not compact the conversation"),
+    }
+}
+
+/// How long a requested compaction may take, from the request to the summary.
+const COMPACT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const NOTHING_TO_COMPACT: &str = "There is no conversation with Claude to compact yet";
+
 enum Next {
     Input(Option<BrainInput>),
     Line(Option<Value>),
+}
+
+/// Stops the running turn when the owner drops a stream in the middle of it,
+/// for a pause or an interruption, so Claude does not keep working unseen.
+struct Release {
+    agent: ClaudeAgent,
+    session: Arc<Mutex<Session>>,
+}
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let agent = self.agent.clone();
+        let session = self.session.clone();
+        runtime.spawn(async move {
+            let mut guard = session.lock().await;
+            agent.halt(&mut guard).await;
+        });
+    }
 }
 
 impl ClaudeAgent {
@@ -300,6 +461,16 @@ impl ClaudeAgent {
         motor: MotorMode,
         vision: Vision,
         blocks: bool,
+    ) -> Result<Self, ModelError> {
+        Self::with_launch(profile, motor, vision, blocks, Launch::resolve())
+    }
+
+    fn with_launch(
+        profile: &ProfileConfig,
+        motor: MotorMode,
+        vision: Vision,
+        blocks: bool,
+        launch: Launch,
     ) -> Result<Self, ModelError> {
         let effort = profile
             .reasoning_effort
@@ -326,12 +497,33 @@ impl ClaudeAgent {
                 motor,
                 vision,
                 blocks,
-                launch: Launch::resolve(),
+                launch,
                 voice: Voice::resolve(),
                 usage: UsageMeter::default(),
+                idle_limit: idle_limit(),
+                instructions: instructions_file(),
+                compact_window: std::env::var("DESKDIVE_CLAUDE_COMPACT_WINDOW")
+                    .ok()
+                    .and_then(|v| v.trim().parse().ok())
+                    .filter(|tokens| *tokens >= 100_000),
             }),
             sessions: Arc::default(),
         })
+    }
+
+    /// The standing instructions of a new conversation: DeskDive's rules, the
+    /// user's own file, then the session's reference data.
+    fn system_prompt(&self, prefix: &str) -> String {
+        let mut system = SYSTEM.to_owned();
+        if let Some(own) = read_instructions(self.settings.instructions.as_deref()) {
+            system.push_str("\n\nThe user's own standing instructions:\n");
+            system.push_str(&own);
+        }
+        if !prefix.trim().is_empty() {
+            system.push_str("\n\n");
+            system.push_str(prefix);
+        }
+        system
     }
 
     async fn spawn(&self, epoch: &HttpEpoch, mode: ExecutionMode) -> Result<Sidecar, ModelError> {
@@ -397,26 +589,23 @@ impl ClaudeAgent {
                 json!({"name":d["name"],"description":d["description"],"parameters":parameters})
             })
             .collect();
-        let system = if epoch.prefix.trim().is_empty() {
-            SYSTEM.to_owned()
-        } else {
-            format!("{SYSTEM}\n\n{}", epoch.prefix)
-        };
         let mut sidecar = Sidecar {
             _child: child,
             stdin,
             lines,
             mode,
         };
-        sidecar
-            .send(json!({
-                "type":"init",
-                "model":settings.model,
-                "effort":settings.effort,
-                "system":system,
-                "tools":tools,
-            }))
-            .await?;
+        let mut init = json!({
+            "type":"init",
+            "model":settings.model,
+            "effort":settings.effort,
+            "system":self.system_prompt(&epoch.prefix),
+            "tools":tools,
+        });
+        if let Some(tokens) = settings.compact_window {
+            init["compact_window"] = json!(tokens);
+        }
+        sidecar.send(init).await?;
         Ok(sidecar)
     }
 
@@ -427,12 +616,58 @@ impl ClaudeAgent {
     ) -> Result<&'a mut Sidecar, ModelError> {
         if session.sidecar.as_ref().is_some_and(|s| s.mode != mode) {
             // The tool set depends on the mode. Start over with the new one.
-            session.sidecar = None;
+            tracing::info!("Claude conversation restarts for a different tool set");
+            session.end_conversation();
         }
         if session.sidecar.is_none() {
             session.sidecar = Some(self.spawn(&session.epoch, mode).await?);
         }
         Ok(session.sidecar.as_mut().unwrap())
+    }
+
+    /// Stops a turn that no stream follows any more. The conversation stays;
+    /// what the stopped turn still sends is dropped until the sidecar confirms.
+    async fn halt(&self, session: &mut Session) {
+        if session.busy || !session.outstanding.is_empty() {
+            if let Some(sidecar) = session.sidecar.as_mut() {
+                match sidecar.send(json!({"type":"interrupt"})).await {
+                    Ok(()) => session.interrupts += 1,
+                    Err(_) => session.end_conversation(),
+                }
+            }
+            tracing::info!("Claude turn stopped; the conversation stays");
+            session.busy = false;
+            session.outstanding.clear();
+            session.user = None;
+            session.answer.clear();
+            session.last.clear();
+            session.epoch.abort_staged();
+        }
+    }
+
+    /// Ends the conversation after the idle limit if nothing else did. The next
+    /// command checks too; this only frees the process sooner.
+    fn expire_later(&self, session: &Arc<Mutex<Session>>) {
+        let Some(limit) = self.settings.idle_limit else {
+            return;
+        };
+        let session = Arc::downgrade(session);
+        tokio::spawn(async move {
+            tokio::time::sleep(limit).await;
+            let Some(session) = session.upgrade() else {
+                return;
+            };
+            // A stream that holds the lock checks on its next command.
+            if let Ok(mut session) = session.try_lock()
+                && session.expired(Some(limit))
+            {
+                tracing::info!(
+                    idle_minutes = limit.as_secs() / 60,
+                    "Claude conversation ended after a quiet spell"
+                );
+                session.end_conversation();
+            }
+        });
     }
 
     /// Newer generations supersede older work. Stop whatever the sidecar was doing.
@@ -444,14 +679,7 @@ impl ClaudeAgent {
             return Err(ModelError::Cancelled);
         }
         if session.generation != Some(ctx.generation_id) {
-            if session.busy || !session.outstanding.is_empty() {
-                if let Some(sidecar) = session.sidecar.as_mut() {
-                    sidecar.send(json!({"type":"interrupt"})).await?;
-                    session.interrupted = true;
-                }
-            }
-            session.busy = false;
-            session.outstanding.clear();
+            self.halt(session).await;
             session.scene = Scene::default();
             session.user = None;
             session.answer.clear();
@@ -533,6 +761,10 @@ impl ClaudeAgent {
             } => *screen = Some((observation, scene_revision)),
             BrainInput::Text(text) => {
                 drain(screen);
+                if session.expired(self.settings.idle_limit) {
+                    tracing::info!("Claude conversation was quiet too long; starting a new one");
+                    session.end_conversation();
+                }
                 let mode = session.epoch.mode();
                 let image = self.frame(session, screen).await?;
                 self.sidecar(session, mode)
@@ -541,6 +773,7 @@ impl ClaudeAgent {
                     .await?;
                 session.epoch.accepted(events).await?;
                 session.busy = true;
+                session.active_at = Some(Instant::now());
                 session.user = Some(text);
                 session.answer.clear();
                 session.last.clear();
@@ -585,6 +818,81 @@ impl ClaudeAgent {
         Ok(())
     }
 
+    /// Asks the sidecar to compact and waits for its summary. Lines of a turn
+    /// that was stopped earlier are settled first.
+    async fn compact_session(&self, session: &mut Session) -> Result<Compaction, ModelError> {
+        if session.expired(self.settings.idle_limit) {
+            session.end_conversation();
+        }
+        if session.sidecar.is_none() {
+            return Err(ModelError::Unavailable(NOTHING_TO_COMPACT.into()));
+        }
+        self.halt(session).await;
+        let deadline = Instant::now() + COMPACT_TIMEOUT;
+        let mut asked = false;
+        loop {
+            let Some(sidecar) = session.sidecar.as_mut() else {
+                return Err(ModelError::Unavailable("Claude agent stopped".into()));
+            };
+            if !asked && session.interrupts == 0 {
+                tracing::info!("Asking Claude to compact the conversation");
+                if let Err(error) = sidecar.send(json!({"type":"compact"})).await {
+                    session.end_conversation();
+                    return Err(error);
+                }
+                asked = true;
+            }
+            let line = match tokio::time::timeout_at(deadline, sidecar.lines.recv()).await {
+                Err(_) => return Err(ModelError::DeadlineExceeded),
+                Ok(None) => {
+                    session.end_conversation();
+                    return Err(ModelError::Unavailable("Claude agent exited".into()));
+                }
+                Ok(Some(line)) => line,
+            };
+            match line["type"].as_str() {
+                Some("ready") => ready(session, &line)?,
+                Some("interrupted") => {
+                    self.record_usage(&line);
+                    session.interrupts = session.interrupts.saturating_sub(1);
+                }
+                Some("turn_end") => self.record_usage(&line),
+                Some("tool_call") => {
+                    let id = line["id"].as_str().unwrap_or_default();
+                    let feedback = tools::feedback::<()>(&Err(ModelError::Cancelled.into()));
+                    sidecar
+                        .send(json!({"type":"tool_result","id":id,"result":feedback,"is_error":true}))
+                        .await?;
+                }
+                Some("compact_end") => {
+                    self.record_usage(&line);
+                    let result = compaction(&line);
+                    log_compaction(&result);
+                    if asked && compact_trigger(&line) == CompactTrigger::Manual {
+                        session.active_at = Some(Instant::now());
+                        return result.map_err(ModelError::Unavailable);
+                    }
+                }
+                Some("error") => {
+                    session.end_conversation();
+                    return Err(ModelError::Unavailable(format!(
+                        "Claude agent: {}",
+                        line["message"].as_str().unwrap_or("unknown error")
+                    )));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn record_usage(&self, line: &Value) {
+        if let Some(usage) = line.get("usage").filter(|u| u.is_object()) {
+            let mut usage = usage.clone();
+            anthropic::usage(&mut usage);
+            self.settings.usage.record(&usage);
+        }
+    }
+
     async fn on_line(
         &self,
         ctx: &Ctx,
@@ -592,14 +900,10 @@ impl ClaudeAgent {
         line: Value,
         events: &Events<BrainEvent>,
     ) -> Result<(), ModelError> {
+        let stale = session.interrupts > 0;
         match line["type"].as_str() {
-            Some("ready") => {
-                tracing::info!(
-                    model = line["model"].as_str().unwrap_or_default(),
-                    "Claude agent ready"
-                );
-            }
-            Some("text") if !session.interrupted => {
+            Some("ready") => ready(session, &line)?,
+            Some("text") if !stale => {
                 let text = line["text"].as_str().ok_or_else(invalid)?;
                 let delta = if session.answer.is_empty() {
                     text.to_owned()
@@ -617,7 +921,7 @@ impl ClaudeAgent {
                 let name = line["name"].as_str().ok_or_else(invalid)?.to_owned();
                 let args = line["args"].clone();
                 tracing::info!(%id, %name, %args, "Claude step");
-                let checked = if session.interrupted {
+                let checked = if stale {
                     Err(ModelError::Cancelled.into())
                 } else if !tool_allowed(&name, session.epoch.mode(), self.settings.blocks) {
                     Err(
@@ -644,24 +948,31 @@ impl ClaudeAgent {
                     }
                 }
             }
+            Some("interrupted") => {
+                self.record_usage(&line);
+                session.interrupts = session.interrupts.saturating_sub(1);
+                tracing::debug!("Claude agent confirmed the interrupt");
+            }
             Some("turn_end") => {
+                self.record_usage(&line);
+                if stale {
+                    // It ended before the interrupt arrived. The answer to the
+                    // interrupt still follows.
+                    return Ok(());
+                }
                 tracing::info!(
                     cost_usd = line["cost_usd"].as_f64().unwrap_or_default(),
+                    conversation_usd = line["session_cost_usd"].as_f64().unwrap_or_default(),
                     "Claude turn ended"
                 );
                 tracing::debug!(%line, "Claude agent turn end");
-                if let Some(usage) = line.get("usage").filter(|u| u.is_object()) {
-                    let mut usage = usage.clone();
-                    anthropic::usage(&mut usage);
-                    self.settings.usage.record(&usage);
-                }
-                if std::mem::take(&mut session.interrupted) {
-                    return Ok(());
-                }
                 session.busy = false;
                 session.outstanding.clear();
+                session.active_at = Some(Instant::now());
                 if line["ok"] != true {
                     session.epoch.abort_staged();
+                    // The SDK retries what can be retried. Start the next command afresh.
+                    session.end_conversation();
                     return Err(ModelError::Unavailable(format!(
                         "Claude agent turn failed: {}",
                         line["error"].as_str().unwrap_or("unknown error")
@@ -690,8 +1001,28 @@ impl ClaudeAgent {
                 }
                 session.epoch.finished(events).await?;
             }
+            Some("compact_start") => {
+                let trigger = compact_trigger(&line);
+                tracing::info!(?trigger, "Claude is compacting the conversation");
+                // A manual one here was asked for by a compact call that gave up.
+                if trigger == CompactTrigger::Auto && !stale {
+                    events
+                        .emit(BrainEvent::Compaction(CompactionEvent::Started(trigger)))
+                        .await?;
+                }
+            }
+            Some("compact_end") => {
+                self.record_usage(&line);
+                let result = compaction(&line);
+                log_compaction(&result);
+                if compact_trigger(&line) == CompactTrigger::Auto {
+                    events
+                        .emit(BrainEvent::Compaction(CompactionEvent::Finished(result)))
+                        .await?;
+                }
+            }
             Some("error") => {
-                session.sidecar = None;
+                session.end_conversation();
                 return Err(ModelError::Unavailable(format!(
                     "Claude agent: {}",
                     line["message"].as_str().unwrap_or("unknown error")
@@ -711,6 +1042,49 @@ impl Brain for ClaudeAgent {
         })
     }
 
+    fn end_conversation<'a>(&'a self, session_id: &'a str) -> futures::future::BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let Some(shared) = self.sessions.lock().await.get(session_id).cloned() else {
+                return;
+            };
+            // The owner has dropped its streams, so the lock is free or about to be.
+            match tokio::time::timeout(Duration::from_secs(2), shared.lock()).await {
+                Ok(mut session) => {
+                    if session.sidecar.is_some() {
+                        tracing::info!("Claude conversation ended by the user");
+                    }
+                    session.end_conversation();
+                }
+                Err(_) => {
+                    // Something still holds it. Forget the session instead; its
+                    // sidecar dies when the last holder lets go.
+                    tracing::warn!("Claude conversation ended while busy; dropping the session");
+                    self.sessions.lock().await.remove(session_id);
+                }
+            }
+        })
+    }
+
+    fn compact<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> futures::future::BoxFuture<'a, Result<Compaction, ModelError>> {
+        Box::pin(async move {
+            let shared = self
+                .sessions
+                .lock()
+                .await
+                .get(session_id)
+                .cloned()
+                .ok_or_else(|| ModelError::Unavailable(NOTHING_TO_COMPACT.into()))?;
+            // The owner compacts only between commands, so nothing should hold it.
+            let mut session = tokio::time::timeout(Duration::from_secs(2), shared.lock())
+                .await
+                .map_err(|_| ModelError::Unavailable("Claude is busy with a command".into()))?;
+            self.compact_session(&mut session).await
+        })
+    }
+
     fn usage(&self) -> Usage {
         self.settings.usage.snapshot()
     }
@@ -718,14 +1092,22 @@ impl Brain for ClaudeAgent {
     fn open(&self, ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
         let agent = self.clone();
         output(ctx.clone(), move |events| async move {
-            let session = agent
+            let shared = agent
                 .sessions
                 .lock()
                 .await
                 .entry(ctx.session_id.clone())
                 .or_default()
                 .clone();
-            let mut session = session.lock_owned().await;
+            // Declared before the guard, so it runs after the lock is released.
+            let _release = Release {
+                agent: agent.clone(),
+                session: shared.clone(),
+            };
+            let mut session = shared.clone().lock_owned().await;
+            // Holding the lock means no other stream follows the conversation,
+            // so a turn still running belongs to a stream that was dropped.
+            agent.halt(&mut session).await;
             agent.enter(&mut session, &ctx).await?;
             let mut input = Box::pin(input.peekable());
             let mut screen = None;
@@ -750,13 +1132,15 @@ impl Brain for ClaudeAgent {
                             .await?
                     }
                     Next::Line(None) => {
-                        session.sidecar = None;
-                        session.busy = false;
-                        session.outstanding.clear();
+                        session.end_conversation();
                         return Err(ModelError::Unavailable("Claude agent exited".into()));
                     }
                     Next::Line(Some(line)) => {
-                        agent.on_line(&ctx, &mut session, line, &events).await?
+                        let finished = line["type"] == "turn_end";
+                        agent.on_line(&ctx, &mut session, line, &events).await?;
+                        if finished && session.quiet() {
+                            agent.expire_later(&shared);
+                        }
                     }
                 }
             }
@@ -814,6 +1198,244 @@ mod tests {
         wav.extend([1, 0, 0xff, 0xff]);
         assert_eq!(wav_pcm(&wav).unwrap(), vec![1, -1]);
         assert!(wav_pcm(b"nope").is_err());
+    }
+
+    /// A stand-in for agent.mjs that answers with canned protocol lines and
+    /// counts how many times it was started.
+    #[cfg(unix)]
+    const FAKE_SIDECAR: &str = r#"
+echo spawn >> "$0.spawns"
+ready=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"init"'*) printf '%s\n' "$line" > "$0.init" ;;
+    *'"type":"user"'*)
+      if [ $ready = 0 ]; then
+        ready=1
+        printf '%s\n' '{"type":"ready","protocol":PROTOCOL,"model":"fake","session":"conversation-1"}'
+      fi
+      case "$line" in
+        *slow*) ;;
+        *long*) printf '%s\n' \
+          '{"type":"compact_start","trigger":"auto"}' \
+          '{"type":"compact_end","trigger":"auto","ok":true,"summary":"Earlier work.","pre_tokens":5000,"post_tokens":300,"error":null}' \
+          '{"type":"text","text":"done"}' \
+          '{"type":"turn_end","ok":true,"cost_usd":0,"usage":null,"error":null}' ;;
+        *) printf '%s\n' \
+          '{"type":"text","text":"done"}' \
+          '{"type":"turn_end","ok":true,"cost_usd":0,"usage":null,"error":null}' ;;
+      esac ;;
+    *'"type":"interrupt"'*) echo interrupt >> "$0.interrupts"; printf '%s\n' \
+      '{"type":"text","text":"stale"}' \
+      '{"type":"interrupted","cost_usd":null,"usage":null}' ;;
+    *'"type":"compact"'*) printf '%s\n' \
+      '{"type":"compact_start","trigger":"manual"}' \
+      '{"type":"compact_end","trigger":"manual","ok":true,"summary":"We drew a circle.","pre_tokens":900,"post_tokens":100,"error":null}' ;;
+  esac
+done
+"#;
+
+    #[cfg(unix)]
+    fn fake(dir: &Path, protocol: u64) -> ClaudeAgent {
+        let script = dir.join("agent.sh");
+        std::fs::write(&script, FAKE_SIDECAR.replace("PROTOCOL", &protocol.to_string())).unwrap();
+        let mut agent = ClaudeAgent::with_launch(
+            &profile(None, None),
+            MotorMode::Direct,
+            Vision::default(),
+            false,
+            Launch {
+                node: Some("/bin/sh".into()),
+                script: Some(script),
+            },
+        )
+        .unwrap();
+        let settings = Arc::get_mut(&mut agent.settings).unwrap();
+        // Never the user's own file or voice.
+        settings.instructions = None;
+        settings.voice = None;
+        settings.idle_limit = Some(CONVERSATION_IDLE_LIMIT);
+        agent
+    }
+
+    #[cfg(unix)]
+    fn spawns(dir: &Path) -> usize {
+        std::fs::read_to_string(dir.join("agent.sh.spawns")).map_or(0, |s| s.lines().count())
+    }
+
+    fn ctx(generation_id: u64) -> Ctx {
+        Ctx {
+            budget: None,
+            memory: Default::default(),
+            execution_mode: ExecutionMode::default(),
+            command_origin: None,
+            session_id: "session".into(),
+            generation_id,
+            deadline: Instant::now() + Duration::from_secs(20),
+            cancellation_token: Default::default(),
+        }
+    }
+
+    /// One command: its events up to Finished, or the error that ended it.
+    async fn command(
+        agent: &ClaudeAgent,
+        generation_id: u64,
+        text: &str,
+    ) -> Result<Vec<BrainEvent>, ModelError> {
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        tx.unbounded_send(BrainInput::Text(text.into())).unwrap();
+        let mut output = agent.open(ctx(generation_id), rx.boxed());
+        let mut events = Vec::new();
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(10), output.next())
+                .await
+                .expect("the fake sidecar answers")
+                .expect("the stream ends with Finished")?;
+            let finished = event == BrainEvent::Finished;
+            events.push(event);
+            if finished {
+                return Ok(events);
+            }
+        }
+    }
+
+    fn said(events: &[BrainEvent], text: &str) -> bool {
+        events.contains(&BrainEvent::TextDelta(text.into()))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn commands_of_one_session_share_one_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = fake(dir.path(), SIDECAR_PROTOCOL);
+        assert!(said(&command(&agent, 1, "draw a circle").await.unwrap(), "done"));
+        assert!(said(&command(&agent, 2, "great, delete it").await.unwrap(), "done"));
+        assert!(said(&command(&agent, 3, "and again").await.unwrap(), "done"));
+        assert_eq!(spawns(dir.path()), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stopping_the_session_starts_a_new_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = fake(dir.path(), SIDECAR_PROTOCOL);
+        command(&agent, 1, "draw a circle").await.unwrap();
+        agent.end_conversation("session").await;
+        command(&agent, 2, "draw a square").await.unwrap();
+        assert_eq!(spawns(dir.path()), 2);
+        // Another session's stop leaves this conversation alone.
+        agent.end_conversation("other").await;
+        command(&agent, 3, "and again").await.unwrap();
+        assert_eq!(spawns(dir.path()), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_quiet_spell_starts_a_new_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = fake(dir.path(), SIDECAR_PROTOCOL);
+        Arc::get_mut(&mut agent.settings).unwrap().idle_limit = Some(Duration::ZERO);
+        command(&agent, 1, "draw a circle").await.unwrap();
+        command(&agent, 2, "delete it").await.unwrap();
+        assert_eq!(spawns(dir.path()), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dropped_turn_is_stopped_and_its_lines_never_reach_the_next_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = fake(dir.path(), SIDECAR_PROTOCOL);
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        tx.unbounded_send(BrainInput::Text("a slow task".into()))
+            .unwrap();
+        let mut output = agent.open(ctx(1), rx.boxed());
+        // The turn starts and keeps running; nothing comes back.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), output.next())
+                .await
+                .is_err()
+        );
+        drop(output);
+        let events = command(&agent, 2, "delete it").await.unwrap();
+        assert!(said(&events, "done") && !said(&events, "stale"), "{events:?}");
+        let interrupts = std::fs::read_to_string(dir.path().join("agent.sh.interrupts")).unwrap();
+        assert_eq!(interrupts.lines().count(), 1);
+        assert_eq!(spawns(dir.path()), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn compacts_between_commands_and_keeps_the_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = fake(dir.path(), SIDECAR_PROTOCOL);
+        assert!(agent.compact("session").await.is_err());
+        command(&agent, 1, "draw a circle").await.unwrap();
+        let compaction = agent.compact("session").await.unwrap();
+        assert_eq!(
+            compaction,
+            Compaction {
+                trigger: CompactTrigger::Manual,
+                summary: "We drew a circle.".into(),
+                pre_tokens: Some(900),
+                post_tokens: Some(100),
+            }
+        );
+        assert!(said(&command(&agent, 2, "delete it").await.unwrap(), "done"));
+        assert_eq!(spawns(dir.path()), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reports_compaction_in_the_middle_of_a_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = fake(dir.path(), SIDECAR_PROTOCOL);
+        let events = command(&agent, 1, "a long task").await.unwrap();
+        let started = BrainEvent::Compaction(CompactionEvent::Started(CompactTrigger::Auto));
+        let finished = BrainEvent::Compaction(CompactionEvent::Finished(Ok(Compaction {
+            trigger: CompactTrigger::Auto,
+            summary: "Earlier work.".into(),
+            pre_tokens: Some(5000),
+            post_tokens: Some(300),
+        })));
+        let at = |wanted: &BrainEvent| events.iter().position(|e| e == wanted);
+        assert!(at(&started) < at(&finished) && at(&finished).is_some(), "{events:?}");
+        assert!(at(&finished) < at(&BrainEvent::TextDelta("done".into())));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_outdated_sidecar_says_how_to_update_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = fake(dir.path(), 1);
+        let error = command(&agent, 1, "draw a circle").await.unwrap_err();
+        assert!(error.to_string().contains("out of date"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_users_instructions_follow_the_system_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = fake(dir.path(), SIDECAR_PROTOCOL);
+        let own = dir.path().join("instructions.md");
+        std::fs::write(&own, "Always answer in French.\n").unwrap();
+        Arc::get_mut(&mut agent.settings).unwrap().instructions = Some(own);
+        command(&agent, 1, "hello").await.unwrap();
+        let init: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join("agent.sh.init")).unwrap())
+                .unwrap();
+        let system = init["system"].as_str().unwrap();
+        assert!(system.starts_with(SYSTEM));
+        assert!(system.ends_with("The user's own standing instructions:\nAlways answer in French."));
+    }
+
+    #[test]
+    fn missing_or_empty_instructions_add_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("instructions.md");
+        assert_eq!(read_instructions(Some(&path)), None);
+        std::fs::write(&path, "  \n").unwrap();
+        assert_eq!(read_instructions(Some(&path)), None);
+        assert_eq!(read_instructions(None), None);
     }
 
     #[test]
