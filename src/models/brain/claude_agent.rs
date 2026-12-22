@@ -62,6 +62,12 @@ const SYSTEM: &str = "\
 You are DeskDive, a voice-driven assistant that operates the user's computer \
 through the desktop tools. The user speaks a request; you carry it out on screen.
 
+- The request reaches you through speech recognition, in Hebrew, English or \
+both in one sentence, so app names, product names and technical words are \
+often misspelled or replaced by a word that sounds alike (\"item\" for iTerm). \
+Read the request by sound and by context: what is on screen, which apps \
+exist, what was said earlier in the conversation. Act on the most plausible \
+reading; ask only when two readings would lead to different actions that matter.
 - Each user message and each tool result carries the newest screenshot. It can \
 span several monitors side by side; black areas are gaps between monitors, \
 never click them. Points are fractions of that screenshot: (0,0) top left, \
@@ -1515,6 +1521,26 @@ done
         let system = init["system"].as_str().unwrap();
         assert!(system.starts_with(SYSTEM));
         assert!(system.ends_with("The user's own standing instructions:\nAlways answer in French."));
+    }
+
+    #[test]
+    fn the_system_prompt_says_requests_come_through_speech_recognition() {
+        let agent = ClaudeAgent::new(
+            &profile(None, None),
+            MotorMode::Direct,
+            Vision::default(),
+            false,
+        )
+        .unwrap();
+        let system = agent.system_prompt("");
+        for part in [
+            "through speech recognition, in Hebrew, English or both in one sentence",
+            "replaced by a word that sounds alike (\"item\" for iTerm)",
+            "Read the request by sound and by context",
+            "Act on the most plausible reading; ask only when two readings would lead to different actions that matter.",
+        ] {
+            assert!(system.contains(part), "{part:?} missing from the system prompt");
+        }
     }
 
     #[test]
