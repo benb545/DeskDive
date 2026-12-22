@@ -56,9 +56,9 @@ const BATCH: f32 = 0.34;
 const FIRST_DELAY: f32 = 0.08;
 // Motion.
 const SLIDE: f32 = 0.32;
-const POP_FROM: f32 = 0.6;
-const POP_RESPONSE: f32 = 0.36;
-const POP_DAMPING: f32 = 0.62;
+pub(super) const POP_FROM: f32 = 0.6;
+pub(super) const POP_RESPONSE: f32 = 0.36;
+pub(super) const POP_DAMPING: f32 = 0.62;
 const POP_FADE: f32 = 0.16;
 const POP_SETTLE: f32 = 0.6;
 const REVISE: f32 = 0.18;
@@ -217,7 +217,7 @@ impl Tween {
 }
 
 /// The scale of a popping word: from small to one, with a little overshoot.
-fn pop_scale(t: f32) -> f32 {
+pub(super) fn pop_scale(t: f32) -> f32 {
     if t >= POP_SETTLE {
         return 1.;
     }

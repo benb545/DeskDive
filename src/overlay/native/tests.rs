@@ -3413,6 +3413,50 @@ fn a_final_caption_waits_for_a_locked_inbox_instead_of_being_lost() {
     assert_eq!(overlay.shared.feedback.lock().unwrap().drain(0).len(), 1);
 }
 
+/// Live timing from the daemon log: the pause's interim transcript came 2 ms
+/// before the final one and the command started at once. Both captions can
+/// be in the inbox when Running is presented, or the interim may never get
+/// in (the producer tries a busy inbox once) and the final arrives after
+/// Running is shown. Either way the final is shown and held.
+#[tokio::test(start_paused = true)]
+async fn a_final_caption_drained_after_work_started_is_shown_and_held() {
+    for interim in [true, false] {
+        let mut hud = live_hud();
+        show(&mut hud, PillState::Listening);
+        run_for(&mut hud, CAPTION_FRAME).await;
+        let final_caption = caption("Claude open the calendar", 4, CaptionAddress::Addressed, true);
+        if interim {
+            feedback(
+                &hud,
+                7,
+                1,
+                caption("Claude open the calendar", 2, CaptionAddress::Addressed, false),
+            );
+            feedback(&hud, 7, 2, final_caption);
+            show(&mut hud, PillState::Running);
+        } else {
+            show(&mut hud, PillState::Running);
+            run_for(&mut hud, CAPTION_FRAME).await;
+            assert!(!hud.captions.active());
+            feedback(&hud, 7, 2, final_caption);
+        }
+        assert_eq!(hud.scene.as_ref().unwrap().pill, PillState::Running);
+        run_for(&mut hud, Duration::from_millis(400)).await;
+        let held: Vec<String> = hud
+            .captions
+            .visible_text()
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        assert_eq!(held.last().map(String::as_str), Some("calendar"), "interim {interim}");
+        run_for(&mut hud, Duration::from_millis(800)).await;
+        assert_eq!(hud.captions.visible_text(), held, "interim {interim}");
+        // Held 1.5 s once its words are in, then gone.
+        run_for(&mut hud, Duration::from_millis(1800)).await;
+        assert!(!hud.captions.active(), "interim {interim}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_final_transcript_that_arrives_after_work_started_still_ends_the_caption() {
     let mut hud = live_hud();

@@ -8,7 +8,6 @@ use crate::control::CommandOutcome;
 
 /// How a speculative start ended, for the timeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // `speculate` mode comes in the next change.
 pub(super) enum Speculation {
     /// The final words were the interim ones: every held call ran.
     Confirmed,
@@ -165,21 +164,18 @@ impl Timelines {
         }
     }
 
-    #[allow(dead_code)] // `speculate` mode comes in the next change.
     pub fn speculating(&mut self) {
         if let Some(t) = &mut self.heard {
             t.speculative.get_or_insert(Instant::now());
         }
     }
 
-    #[allow(dead_code)] // `speculate` mode comes in the next change.
     pub fn held(&mut self) {
         if let Some(t) = self.heard.as_mut().or(self.command.as_mut()) {
             t.held += 1;
         }
     }
 
-    #[allow(dead_code)] // `speculate` mode comes in the next change.
     pub fn resolved(&mut self, outcome: Speculation) {
         if let Some(t) = self.heard.as_mut().or(self.command.as_mut())
             && t.speculative.is_some()

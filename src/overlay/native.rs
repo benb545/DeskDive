@@ -1158,8 +1158,9 @@ impl<S: Surfaces> Hud<S> {
                 && self.context.presentation == HudPresentation::None;
             let listening = open && pill == PillState::Listening;
             // The final transcript may arrive after work started; it still
-            // belongs to the caption on show.
-            let showing = open && shows_notice(&pill) && self.captions.active();
+            // belongs to this utterance, even when none of its interims got
+            // in (a busy inbox drops them and keeps only a frame's newest).
+            let showing = open && shows_notice(&pill);
             let (paint, widen) = match &mut cue.kind {
                 HudCueKind::Partial(text) => {
                     if !listening {

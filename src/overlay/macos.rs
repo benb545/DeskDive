@@ -19,6 +19,7 @@ type Wake = Arc<dyn Fn() + Send + Sync>;
 use tiny_skia::Pixmap;
 
 mod appkit;
+pub(crate) mod cards;
 use crate::desktop::macos::objc::Pool;
 use appkit::{Application, Windows};
 
@@ -251,6 +252,16 @@ impl Surfaces for Panels {
             }
         }
         let uploaded = !patches.is_empty();
+        // Cards keep clear of the visible Pill and Quick Panel.
+        let visible = |bounds: Rect, shape: Option<InputShape>| {
+            shape.map_or(bounds, |s| Rect {
+                x: bounds.x + s.rect.x,
+                y: bounds.y + s.rect.y,
+                ..s.rect
+            })
+        };
+        let panel_rect = u.panel.map(|(_, b)| visible(b, u.panel_input));
+        cards::observe(&displays, &dock, visible(u.pill_bounds, u.pill_input), panel_rect);
         let frame = Frame {
             screens,
             dock,

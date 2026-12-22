@@ -373,7 +373,9 @@ impl Brain for Gateway {
         let edge = self.vision_max_edge;
         let inputs = input.then(move |input| async move {
             Ok(match input {
-                BrainInput::FlushEpoch { .. } | BrainInput::RotateEpoch(_) => return Err(invalid_response()),
+                BrainInput::FlushEpoch { .. } | BrainInput::RotateEpoch(_) | BrainInput::Steer(_) => {
+                    return Err(invalid_response())
+                }
                 BrainInput::Text(text) => json!({"type":"text","text":text}),
                 BrainInput::Audio(pcm) => json!({"type":"audio","pcm":pcm}),
                 BrainInput::Observation {observation:o, scene_revision} => json!({

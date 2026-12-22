@@ -410,6 +410,10 @@ pub struct ControlConfig {
     pub speech_sensitivity: crate::config::SpeechSensitivity,
     /// Fork: `[control.early_start] mode`.
     pub early_start: crate::config::EarlyStartMode,
+    /// Fork: `[control.early_start] interim_ms`, 0 for none while speaking.
+    pub interim_ms: u64,
+    /// Fork: `[control] pointer_takeover`.
+    pub pointer_takeover: crate::config::PointerTakeover,
     pub max_session_micro_usd: Option<u64>,
     pub deadband_px: f64,
     /// Retained for source compatibility. Physical stop always uses 350 ms.
@@ -451,6 +455,8 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
             min_silence_ms: settings.min_silence_ms,
             speech_sensitivity: settings.speech_sensitivity,
             early_start: settings.early_start.mode,
+            interim_ms: settings.early_start.interim_ms,
+            pointer_takeover: settings.pointer_takeover,
             min_speech_ms: settings.min_speech_ms,
             max_session_micro_usd: settings.max_session_micro_usd,
             deadband_px: 6.,

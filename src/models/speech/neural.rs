@@ -48,6 +48,21 @@ const START_FRAMES: usize = 3;
 const MIN_SPEECH: usize = RATE * 7 / 20;
 /// How long a pause waits for an interim transcript still in flight.
 const INTERIM_WAIT: Duration = Duration::from_millis(300);
+/// Fork: interim transcripts while speaking (`early_start.interim_ms`) stop
+/// after this much of an utterance. Whisper's latency is flat up to here,
+/// and later words matter less to an early start than the first ones.
+const LIVE_SPAN: usize = RATE * 8;
+/// An interim taken while speaking ends at the quietest 20 ms of its last
+/// 300 ms, between words where there is a gap: whisper, given a clip that
+/// ends mid-word, sometimes loops on it for two seconds.
+const CUT_SEARCH: usize = RATE * 3 / 10;
+const CUT_WINDOW: usize = RATE / 50;
+/// An interim is taken while speaking only while the voice is this sure.
+/// Words score 0.85 to 0.96; after the last one the score sinks below 0.8
+/// within about 150 ms but stays above `SUSTAIN` for 200 to 900 ms, and a
+/// clip taken then only delays the pause's own request behind it (whisper
+/// serves one request at a time and finishes those it was told to drop).
+const LIVE_VOICE: f32 = 0.8;
 
 /// Earshot's probabilities, smoothed over a few frames.
 pub(super) struct Voice {
@@ -143,6 +158,25 @@ fn trimmed(samples: &[i16], quiet: usize) -> &[i16] {
     &samples[..samples.len() - quiet.saturating_sub(TAIL).min(samples.len())]
 }
 
+/// Where an interim taken while speaking should end: after the quietest
+/// 20 ms window of the last 300 ms, searched every 10 ms.
+pub(super) fn cut_point(samples: &[i16]) -> usize {
+    let energy = |end: usize| -> u64 {
+        samples[end - CUT_WINDOW..end]
+            .iter()
+            .map(|&s| (i64::from(s) * i64::from(s)) as u64)
+            .sum()
+    };
+    let end = samples.len();
+    if end < CUT_SEARCH + CUT_WINDOW {
+        return end;
+    }
+    (0..=CUT_SEARCH / (CUT_WINDOW / 2))
+        .map(|step| end - step * (CUT_WINDOW / 2))
+        .min_by_key(|&at| (energy(at), std::cmp::Reverse(at)))
+        .unwrap_or(end)
+}
+
 pub(super) fn segments(
     ctx: Ctx,
     mut pcm: Input<Pcm>,
@@ -157,6 +191,9 @@ pub(super) fn segments(
         let minimum = policy.minimum.max(MIN_SPEECH);
         let check = policy.check;
         let clock = policy.clock.take();
+        // Fork: samples of speech between interims while speaking, 0 for none.
+        let cadence = policy.interim;
+        let mut next_live = 0;
         let ago = |samples: usize| Duration::from_millis((samples / (RATE / 1000)) as u64);
         let mut voice = Voice::new();
         let mut pre_roll: VecDeque<i16> = VecDeque::with_capacity(PRE_ROLL + FRAME);
@@ -208,6 +245,8 @@ pub(super) fn segments(
                 began = consumed - pre_roll.len();
                 samples.extend(pre_roll.drain(..));
                 voiced = run * FRAME;
+                // The first one comes `cadence` after the onset.
+                next_live = samples.len() + cadence;
                 if let Some(clock) = &clock {
                     clock.began(ago(voiced));
                 }
@@ -317,6 +356,19 @@ pub(super) fn segments(
                 speculative = true;
                 hint.begin();
                 events.emit(Segment::Early(trimmed(&samples, quiet).to_vec())).await?;
+            }
+            // Fork: the utterance so far, while voice goes on. The recognizer
+            // runs one at a time and keeps only the newest waiting.
+            if cadence > 0
+                && local
+                && started
+                && probability >= LIVE_VOICE
+                && !rolled
+                && samples.len() >= next_live
+                && samples.len() <= LIVE_SPAN
+            {
+                next_live = samples.len() + cadence;
+                events.emit(Segment::Live(samples[..cut_point(&samples)].to_vec())).await?;
             }
         }
     })
@@ -548,3 +600,4 @@ mod tests {
         assert_eq!(trimmed(&samples[..10], RATE).len(), 0);
     }
 }
+

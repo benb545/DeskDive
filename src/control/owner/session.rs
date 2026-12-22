@@ -159,6 +159,8 @@ impl Owner {
             self.status.state = Ready;
             self.listen();
             self.present().await?;
+            // Fork: carry on the command physical input paused.
+            self.resume_paused_task().await;
         }
         Ok(())
     }
@@ -182,7 +184,7 @@ impl Owner {
     pub(super) async fn set_muted(&mut self, muted: bool) {
         self.muted = muted;
         if muted {
-            self.partial(String::new());
+            self.partial_over();
             self.speech = None;
             if self.status.state == Listening {
                 self.status.state = Ready;
@@ -212,7 +214,9 @@ impl Owner {
     }
 
     pub(super) fn clear_turn(&mut self) {
-        self.partial(String::new());
+        self.early_clear();
+        self.partial_over();
+        self.caption_forget();
         self.repeats.reset();
         self.progress = gate::ProgressGuard::default();
         self.cancel_work();
@@ -282,6 +286,7 @@ impl Owner {
         self.retire_generation();
         self.cancel_compaction();
         if state == Terminated {
+            self.paused_task = None;
             // Stopping ends the conversation. A pause keeps it for the next command.
             self.models
                 .brain
@@ -363,7 +368,11 @@ impl Owner {
             if !matches!(completion, Completion::Observed(..)) {
                 self.record_outcome(match interrupted {
                     ControlError::Blocked(Terminated) => CommandOutcome::Stopped,
-                    ControlError::Model(ModelError::Cancelled) => CommandOutcome::Cancelled,
+                    // Fork: a pause the user asked for is not a failure; a
+                    // pause by an error records its failure itself.
+                    ControlError::Model(ModelError::Cancelled) | ControlError::Blocked(Paused) => {
+                        CommandOutcome::Cancelled
+                    }
                     _ => CommandOutcome::Failed,
                 });
             }
@@ -441,6 +450,8 @@ impl Owner {
     }
 
     pub(super) fn begin_turn(&mut self) {
+        // Fork: a new command replaces the one physical input paused.
+        self.paused_task = None;
         if self.turn.is_none() {
             self.turn = Some(Turn {
                 started: Instant::now(),
