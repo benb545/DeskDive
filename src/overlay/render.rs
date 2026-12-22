@@ -565,9 +565,9 @@ pub(super) fn stroke(pixels: &mut Pixmap, path: &Path, color: Color, width: f32)
     pixels.stroke_path(path, &paint(color), &stroke, Transform::identity(), None);
 }
 
-fn outline(canvas: &mut Pixmap, path: &Path) {
-    stroke(canvas, path, alpha(COAL, 0.9), 3.5);
-    stroke(canvas, path, INK, 1.5);
+fn outline(canvas: &mut Pixmap, path: &Path, scale: f32) {
+    stroke(canvas, path, alpha(COAL, 0.9), 3.5 * scale);
+    stroke(canvas, path, INK, 1.5 * scale);
 }
 
 pub(super) fn fill(pixels: &mut Pixmap, path: &Path, color: Color) {
@@ -1036,7 +1036,9 @@ impl Renderer {
             );
             return Ok(canvas);
         }
-        // Annotation sizes and coordinates are physical desktop pixels.
+        // Annotation sizes and coordinates are physical desktop pixels. Lines
+        // follow the scale factor of the display under each shape.
+        let display = |(x, y): (f32, f32)| (workspace.x + x as i32, workspace.y + y as i32);
         let pos = |p: NormPoint| -> Result<_, OverlayError> {
             let (x, y) = p
                 .to_pixel(scene.bounds)
@@ -1047,23 +1049,33 @@ impl Renderer {
             ))
         };
         for shape in &scene.shapes {
-            let path = match shape {
+            let (path, lines) = match shape {
                 OverlayShape::Circle { center, radius_px } => {
                     let (x, y) = pos(*center)?;
                     if !radius_px.is_finite() || *radius_px <= 0.0 {
                         return Err(OverlayError::Backend(format!("radius_px {radius_px}")));
                     }
-                    PathBuilder::from_circle(x, y, *radius_px as f32)
+                    let lines = self.scale_at(display((x, y)), 1.);
+                    (PathBuilder::from_circle(x, y, *radius_px as f32), lines)
                 }
-                OverlayShape::Box { bounds } => rounded(
-                    Rect {
+                OverlayShape::Box { bounds } => {
+                    let middle = (
+                        bounds.x.saturating_add((bounds.width / 2) as i32),
+                        bounds.y.saturating_add((bounds.height / 2) as i32),
+                    );
+                    let lines = self.scale_at(middle, 1.);
+                    let local = Rect {
                         x: bounds.x.saturating_sub(workspace.x),
                         y: bounds.y.saturating_sub(workspace.y),
                         ..*bounds
-                    },
-                    6.0,
-                ),
-                OverlayShape::Arrow { from, to } => arrow(pos(*from)?, pos(*to)?, 1.),
+                    };
+                    (rounded(local, 6. * lines), lines)
+                }
+                OverlayShape::Arrow { from, to } => {
+                    let from = pos(*from)?;
+                    let lines = self.scale_at(display(from), 1.);
+                    (arrow(from, pos(*to)?, lines), lines)
+                }
                 OverlayShape::Label { at, text } => {
                     let (x, y) = pos(*at)?;
                     let anchor = (workspace.x + x as i32, workspace.y + y as i32);
@@ -1090,9 +1102,9 @@ impl Renderer {
                     }
                     continue;
                 }
-            }
-            .ok_or_else(|| OverlayError::Backend("annotation path".into()))?;
-            outline(&mut canvas, &path);
+            };
+            let path = path.ok_or_else(|| OverlayError::Backend("annotation path".into()))?;
+            outline(&mut canvas, &path, lines);
         }
         Ok(canvas)
     }

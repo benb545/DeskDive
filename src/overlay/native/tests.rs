@@ -387,6 +387,82 @@ fn scene_origin_is_independent_of_workspace_origin() {
     );
 }
 
+/// A 2x laptop and a 1x screen to its right and lower down, as on a desk with
+/// mixed scale factors, scaled down to keep the canvas small.
+#[test]
+fn annotations_land_on_their_display_with_lines_sized_for_its_scale() {
+    let monitor = |id: &str, bounds, scale_factor| crate::desktop::MonitorInfo {
+        id: id.into(),
+        bounds,
+        scale_factor,
+        primary: id == "laptop",
+        work_area: None,
+    };
+    let laptop = Rect {
+        x: 0,
+        y: 0,
+        width: 400,
+        height: 300,
+    };
+    let right = Rect {
+        x: 400,
+        y: 50,
+        width: 200,
+        height: 150,
+    };
+    let workspace = Rect {
+        x: 0,
+        y: 0,
+        width: 600,
+        height: 300,
+    };
+    let mut renderer = Renderer::new();
+    renderer.displays = vec![monitor("laptop", laptop, 2.), monitor("right", right, 1.)];
+    // The same 60x40 point box on each display, so 120x80 pixels at 2x.
+    let on_laptop = Rect {
+        x: 100,
+        y: 100,
+        width: 120,
+        height: 80,
+    };
+    let on_right = Rect {
+        x: 480,
+        y: 100,
+        width: 60,
+        height: 40,
+    };
+    let mut s = scene(PillState::Ready);
+    s.bounds = workspace;
+    s.shapes = vec![
+        OverlayShape::Box { bounds: on_laptop },
+        OverlayShape::Box { bounds: on_right },
+        OverlayShape::Circle {
+            center: NormPoint::from_pixel(workspace, 500, 170).unwrap(),
+            radius_px: 20.,
+        },
+    ];
+    let canvas = renderer
+        .annotations(&s, workspace, &HudPresentation::None, 1.)
+        .unwrap();
+    let marked = |x: i32, y: i32| canvas.pixel(x as u32, y as u32).unwrap().alpha() > 0;
+    // Marked pixels along the middle row, across each box's left edge.
+    let line = |b: Rect| {
+        let y = b.y + b.height as i32 / 2;
+        (b.x - 12..b.x + 12).filter(|x| marked(*x, y)).count()
+    };
+    let (thick, thin) = (line(on_laptop), line(on_right));
+    assert!(
+        thin >= 3 && thick.abs_diff(2 * thin) <= 1,
+        "{thick} vs {thin}"
+    );
+    for b in [on_laptop, on_right] {
+        let y = b.y + b.height as i32 / 2;
+        assert!(marked(b.x, y) && marked(b.x + b.width as i32, y));
+        assert!(!marked(b.x + b.width as i32 / 2, y) && !marked(b.x - 12, y));
+    }
+    assert!(marked(520, 170) && marked(500, 150) && !marked(500, 170));
+}
+
 #[test]
 fn safe_area_inset_shifts_only_the_pill_while_preserving_top_offset_and_canvas() {
     let mut s = scene(PillState::Running);
