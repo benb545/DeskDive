@@ -58,6 +58,9 @@ struct Card {
     /// Reduce motion: the card dissolves out, jumps to here, dissolves in.
     jump: Option<(Bx, Instant)>,
     shown_at: Option<Instant>,
+    /// New content of a different size, shown once its new box is clear of
+    /// every other card's current box.
+    incoming: Option<(Content, Option<Laid>)>,
 }
 
 impl Card {
@@ -65,12 +68,29 @@ impl Card {
         !matches!(self.state, State::Leaving { .. })
     }
 
-    fn prompt(&self) -> bool {
-        matches!(self.content, Content::Prompt { .. })
+    /// What the card says now, including content waiting to be shown.
+    fn logical(&self) -> &Content {
+        self.incoming.as_ref().map_or(&self.content, |(c, _)| c)
     }
 
+    fn prompt(&self) -> bool {
+        matches!(self.logical(), Content::Prompt { .. })
+    }
+
+    /// The size on screen now.
     fn size(&self) -> (u32, u32) {
         self.laid.as_ref().map_or((1, 1), |l| (l.w, l.h))
+    }
+
+    /// The size the layout plans for. While new content waits, room for
+    /// both sizes, so neither ever reaches past its spot; once the new
+    /// content shows, the deck lays out again at its own size.
+    fn planned_size(&self) -> (u32, u32) {
+        let (w, h) = self.size();
+        match &self.incoming {
+            Some((_, Some(l))) => (w.max(l.w), h.max(l.h)),
+            _ => (w, h),
+        }
     }
 
     fn moving(&mut self, now: Instant) -> bool {
@@ -180,16 +200,18 @@ impl Deck {
     }
 
     pub fn open_prompt(&self) -> Option<OpenPrompt> {
-        self.cards.iter().find_map(|c| match (&c.content, c.state) {
-            (Content::Prompt { question, options }, State::Live | State::Waiting) => {
-                Some(OpenPrompt {
-                    id: c.id.clone(),
-                    question: question.clone(),
-                    options: options.clone(),
-                })
-            }
-            _ => None,
-        })
+        self.cards
+            .iter()
+            .find_map(|c| match (c.logical(), c.state) {
+                (Content::Prompt { question, options }, State::Live | State::Waiting) => {
+                    Some(OpenPrompt {
+                        id: c.id.clone(),
+                        question: question.clone(),
+                        options: options.clone(),
+                    })
+                }
+                _ => None,
+            })
     }
 
     pub fn ids(&self) -> Vec<CardId> {
@@ -202,16 +224,24 @@ impl Deck {
 
     /// Show a card, or replace the one with the same id in place.
     pub fn show(&mut self, spec: CardSpec, now: Instant) -> CardId {
-        let id = spec.id.clone().unwrap_or_default();
+        let id = spec
+            .id
+            .clone()
+            .unwrap_or_else(|| format!("c{}", self.next_key));
         let expires = spec.ttl.map(|ttl| now + ttl);
         if let Some(card) = self.cards.iter_mut().find(|c| c.id == id && c.live()) {
-            if card.content != spec.content {
-                card.laid = None;
-                card.painted = None;
+            if card.logical() != &spec.content {
                 card.look.hover = None;
                 card.look.pressed = None;
+                if card.state == State::Waiting {
+                    card.content = spec.content;
+                    card.laid = None;
+                    card.painted = None;
+                    card.incoming = None;
+                } else {
+                    card.incoming = Some((spec.content, None));
+                }
             }
-            card.content = spec.content;
             card.placement = spec.placement;
             card.expires = expires;
             if matches!(card.state, State::Choosing { .. }) {
@@ -259,6 +289,7 @@ impl Deck {
             opacity: Tween::rest(0., now),
             jump: None,
             shown_at: None,
+            incoming: None,
         });
         // Over the cap, the oldest message leaves first.
         while self.cards.iter().filter(|c| c.live()).count() > MAX_CARDS {
@@ -318,16 +349,29 @@ impl Deck {
         let Some(card) = self
             .cards
             .iter_mut()
-            .find(|c| c.id == id && matches!(c.state, State::Live))
+            .find(|c| c.id == id && matches!(c.state, State::Live | State::Waiting))
         else {
             return false;
         };
-        let Content::Prompt { options, .. } = &card.content else {
+        let Content::Prompt { options, .. } = card.logical() else {
             return false;
         };
         let Some(option) = options.get(index).cloned() else {
             return false;
         };
+        if card.state == State::Waiting {
+            // Answered before it found room: nothing to show, it just goes.
+            let key = card.key;
+            self.events.push(CardEvent::Chosen {
+                id: id.to_owned(),
+                index,
+                option,
+                by,
+            });
+            self.leave(key, CloseReason::Answered, now, Duration::ZERO);
+            self.relayout(now);
+            return true;
+        }
         card.state = State::Choosing {
             index,
             until: now + timing::SELECT_HOLD,
@@ -416,6 +460,11 @@ impl Deck {
                 card.laid = Some(Laid::new(&card.content, &mut self.fonts, scale));
                 card.painted = None;
             }
+            if let Some((content, laid)) = &mut card.incoming
+                && laid.as_ref().is_none_or(|l| l.scale() != scale)
+            {
+                *laid = Some(Laid::new(content, &mut self.fonts, scale));
+            }
             card.screen = screen;
         }
         loop {
@@ -430,7 +479,7 @@ impl Deck {
                 .iter()
                 .filter(|c| c.live())
                 .map(|c| {
-                    let (w, h) = c.size();
+                    let (w, h) = c.planned_size();
                     Item {
                         key: c.key,
                         w,
@@ -484,50 +533,247 @@ impl Deck {
     }
 
     fn apply(&mut self, arrangement: &layout::Arrangement, now: Instant) {
-        let reduce = self.reduce_motion;
+        let mut displaced = Vec::new();
+        let mut moved = Vec::new();
         for card in self.cards.iter_mut().filter(|c| c.live()) {
             let Some(placed) = arrangement.get(card.key) else {
-                // No room yet. A card already on screen keeps its place only
-                // if nothing claimed it; otherwise it hides until room frees.
-                if card.state != State::Waiting {
-                    card.state = State::Waiting;
+                if card.state == State::Waiting {
+                    // Not on screen yet: keep waiting for room.
                     card.rest = None;
-                    card.opacity = Tween::rest(0., now);
-                    card.shown_at = None;
+                } else {
+                    // Its place went to an earlier claim (a card near a point,
+                    // a moved Pill, a smaller display): it fades out.
+                    displaced.push(card.key);
                 }
                 continue;
             };
             let bx = placed.bx;
             card.screen = placed.screen;
-            if card.state == State::Waiting {
-                card.state = State::Live;
-                card.x.jump(bx.l as f32);
-                card.y.jump(bx.t as f32);
-                card.scale.jump(1.);
-                let duration = if reduce {
-                    timing::DISSOLVE
-                } else {
-                    timing::FADE_IN
-                };
-                card.opacity = Tween::rest(0., now);
-                card.opacity.go(1., duration, Curve::EaseOut, now, now);
-                if !reduce {
-                    card.scale.launch(timing::POP_FROM, Spring::POP, now);
-                }
-                card.shown_at = Some(now);
-            } else if card.rest != Some(bx) {
-                if reduce {
-                    // Dissolve out, jump, dissolve in: no travel on screen.
-                    card.opacity
-                        .go(0., timing::DISSOLVE_HALF, Curve::EaseIn, now, now);
-                    card.jump = Some((bx, now + timing::DISSOLVE_HALF));
-                } else {
-                    card.x.go(bx.l as f32, Spring::REFLOW, now);
-                    card.y.go(bx.t as f32, Spring::REFLOW, now);
-                }
+            if let Some((_, at)) = card.jump {
+                card.jump = Some((bx, at));
+            } else if card.state != State::Waiting && card.rest != Some(bx) {
+                moved.push(card.key);
             }
             card.rest = Some(bx);
         }
+        for key in displaced {
+            self.leave(key, CloseReason::Evicted, now, Duration::ZERO);
+        }
+        if !moved.is_empty() {
+            self.plan_moves(now);
+        }
+        self.admit(now);
+    }
+
+    /// Start every move together on one curve. A move whose path would
+    /// cross another card (or the Pill) on the way dissolves instead: the
+    /// card fades out where it is and pops in at its new spot once clear.
+    fn plan_moves(&mut self, now: Instant) {
+        let reduce = self.reduce_motion;
+        // Where each card on screen starts from, at its full size.
+        let start = |c: &Card| {
+            let (w, h) = c.size();
+            Bx::new(
+                c.x.value(now).round() as i32,
+                c.y.value(now).round() as i32,
+                w,
+                h,
+            )
+        };
+        let shown: Vec<(u64, Bx, Option<Bx>, bool)> = self
+            .cards
+            .iter()
+            .filter(|c| c.state != State::Waiting && c.jump.is_none())
+            .map(|c| {
+                let from = start(c);
+                let to = c
+                    .rest
+                    .filter(|_| c.live())
+                    .map(|r| Bx::new(r.l, r.t, from.w(), from.h()));
+                let moving = to.is_some_and(|to| to != from);
+                (c.key, from, to, moving)
+            })
+            .collect();
+        let mut dissolve: Vec<u64> = Vec::new();
+        if reduce {
+            dissolve = shown.iter().filter(|s| s.3).map(|s| s.0).collect();
+        } else {
+            // Newest first, so an older card keeps its smooth move.
+            let mut movers: Vec<&(u64, Bx, Option<Bx>, bool)> =
+                shown.iter().filter(|s| s.3).collect();
+            movers.sort_by_key(|s| std::cmp::Reverse(s.0));
+            loop {
+                let mut changed = false;
+                for m in &movers {
+                    if dissolve.contains(&m.0) {
+                        continue;
+                    }
+                    let (from, to) = (m.1, m.2.expect("moving"));
+                    let hits_card = shown.iter().filter(|o| o.0 != m.0).any(|o| {
+                        let (o0, o1) = if o.3 && !dissolve.contains(&o.0) {
+                            (o.1, o.2.expect("moving"))
+                        } else {
+                            // Standing still for the whole move; a card that
+                            // is popping in counts at its full size.
+                            let here = o.2.map_or(o.1, |r| union(o.1, r));
+                            (here, here)
+                        };
+                        paths_cross(from, to, o0, o1)
+                    });
+                    let hits_hud = self.obstacles.iter().any(|&b| paths_cross(from, to, b, b));
+                    if hits_card || hits_hud {
+                        dissolve.push(m.0);
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+        for card in self.cards.iter_mut() {
+            let Some(&(_, _, Some(to), moving)) = shown.iter().find(|s| s.0 == card.key) else {
+                continue;
+            };
+            if dissolve.contains(&card.key) {
+                let out = if reduce {
+                    timing::DISSOLVE_HALF
+                } else {
+                    timing::DISSOLVE_HALF
+                };
+                card.opacity.go(0., out, Curve::EaseIn, now, now);
+                card.jump = Some((card.rest.expect("placed"), now + out));
+            } else if moving || card.x.target() != to.l as f32 || card.y.target() != to.t as f32 {
+                card.x.restart(to.l as f32, Spring::REFLOW, now);
+                card.y.restart(to.t as f32, Spring::REFLOW, now);
+            } else if (card.x.value(now) - to.l as f32).abs() > 0.5
+                || (card.y.value(now) - to.t as f32).abs() > 0.5
+            {
+                // Still in flight from an earlier move: rejoin the shared curve.
+                card.x.restart(to.l as f32, Spring::REFLOW, now);
+                card.y.restart(to.t as f32, Spring::REFLOW, now);
+            }
+        }
+    }
+
+    /// Where a card on screen is drawn now, with its pop or leave scale.
+    fn current(card: &Card, now: Instant) -> Option<Bx> {
+        if card.state == State::Waiting || card.jump.is_some_and(|(_, at)| now >= at) {
+            return None;
+        }
+        let (w, h) = card.size();
+        let scale = match card.shrink {
+            Some(shrink) if !card.live() => shrink.value(now),
+            _ => card.scale.value(now),
+        }
+        .max(0.);
+        let (vw, vh) = (w as f32 * scale, h as f32 * scale);
+        let x = card.x.value(now) + (w as f32 - vw) / 2.;
+        let y = card.y.value(now) + (h as f32 - vh) / 2.;
+        Some(Bx {
+            l: x.floor() as i32,
+            t: y.floor() as i32,
+            r: (x + vw).ceil() as i32,
+            b: (y + vh).ceil() as i32,
+        })
+    }
+
+    /// The space a card on screen sweeps from now until it rests: its box
+    /// where it is and where it is going, padded for the pop's overshoot.
+    fn presence(card: &Card, now: Instant) -> Option<(u64, Bx, Bx)> {
+        Self::current(card, now)?;
+        let (w, h) = card.size();
+        let pad = 2 + (w.max(h) / 100) as i32;
+        let here = Bx::new(
+            card.x.value(now).floor() as i32,
+            card.y.value(now).floor() as i32,
+            w + 1,
+            h + 1,
+        )
+        .inflate(pad);
+        let there = if card.live() && card.jump.is_none() {
+            Bx::new(card.x.target() as i32, card.y.target() as i32, w + 1, h + 1).inflate(pad)
+        } else {
+            here
+        };
+        Some((card.key, here, there))
+    }
+
+    /// True when nothing on screen is in `target`'s way, now or on its path.
+    fn unobstructed(sweeps: &[(u64, Bx, Bx)], key: u64, target: Bx) -> bool {
+        sweeps
+            .iter()
+            .all(|&(k, from, to)| k == key || !paths_cross(from, to, target, target))
+    }
+
+    /// Bring in placed cards whose spot is clear of every card's current
+    /// box. A card still moving out of the way delays the newcomer, so a
+    /// pop-in never lands on a card in flight.
+    fn admit(&mut self, now: Instant) -> bool {
+        let sweeps: Vec<(u64, Bx, Bx)> = self
+            .cards
+            .iter()
+            .filter_map(|c| Self::presence(c, now))
+            .collect();
+        let reduce = self.reduce_motion;
+        let mut admitted = false;
+        for card in self.cards.iter_mut() {
+            let Some(bx) = card.rest.filter(|_| card.state == State::Waiting) else {
+                continue;
+            };
+            if !Self::unobstructed(&sweeps, card.key, bx) {
+                continue;
+            }
+            card.state = State::Live;
+            card.x.jump(bx.l as f32);
+            card.y.jump(bx.t as f32);
+            card.scale.jump(1.);
+            let duration = if reduce {
+                timing::DISSOLVE
+            } else {
+                timing::FADE_IN
+            };
+            card.opacity = Tween::rest(0., now);
+            card.opacity.go(1., duration, Curve::EaseOut, now, now);
+            if !reduce {
+                card.scale.launch(timing::POP_FROM, Spring::POP, now);
+            }
+            card.shown_at = Some(now);
+            admitted = true;
+        }
+        // New content of another size takes over once its box is clear.
+        let mut swapped = false;
+        for card in self.cards.iter_mut() {
+            let (Some(rest), Some((_, Some(laid)))) = (card.rest, &card.incoming) else {
+                continue;
+            };
+            if !matches!(card.state, State::Live | State::Choosing { .. }) {
+                continue;
+            }
+            // Only at rest: a card in flight keeps its old face until it lands.
+            let landed = card.jump.is_none()
+                && (card.x.value(now) - rest.l as f32).abs() < 0.5
+                && (card.y.value(now) - rest.t as f32).abs() < 0.5;
+            if !landed {
+                continue;
+            }
+            let target = Bx::new(rest.l, rest.t, laid.w, laid.h);
+            if !Self::unobstructed(&sweeps, card.key, target) {
+                continue;
+            }
+            let (content, laid) = card.incoming.take().expect("checked");
+            card.content = content;
+            card.laid = laid;
+            card.painted = None;
+            card.hits.clear();
+            admitted = true;
+            swapped = true;
+        }
+        if swapped {
+            // Now at its own size: the next tick fits everything to it.
+            self.dirty = true;
+        }
+        admitted
     }
 
     /// Advance timers. True when anything visible changed.
@@ -553,17 +799,35 @@ impl Deck {
             self.leave(key, CloseReason::Answered, now, Duration::ZERO);
             changed = true;
         }
+        // Dissolved cards come back once their new spot is clear.
+        let sweeps: Vec<(u64, Bx, Bx)> = self
+            .cards
+            .iter()
+            .filter_map(|c| Self::presence(c, now))
+            .collect();
+        let reduce = self.reduce_motion;
         for card in &mut self.cards {
-            if let Some((bx, at)) = card.jump
-                && now >= at
-            {
-                card.x.jump(bx.l as f32);
-                card.y.jump(bx.t as f32);
+            let Some((bx, at)) = card.jump else {
+                continue;
+            };
+            let (w, h) = card.size();
+            let target = Bx::new(bx.l, bx.t, w, h);
+            if now < at || !Self::unobstructed(&sweeps, card.key, target) {
+                continue;
+            }
+            card.x.jump(bx.l as f32);
+            card.y.jump(bx.t as f32);
+            if reduce {
                 card.opacity
                     .go(1., timing::DISSOLVE_HALF, Curve::EaseOut, now, now);
-                card.jump = None;
-                changed = true;
+            } else {
+                card.opacity = Tween::rest(0., now);
+                card.opacity
+                    .go(1., timing::FADE_IN, Curve::EaseOut, now, now);
+                card.scale.launch(timing::POP_FROM, Spring::POP, now);
             }
+            card.jump = None;
+            changed = true;
         }
         let before = self.cards.len();
         self.cards
@@ -575,6 +839,7 @@ impl Deck {
         if self.dirty || self.cards.iter().any(|c| c.state == State::Waiting) && changed {
             self.relayout(now);
         }
+        changed |= self.admit(now);
         changed
     }
 
@@ -584,6 +849,9 @@ impl Deck {
         for card in &mut self.cards {
             if card.state != State::Waiting {
                 any |= card.moving(now);
+            } else if card.rest.is_some() {
+                // Placed, waiting for a card in flight to clear its spot.
+                any = true;
             }
         }
         any
@@ -761,8 +1029,88 @@ impl Deck {
     }
 }
 
+fn union(a: Bx, b: Bx) -> Bx {
+    Bx {
+        l: a.l.min(b.l),
+        t: a.t.min(b.t),
+        r: a.r.max(b.r),
+        b: a.b.max(b.b),
+    }
+}
+
+/// Whether two boxes moving in straight lines on one shared curve, from
+/// `a0` to `a1` and from `b0` to `b1` (each keeping its size), ever overlap.
+/// Their offset moves along a segment; they overlap where it enters the box
+/// of offsets at which they touch.
+fn paths_cross(a0: Bx, a1: Bx, b0: Bx, b1: Bx) -> bool {
+    // Values of s in [0, 1] where p + q s lies strictly inside (lo, hi).
+    fn window(p: f64, q: f64, lo: f64, hi: f64) -> Option<(f64, f64)> {
+        let (from, to) = if q.abs() < 1e-9 {
+            if lo < p && p < hi {
+                (0., 1.)
+            } else {
+                return None;
+            }
+        } else {
+            let (a, b) = ((lo - p) / q, (hi - p) / q);
+            (a.min(b).max(0.), a.max(b).min(1.))
+        };
+        (from < to).then_some((from, to))
+    }
+    let axis = |a0: i32, a1: i32, b0: i32, b1: i32, wa: u32, wb: u32| {
+        let d0 = f64::from(b0 - a0);
+        let d1 = f64::from(b1 - a1);
+        window(d0, d1 - d0, -f64::from(wb), f64::from(wa))
+    };
+    let (Some(x), Some(y)) = (
+        axis(a0.l, a1.l, b0.l, b1.l, a0.w(), b0.w()),
+        axis(a0.t, a1.t, b0.t, b1.t, a0.h(), b0.h()),
+    ) else {
+        return false;
+    };
+    x.0.max(y.0) < x.1.min(y.1)
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn crossing_paths_are_found_and_parallel_ones_are_not() {
+        let b = |x, y| Bx::new(x, y, 100, 40);
+        // A stack closing up: both move up the same column, one behind the other.
+        assert!(!paths_cross(b(0, 100), b(0, 50), b(0, 150), b(0, 100)));
+        // Two cards trading places cross.
+        assert!(paths_cross(b(0, 0), b(200, 0), b(200, 0), b(0, 0)));
+        // The swap seen in the first renders: across and down past a card moving up.
+        assert!(paths_cross(b(200, 0), b(0, 52), b(0, 52), b(0, 0)));
+        // A card passing a still one.
+        assert!(paths_cross(b(0, 0), b(0, 200), b(0, 100), b(0, 100)));
+        assert!(!paths_cross(b(0, 0), b(0, 200), b(150, 100), b(150, 100)));
+        // Touching edges do not count.
+        assert!(!paths_cross(b(0, 0), b(0, 0), b(100, 0), b(100, 0)));
+    }
+}
+
 #[cfg(test)]
 impl Deck {
+    /// Option rows of a card in global pixels, once it has been painted.
+    pub fn option_rows(&self, id: &str) -> Vec<Bx> {
+        self.cards
+            .iter()
+            .filter(|c| c.id == id)
+            .filter_map(|c| c.rest.map(|r| (c, r)))
+            .flat_map(|(c, r)| {
+                c.hits.iter().map(move |(b, _)| Bx {
+                    l: b.l + r.l,
+                    t: b.t + r.t,
+                    r: b.r + r.l,
+                    b: b.b + r.t,
+                })
+            })
+            .collect()
+    }
+
     pub fn rest_boxes(&self) -> Vec<(CardId, Bx)> {
         self.cards
             .iter()

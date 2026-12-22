@@ -375,6 +375,9 @@ pub(super) mod tests {
             }
             lo + (self.next() % (hi - lo + 1) as u64) as i64
         }
+        pub fn below(&mut self, n: u64) -> u64 {
+            self.next() % n.max(1)
+        }
         pub fn chance(&mut self, percent: u64) -> bool {
             self.next() % 100 < percent
         }

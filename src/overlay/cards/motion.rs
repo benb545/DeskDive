@@ -19,10 +19,11 @@ pub struct Spring {
 }
 
 impl Spring {
-    /// Cards making room for each other: quick, with no visible bounce.
+    /// Cards making room for each other: quick and critically damped, so a
+    /// move never passes its target and paths stay straight segments.
     pub const REFLOW: Spring = Spring {
         response: 0.42,
-        damping: 0.86,
+        damping: 1.,
     };
     /// A card arriving: the caption words' pop, a small overshoot past full
     /// size.
@@ -116,6 +117,15 @@ impl Animated {
         self.spring = spring;
         self.start = now;
         self.resting = self.x0.abs() < self.epsilon && self.v0.abs() < self.epsilon * 10.;
+    }
+
+    /// Spring towards `target` from the value now, starting at rest. Cards
+    /// moved together this way share one curve, so their relative paths are
+    /// straight lines that can be checked for crossings.
+    pub fn restart(&mut self, target: f32, spring: Spring, now: Instant) {
+        let value = self.value(now);
+        self.target = target;
+        self.launch(value, spring, now);
     }
 
     /// Start from `from` at rest and spring to the current target.

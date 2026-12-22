@@ -171,11 +171,12 @@ impl<S: CardSurfaces> CardHost<S> {
         mut surfaces: S,
         events: broadcast::Sender<CardEvent>,
         prompt: Arc<Mutex<Mirror>>,
+        geometry: Option<HudGeometry>,
         now: Instant,
     ) -> Self {
         let mut deck = Deck::new(surfaces.material());
         deck.set_reduce_motion(surfaces.reduce_motion());
-        if let Some(geometry) = GEOMETRY.lock().unwrap().clone() {
+        if let Some(geometry) = geometry {
             let obstacles = geometry.obstacles();
             deck.set_hud(geometry.screens, geometry.dock, obstacles, now);
         }
@@ -315,7 +316,8 @@ impl CardOverlay {
         let worker = thread::Builder::new()
             .name("deskdive-cards".into())
             .spawn(move || {
-                let mut host = CardHost::new(surfaces, sink, mirror, Instant::now());
+                let geometry = GEOMETRY.lock().unwrap().clone();
+                let mut host = CardHost::new(surfaces, sink, mirror, geometry, Instant::now());
                 loop {
                     let timeout = host.wait_duration(Instant::now());
                     let first = match timeout {
